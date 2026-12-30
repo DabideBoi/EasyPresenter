@@ -2,7 +2,7 @@
 
 use easypresenter::Result;
 use easypresenter::auth::Auth;
-use easypresenter::import::{ensure_library, fetch};
+use easypresenter::import::{WordsImport, ensure_library, ensure_words, fetch};
 use easypresenter::library::Library;
 use easypresenter::live::Hub;
 use easypresenter::platform::{self, ProjectorHandle};
@@ -12,7 +12,7 @@ use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const USAGE: &str = "usage: easypresenter [--data DIR] [--port N] [--no-projector]";
@@ -53,6 +53,21 @@ fn minimum_verses() -> usize {
         return n;
     }
     VERSES
+}
+
+/// Where the Greek and Hebrew files come from.
+fn word_files() -> Vec<String> {
+    let files = easypresenter::words::FILES.iter();
+    // tests download only from a server of their own, or nothing
+    #[cfg(debug_assertions)]
+    if std::env::var_os("EP_TEST_MIN_VERSES").is_some() {
+        let Ok(base) = std::env::var("EP_TEST_WORDS_URL") else {
+            return Vec::new();
+        };
+        let own = |url: &&str| format!("{base}{}", &url[url.rfind('/').unwrap_or(0)..]);
+        return files.map(own).collect();
+    }
+    files.map(|url| url.to_string()).collect()
 }
 
 /// The address phones on the same network reach this computer at. Connecting UDP sends nothing.
@@ -113,6 +128,15 @@ fn run() -> Result<()> {
     })?;
     let hub = Arc::new(Hub::load(lib.clone()).map_err(unusable)?);
 
+    // in the background: everything else works without them
+    let words = Arc::new(Mutex::<WordsImport>::default());
+    let (other, progress) = (lib.clone(), words.clone());
+    std::thread::spawn(move || {
+        let files = word_files();
+        let files: Vec<&str> = files.iter().map(String::as_str).collect();
+        ensure_words(&other, &files, &fetch, &progress);
+    });
+
     let ip = local_ip();
     let here = format!("http://127.0.0.1:{port}");
     let projector =
@@ -132,6 +156,7 @@ fn run() -> Result<()> {
         fetch: Arc::new(fetch),
         // HymnSite is asked for one file at a time, this far apart
         pause: Duration::from_secs(3),
+        words,
         player,
         settle: Duration::from_secs(5),
     };

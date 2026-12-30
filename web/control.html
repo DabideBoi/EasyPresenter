@@ -25,8 +25,14 @@
       <div class="find">
         <form id="search" role="search">
           <div class="row">
-            <input id="q" type="search" aria-label="Search for a verse, words or a hymn" placeholder="John 3:16, words or hymn number" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="search">
+            <input id="q" type="search" aria-label="Search" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="search">
             <button type="button" id="clear" aria-label="Clear search">✕</button>
+            <button type="button" id="lyrics" aria-pressed="false" hidden>Lyrics</button>
+          </div>
+          <div class="row" id="filters" role="group" aria-label="Search in">
+            <button type="button" data-in="bible">Bible</button>
+            <button type="button" data-in="dictionary">Dictionary</button>
+            <button type="button" data-in="hymn">Hymns</button>
           </div>
           <div class="row">
             <label>Bible <select id="translation"></select></label>
@@ -59,7 +65,6 @@
         </section>
         <form id="editor" aria-label="Song editor" novalidate hidden>
           <h2 id="editor-title"></h2>
-          <label>Hymn number (may be empty) <input id="song-number" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="5" autocomplete="off"></label>
           <label>Title <input id="song-title" type="text" maxlength="200" autocomplete="off"></label>
           <label>Words by <input id="song-author" type="text" maxlength="200" autocomplete="off"></label>
           <label>Music by <input id="song-composer" type="text" maxlength="200" autocomplete="off"></label>
@@ -75,6 +80,8 @@
           <h2><span id="preview-title" role="status"></span></h2>
           <button type="button" id="show">Show on projector</button>
           <p id="preview-note" role="status"></p>
+          <button type="button" id="words-open" hidden></button>
+          <div id="words" hidden></div>
           <div id="preview-screen"></div>
           <button type="button" id="edit" hidden>Edit song</button>
         </section>
@@ -89,6 +96,7 @@
           <p id="media-state" role="status"></p>
         </section>
         <p id="import-note" role="status"></p>
+        <p id="words-note" role="status"></p>
         <details id="settings">
           <summary>Settings</summary>
           <h3>Projector window</h3>
@@ -109,6 +117,7 @@
           <p id="follow-url"></p>
           <img id="qr" alt="QR code for the follow-along page" width="240" height="240">
           <p>Musicians: the same address with <b>musicians</b> at the end.</p>
+          <a href="/about" target="_blank" rel="noopener">About and credits</a>
         </details>
       </div>
     </main>

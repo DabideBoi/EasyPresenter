@@ -141,6 +141,7 @@ function signedIn() {
   if ($('q').value.trim()) searchSoon(0);
   if (!$('preview').hidden && !ready) openPreview(picked);
   checkImport();
+  checkWords();
 }
 
 // ── Search ──
@@ -160,12 +161,47 @@ function searchSoon(delay) {
   timer = setTimeout(() => runSearch(q, mine), delay);
 }
 
+// what is searched: the hint in the box, and what to say when there is nothing
+const CATEGORIES = {
+  bible: ['John 3:16 or words', 'No verses found'],
+  dictionary: ['love, agape or G26', 'No dictionary words found'],
+  hymn: ['Hymn title', 'No hymns found. Try Lyrics.'],
+};
+let filter = load('filter');
+let lyrics = load('lyrics') === '1';
+if (!Object.prototype.hasOwnProperty.call(CATEGORIES, filter)) filter = 'bible';
+
+function drawFilter() {
+  for (const button of $('filters').children) button.setAttribute('aria-pressed', String(button.dataset.in === filter));
+  $('q').placeholder = filter === 'hymn' && lyrics ? 'Hymn title or lyrics' : CATEGORIES[filter][0];
+  $('lyrics').hidden = filter !== 'hymn';
+  $('lyrics').setAttribute('aria-pressed', String(lyrics));
+}
+$('lyrics').onclick = () => {
+  lyrics = !lyrics;
+  save('lyrics', lyrics ? '1' : '');
+  drawFilter();
+  closePreview();
+  searchSoon(0);
+};
+for (const button of $('filters').children) {
+  button.onclick = () => {
+    filter = button.dataset.in;
+    save('filter', filter);
+    drawFilter();
+    closePreview();
+    searchSoon(0);
+  };
+}
+drawFilter();
+
 async function runSearch(q, mine) {
   let found = [];
   let note;
   try {
-    found = await call('GET', `/api/search?q=${encodeURIComponent(q)}`);
-    note = found.length ? '' : 'No verses or hymns found';
+    found = await call('GET', `/api/search?q=${encodeURIComponent(q)}&in=${filter}${filter === 'hymn' && lyrics ? '&lyrics=1' : ''}`);
+    const nothing = filter === 'hymn' && lyrics ? 'No hymns found' : CATEGORIES[filter][1];
+    note = found.length ? '' : nothing;
   } catch (error) {
     note = error.message;
   }
@@ -176,16 +212,19 @@ async function runSearch(q, mine) {
 }
 
 function resultButton(found) {
-  const { hymn, passage, title, preview } = found;
+  const { hymn, passage, definition, lemma, title, preview } = found;
   const button = make('button', '', 'result');
   button.type = 'button';
   if (hymn) button.append(make('em', 'HYMN', 'mark'));
+  if (definition) {
+    button.append(make('em', 'WORD', 'mark'), original('span', 'original', lemma, definition[0] === 'H'), ' ');
+  }
   button.append(make('b', title), ' ', make('span', preview));
   button.onclick = () => {
     for (const other of $('results').children) other.classList.remove('picked');
     button.classList.add('picked');
     $('q').blur();
-    openPreview(hymn ? { hymn } : { passage });
+    openPreview((hymn && { hymn }) || (definition && { definition }) || { passage });
     $('preview').scrollIntoView(true);
   };
   return button;
@@ -253,6 +292,15 @@ async function openPreview(wanted) {
   $('edit').hidden = true;
   $('preview-note').textContent = 'Loading…';
   setChildren($('preview-screen'));
+  resetWords(wanted.passage);
+  $('show').hidden = Boolean(wanted.definition);
+  if (wanted.definition) {
+    // the definition view has its own Show
+    $('preview-note').textContent = '';
+    $('words').hidden = false;
+    openDefinition(wanted.definition);
+    return;
+  }
   try {
     const { passage, hymn } = wanted;
     let query = `hymn=${hymn}`;
@@ -310,7 +358,7 @@ function showEditor(song) {
   closePreview();
   $('editor-title').textContent = song.id ? 'Edit song' : 'New song';
   $('delete').hidden = !song.id;
-  for (const field of ['number', 'title', 'author', 'composer', 'lyrics']) {
+  for (const field of ['title', 'author', 'composer', 'lyrics']) {
     $(`song-${field}`).value = song[field] === undefined || song[field] === null ? '' : song[field];
   }
   $('editor').scrollIntoView(true);
@@ -331,14 +379,8 @@ $('edit').onclick = async () => {
 };
 $('editor').onsubmit = async (event) => {
   event.preventDefault();
-  const number = $('song-number').value.trim();
-  if (number && !/^\d+$/.test(number)) {
-    $('error').textContent = 'The hymn number must be a number.';
-    return;
-  }
   const saved = await command($('save'), '/api/hymns', {
     id: editing.id,
-    number: number ? Number(number) : null,
     title: $('song-title').value,
     author: $('song-author').value,
     composer: $('song-composer').value,
@@ -550,13 +592,14 @@ onScreen((shown) => {
   $('blank').classList.toggle('on', shown.blank);
   if (shown.blank) {
     $('now').textContent = title ? `PROJECTOR IS BLANK. Hidden: ${title}` : 'PROJECTOR IS BLANK';
-    const hidden = { hymn: 'These words are', media: 'This item is' }[shown.kind] || 'These verses are';
+    const hidden = { hymn: 'These words are', definition: 'These words are', media: 'This item is' }[shown.kind] || 'These verses are';
     $('live-note').textContent = title ? `The projector is blank. ${hidden} hidden.` : 'The projector is blank.';
   } else {
     const off = shown.kind === 'media' && !shown.media.up;
     $('now').textContent = title ? `${off ? 'Not on screen' : 'On screen'}: ${title}` : 'Nothing on the projector';
     const screens = shown.pages > 1 ? `Screen ${shown.page + 1} of ${shown.pages}` : '';
-    const words = [shown.note, screens].filter(Boolean).join(' · ');
+    const words = [shown.word ? '' : shown.note, screens].filter(Boolean).join(' · ');
+    // a definition's note only repeats the screen number
     // Canva and YouTube have no words to draw here, only their name
     $('live-note').textContent = shown.kind === 'media' ? title : title ? words : 'Nothing on the projector yet.';
   }
@@ -614,6 +657,111 @@ $('monitor').onchange = async () => {
     $('error').textContent = error.message;
   }
 };
+
+// ── Greek and Hebrew ──
+
+let wordsAsked = 0; // a slower, older answer is dropped
+
+function resetWords(passage) {
+  wordsAsked++;
+  $('words').hidden = true;
+  setChildren($('words'));
+  $('words-open').hidden = !passage;
+  if (passage) $('words-open').textContent = passage.book < 40 ? 'Hebrew words' : 'Greek words';
+}
+
+async function openWords() {
+  const mine = ++wordsAsked;
+  const { book, chapter, start, end } = picked.passage;
+  $('words').hidden = false;
+  setChildren($('words'), make('p', 'Loading…'));
+  try {
+    const found = await call('GET', `/api/words?book=${book}&chapter=${chapter}&start=${start}&end=${end}`);
+    if (mine === wordsAsked) drawWords(found, book < 40);
+  } catch (error) {
+    if (mine === wordsAsked) setChildren($('words'), make('p', error.message));
+  }
+}
+
+function drawWords({ note, verses }, hebrew) {
+  const list = el('div', '');
+  for (const { n, words } of verses) {
+    if (verses.length > 1) list.append(make('p', `Verse ${n}`, 'label'));
+    if (!words.length) list.append(make('p', note || 'No Greek or Hebrew words for this verse.'));
+    for (const word of words) {
+      const button = el('button', 'word-row',
+        original('span', 'original', word.original, hebrew),
+        make('span', `${word.translit} · ${word.gloss} · ${word.strongs}`));
+      button.type = 'button';
+      button.onclick = () => openDefinition(word.strongs, list);
+      list.append(button);
+    }
+  }
+  setChildren($('words'), list);
+}
+
+async function openDefinition(strongs, list) {
+  const mine = ++wordsAsked;
+  // a definition found by searching has no list of words to go back to
+  const back = [];
+  if (list) {
+    const button = make('button', '◀\uFE0E All words');
+    button.type = 'button';
+    button.onclick = () => {
+      wordsAsked++;
+      setChildren($('words'), list);
+    };
+    back.push(button);
+  }
+  setChildren($('words'), ...back, make('p', 'Loading…'));
+  if (list) $('words').scrollIntoView(true);
+  try {
+    const found = await call('GET', `/api/definition?strongs=${encodeURIComponent(strongs)}`);
+    if (mine !== wordsAsked) return;
+    const show = make('button', 'Show on projector');
+    show.type = 'button';
+    show.id = 'definition-show';
+    const sent = make('p', '');
+    show.onclick = async () => {
+      sent.textContent = '';
+      if (!await command(show, '/api/show', { definition: found.strongs })) return;
+      sent.textContent = 'Sent to the projector';
+      if (!list) $('preview-title').textContent = sent.textContent;
+    };
+    setChildren($('words'), ...back,
+      original('p', 'lemma', found.lemma, found.strongs[0] === 'H'),
+      make('p', `${found.translit} · ${found.gloss} · ${found.strongs}`, 'sounds'),
+      show, sent,
+      ...found.meaning.split('\n').map((line) => make('p', line, 'meaning')));
+  } catch (error) {
+    if (mine === wordsAsked) setChildren($('words'), ...back, make('p', error.message));
+  }
+}
+
+$('words-open').onclick = () => {
+  if ($('words').hidden) openWords();
+  else resetWords(picked.passage);
+};
+
+let wordsTimer;
+
+// the download after the first start
+async function checkWords() {
+  clearTimeout(wordsTimer);
+  if ($('app').hidden) return;
+  let again = true;
+  try {
+    const now = await call('GET', '/api/words/status');
+    again = now.running;
+    $('words-note').textContent = now.running
+      ? `Downloading the Greek and Hebrew words: ${now.done} of ${now.total} files`
+      : now.message;
+  } catch (error) {
+    $('words-note').textContent = '';
+  }
+  clearTimeout(wordsTimer);
+  if (again) wordsTimer = setTimeout(checkWords, 3000);
+}
 
 // iOS draws its keyboard over the page: shrink the app to the part still in sight
 // shortcut: iOS 12 has no visualViewport, so there the keyboard covers the bottom bar until Search is pressed

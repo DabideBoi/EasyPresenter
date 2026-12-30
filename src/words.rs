@@ -3,7 +3,10 @@
 //! Hebrew meanings: Strong's dictionary (1894), JSON by Open Scriptures, CC BY-SA.
 
 use crate::Result;
+use crate::library::Library;
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+use std::sync::{Arc, Mutex, PoisonError};
 
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS words (
@@ -49,7 +52,7 @@ const CODES: &str = "Gen Exo Lev Num Deu Jos Jdg Rut 1Sa 2Sa 1Ki 2Ki 1Ch 2Ch Ezr
     Mat Mrk Luk Jhn Act Rom 1Co 2Co Gal Eph Php Col 1Th 2Th 1Ti 2Ti Tit Phm Heb Jas 1Pe 2Pe \
     1Jn 2Jn 3Jn Jud Rev";
 
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 pub struct Word {
     pub position: u16,
     pub original: String,
@@ -58,7 +61,7 @@ pub struct Word {
     pub strongs: String,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Definition {
     pub strongs: String,
     pub lemma: String,
@@ -83,17 +86,91 @@ const SIZES: [(&str, usize); 9] = [
 /// Loads one of `FILES`, told apart by its file name. Refuses a file that is not whole.
 /// Returns the number of words, definitions or meanings stored.
 pub fn import(conn: &mut Connection, name: &str, text: &str) -> Result<usize> {
+    import_sized(conn, name, text, size_of(name)?)
+}
+
+/// About what one turn at the database takes in; a verse is never cut.
+const PIECE: usize = 256 * 1024;
+
+/// Like [`import`], but locks the database for one piece at a time, so the screen can change
+/// meanwhile. A failure can leave some of the file's verses stored; importing again repairs that.
+pub fn import_in_turns(db: &Mutex<Connection>, name: &str, text: &str) -> Result<usize> {
+    in_turns(db, name, text, size_of(name)?, PIECE)
+}
+
+fn in_turns(
+    db: &Mutex<Connection>,
+    name: &str,
+    text: &str,
+    size: usize,
+    piece: usize,
+) -> Result<usize> {
+    whole(name, text, size)?;
+    let mut count = 0;
+    for part in pieces(name, text, piece) {
+        count += store(
+            &mut db.lock().unwrap_or_else(PoisonError::into_inner),
+            name,
+            part,
+        )?;
+        // the lock is not fair: without a pause this thread would take it straight back
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    something(name, count)
+}
+
+/// Cuts at line ends, in a word file only where the verse changes.
+fn pieces<'a>(name: &str, text: &'a str, size: usize) -> Vec<&'a str> {
+    // the Strong's file is one JSON object, and small
+    if name.contains("strongs-hebrew") {
+        return vec![text];
+    }
+    let words = !name.contains("TBES");
+    let (mut out, mut start, mut at, mut last) = (Vec::new(), 0, 0, None);
+    for line in text.split_inclusive('\n') {
+        let key = line.split_once('#').and_then(|(r, _)| verse_key(r));
+        let may_cut = !words || (key.is_some() && key != last);
+        if at - start >= size && may_cut {
+            out.push(&text[start..at]);
+            start = at;
+        }
+        last = key.or(last);
+        at += line.len();
+    }
+    out.push(&text[start..]);
+    out
+}
+
+fn size_of(name: &str) -> Result<usize> {
     let Some((_, size)) = SIZES.iter().find(|(part, _)| name.contains(part)) else {
         return Err(format!("not a word study file: {name}").into());
     };
-    import_sized(conn, name, text, *size)
+    Ok(*size)
 }
 
-fn import_sized(conn: &mut Connection, name: &str, text: &str, size: usize) -> Result<usize> {
+fn whole(name: &str, text: &str, size: usize) -> Result<()> {
     if text.len() != size {
         let got = text.len();
         return Err(format!("{name} is incomplete or changed: {got} bytes, not {size}").into());
     }
+    Ok(())
+}
+
+/// A changed format must not look like a finished import.
+fn something(name: &str, count: usize) -> Result<usize> {
+    if count == 0 {
+        return Err(format!("nothing to import in {name}").into());
+    }
+    Ok(count)
+}
+
+fn import_sized(conn: &mut Connection, name: &str, text: &str, size: usize) -> Result<usize> {
+    whole(name, text, size)?;
+    something(name, store(conn, name, text)?)
+}
+
+/// One transaction.
+fn store(conn: &mut Connection, name: &str, text: &str) -> Result<usize> {
     let tx = conn.transaction()?;
     let count = if name.contains("strongs-hebrew") {
         import_strongs(&tx, text)?
@@ -104,10 +181,6 @@ fn import_sized(conn: &mut Connection, name: &str, text: &str, size: usize) -> R
     } else {
         import_words(&tx, text, hebrew)?
     };
-    // A changed format must not look like a finished import.
-    if count == 0 {
-        return Err(format!("nothing to import in {name}").into());
-    }
     tx.commit()?;
     Ok(count)
 }
@@ -424,6 +497,207 @@ pub fn definition(conn: &Connection, strongs: &str) -> Result<Option<Definition>
     Ok(found)
 }
 
+/// Lower case, without Greek accents, Hebrew points or the marks over a transliteration.
+pub(crate) fn folded(text: &str) -> impl Iterator<Item = char> + '_ {
+    text.chars()
+        .filter(|c| {
+            !matches!(c, '\u{300}'..='\u{36f}' | '\u{591}'..='\u{5bd}' | '\u{5bf}'..='\u{5c7}' | '\u{1fbd}')
+        })
+        .map(|c| match c {
+            // nearly all of a definition, so it goes first
+            c if c.is_ascii() => c.to_ascii_lowercase(),
+            c => unaccented(c.to_lowercase().next().unwrap_or(c)),
+        })
+}
+
+fn unaccented(c: char) -> char {
+    match c {
+        'ā' | 'é' | 'ē' | 'ō' => match c {
+            'ā' => 'a',
+            'ō' => 'o',
+            _ => 'e',
+        },
+        'ά'
+        | '\u{1f00}'..='\u{1f0f}'
+        | '\u{1f70}'
+        | '\u{1f71}'
+        | '\u{1f80}'..='\u{1f8f}'
+        | '\u{1fb0}'..='\u{1fbc}' => 'α',
+        'έ' | '\u{1f10}'..='\u{1f1f}' | '\u{1f72}' | '\u{1f73}' => 'ε',
+        'ή'
+        | '\u{1f20}'..='\u{1f2f}'
+        | '\u{1f74}'
+        | '\u{1f75}'
+        | '\u{1f90}'..='\u{1f9f}'
+        | '\u{1fc2}'..='\u{1fc7}'
+        | '\u{1fcc}' => 'η',
+        'ί'
+        | 'ϊ'
+        | 'ΐ'
+        | '\u{1f30}'..='\u{1f3f}'
+        | '\u{1f76}'
+        | '\u{1f77}'
+        | '\u{1fd0}'..='\u{1fdb}' => 'ι',
+        'ό' | '\u{1f40}'..='\u{1f4f}' | '\u{1f78}' | '\u{1f79}' => 'ο',
+        'ύ'
+        | 'ϋ'
+        | 'ΰ'
+        | '\u{1f50}'..='\u{1f5f}'
+        | '\u{1f7a}'
+        | '\u{1f7b}'
+        | '\u{1fe0}'..='\u{1fe3}'
+        | '\u{1fe6}'..='\u{1feb}' => 'υ',
+        'ώ'
+        | '\u{1f60}'..='\u{1f6f}'
+        | '\u{1f7c}'
+        | '\u{1f7d}'
+        | '\u{1fa0}'..='\u{1faf}'
+        | '\u{1ff2}'..='\u{1ffc}' => 'ω',
+        '\u{1fe4}' | '\u{1fe5}' | '\u{1fec}' => 'ρ',
+        'ς' => 'σ',
+        c => c,
+    }
+}
+
+/// The words of a text, each with a space on both sides, to find whole words in.
+fn spaced(text: &str) -> String {
+    let mut out = String::from(" ");
+    for c in folded(text) {
+        if c.is_alphanumeric() {
+            out.push(c);
+        } else if !out.ends_with(' ') {
+            out.push(' ');
+        }
+    }
+    if !out.ends_with(' ') {
+        out.push(' ');
+    }
+    out
+}
+
+/// One word without its dots and apostrophes: `a.ha.vah` is typed `ahavah`.
+fn letters(text: &str) -> String {
+    folded(text).filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// `G26`, `h430` or `430`: the language if given, and the number.
+fn strongs_number(text: &str) -> Option<(Option<char>, u32)> {
+    let language = text.chars().next()?.to_ascii_uppercase();
+    let language = matches!(language, 'G' | 'H').then_some(language);
+    let digits = &text[usize::from(language.is_some())..];
+    let digits = digits
+        .strip_suffix(|c: char| c.is_ascii_alphabetic())
+        .unwrap_or(digits);
+    let number = digits
+        .bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| digits.parse());
+    Some((language, number?.ok()?))
+}
+
+/// A dictionary entry with its texts already folded for [`search`].
+pub struct Entry {
+    /// Without the definition text: results do not carry it.
+    found: Definition,
+    number: Option<(Option<char>, u32)>,
+    gloss: String,
+    translit: String,
+    lemma: String,
+    meaning: String,
+}
+
+/// The loaded dictionary, kept in `Library` once it is whole.
+pub type Cache = Mutex<Option<Arc<[Entry]>>>;
+
+/// Every entry, ready to search. Once `complete`, it is read once and kept (about 14 MB of memory);
+/// before that it is read again each time, so a half-imported dictionary is never kept.
+/// Folding happens with the database unlocked. Not to be called inside `Library::with`.
+pub fn dictionary(library: &Library, complete: bool) -> Result<Arc<[Entry]>> {
+    let load = || -> Result<Arc<[Entry]>> {
+        let rows = library.with(|db| rows(db))?;
+        Ok(rows.into_iter().map(entry).collect())
+    };
+    if !complete {
+        return load();
+    }
+    let mut kept = library
+        .dictionary
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(entries) = &*kept {
+        return Ok(entries.clone());
+    }
+    let entries = load()?;
+    *kept = Some(entries.clone());
+    Ok(entries)
+}
+
+fn rows(conn: &Connection) -> Result<Vec<Definition>> {
+    let mut query = conn.prepare_cached(
+        "SELECT d.strongs, d.lemma, d.translit, d.gloss,
+             CASE WHEN d.meaning <> '' THEN d.meaning ELSE coalesce(s.meaning, '') END
+         FROM definitions d
+         LEFT JOIN strong_hebrew s ON s.strongs = substr(d.strongs, 1, 5)",
+    )?;
+    let rows = query.query_map([], |row| {
+        Ok(Definition {
+            strongs: row.get(0)?,
+            lemma: row.get(1)?,
+            translit: row.get(2)?,
+            gloss: row.get(3)?,
+            meaning: row.get(4)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn entry(mut d: Definition) -> Entry {
+    Entry {
+        number: strongs_number(&d.strongs),
+        gloss: spaced(&d.gloss),
+        translit: letters(&d.translit),
+        lemma: letters(&d.lemma),
+        meaning: spaced(&std::mem::take(&mut d.meaning)),
+        found: d,
+    }
+}
+
+/// Dictionary entries for an English word, a transliteration, an original word or a Strong's
+/// number: first the exact short meaning or word, then a word within the short meaning, then
+/// one within the definition.
+pub fn search(entries: &[Entry], q: &str, limit: usize) -> Vec<Definition> {
+    let q = q.trim();
+    let (number, words, word) = (strongs_number(q), spaced(q), letters(q));
+    if word.is_empty() {
+        return Vec::new();
+    }
+    let rank = |e: &Entry| {
+        if let Some((language, number)) = number {
+            e.number
+                .filter(|(l, n)| *n == number && (language.is_none() || *l == language))
+                .map(|_| 0)
+        } else if e.gloss == words || e.translit == word || e.lemma == word {
+            Some(0)
+        } else if e.gloss.contains(&words) {
+            Some(1)
+        } else {
+            e.meaning.contains(&words).then_some(2)
+        }
+    };
+    let mut found: Vec<(u8, &Definition)> = entries
+        .iter()
+        .filter_map(|e| Some((rank(e)?, &e.found)))
+        .collect();
+    // the shorter the short meaning, the closer it is to what was typed; numbers go in order
+    let length = |d: &Definition| if number.is_some() { 0 } else { d.gloss.len() };
+    found.sort_by(|(a, x), (b, y)| (a, length(x), &x.strongs).cmp(&(b, length(y), &y.strongs)));
+    found
+        .into_iter()
+        .take(limit)
+        .map(|(_, d)| d.clone())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -637,5 +911,67 @@ mod tests {
     fn strong_symbols_are_removed() {
         let text = "{nine} ([phrase] -teen), ([phrase]) arrow, [idiom] one [round] coin";
         assert_eq!(strong_text(text), "nine (-teen), arrow, one [round] coin");
+    }
+
+    #[test]
+    fn pieces_import_the_same_words() {
+        let whole = loaded();
+        let pieces = Connection::open_in_memory().unwrap();
+        pieces.execute_batch(SCHEMA).unwrap();
+        let pieces = Mutex::new(pieces);
+        for (name, text) in SAMPLES {
+            in_turns(&pieces, name, text, text.len(), 1).unwrap();
+        }
+        let dump = |conn: &Connection| -> Vec<String> {
+            let sql =
+                "SELECT concat_ws('|', book, chapter, verse, position, original, gloss, strongs)
+                       FROM words UNION ALL SELECT concat_ws('|', strongs, meaning) FROM definitions
+                       UNION ALL SELECT concat_ws('|', strongs, meaning) FROM strong_hebrew";
+            let mut query = conn.prepare(sql).unwrap();
+            let rows = query.query_map([], |r| r.get(0)).unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        assert_eq!(dump(&pieces.lock().unwrap()), dump(&whole));
+        // a wrong size or a changed format is refused here too
+        assert!(import_in_turns(&pieces, "TBESG", "short").is_err());
+        assert!(in_turns(&pieces, "TBESG", "notes\n", 6, 1).is_err());
+    }
+
+    #[test]
+    fn dictionary_search() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch(
+            "INSERT INTO definitions VALUES
+                 ('G0025', 'ἀγαπάω', 'agapaō', 'to love', 'to love, to esteem'),
+                 ('G0026', 'ἀγάπη', 'agapē', 'love', 'affection'),
+                 ('G0430', 'ἀνέχομαι', 'anechomai', 'to endure', 'to bear with in love'),
+                 ('G5368', 'φιλέω', 'phileō', 'to kiss', 'lovely is not it'),
+                 ('H0160', 'אַהֲבָה', 'a.ha.vah', 'love', ''),
+                 ('H0430G', 'אֱלֹהִים', 'e.lo.him', 'God', '');
+             INSERT INTO strong_hebrew VALUES ('H0430', 'gods; the Lord God');",
+        )
+        .unwrap();
+        let entries: Vec<Entry> = rows(&conn).unwrap().into_iter().map(entry).collect();
+        let found = |q: &str| -> Vec<String> {
+            let found = search(&entries, q, 20);
+            found.into_iter().map(|d| d.strongs).collect()
+        };
+        // exact short meaning, then a word in it, then the definition; "lovely" is another word
+        assert_eq!(found("Love"), ["G0026", "H0160", "G0025", "G0430"]);
+        assert_eq!(search(&entries, "love", 2).len(), 2);
+        assert_eq!(found("the lord"), ["H0430G"]);
+        for spelled in ["agape", "AGAPĒ", "ἀγάπη", "αγαπη"] {
+            assert_eq!(found(spelled), ["G0026"], "{spelled}");
+        }
+        for spelled in ["ahavah", "אהבה", "אַהֲבָה"] {
+            assert_eq!(found(spelled), ["H0160"], "{spelled}");
+        }
+        assert_eq!(found("G26"), ["G0026"]);
+        assert_eq!(found("h430"), ["H0430G"]);
+        assert_eq!(found("430"), ["G0430", "H0430G"]);
+        assert!(
+            found("\"*").is_empty() && found("  ").is_empty() && found("G99999999999").is_empty()
+        );
     }
 }

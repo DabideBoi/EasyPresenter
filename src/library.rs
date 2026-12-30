@@ -24,7 +24,7 @@ CREATE TABLE IF NOT EXISTS setting(key TEXT PRIMARY KEY, value TEXT NOT NULL) WI
 ";
 
 /// Every module's tables; at each start these must be safe to run and, once made, write nothing.
-const SCHEMAS: &[&str] = &[SCHEMA, crate::hymns::SCHEMA];
+const SCHEMAS: &[&str] = &[SCHEMA, crate::hymns::SCHEMA, crate::words::SCHEMA];
 
 const BACKUPS_KEPT: usize = 7;
 
@@ -46,6 +46,7 @@ pub struct Verse {
 pub struct Library {
     // shortcut: one connection, so reads wait for an import; add a read connection if that shows
     db: Mutex<Connection>,
+    pub(crate) dictionary: crate::words::Cache,
 }
 
 impl Library {
@@ -61,7 +62,10 @@ impl Library {
         if version != 1 {
             db.pragma_update(None, "user_version", 1)?;
         }
-        Ok(Library { db: Mutex::new(db) })
+        Ok(Library {
+            db: Mutex::new(db),
+            dictionary: Default::default(),
+        })
     }
 
     /// Calling another `Library` method inside `f` deadlocks.
@@ -215,7 +219,10 @@ mod tests {
         let log = std::fs::metadata(dir.path().join("library.db-wal")).map_or(0, |m| m.len());
         assert_eq!(log, 0, "bytes written by opening");
         drop(again);
-        assert!(std::fs::read(&path).unwrap() == before, "library.db changed");
+        assert!(
+            std::fs::read(&path).unwrap() == before,
+            "library.db changed"
+        );
     }
 
     #[test]
@@ -290,5 +297,24 @@ mod tests {
         drop(lib);
         let lib = Library::open(&path).unwrap();
         assert_eq!(lib.setting("pin").unwrap().as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn an_older_library_gains_the_word_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.db");
+        {
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch(SCHEMA).unwrap();
+            db.execute_batch(crate::hymns::SCHEMA).unwrap();
+            db.execute("INSERT INTO setting VALUES ('pin', 'kept')", [])
+                .unwrap();
+        }
+        let lib = Library::open(&path).unwrap();
+        assert_eq!(lib.setting("pin").unwrap().as_deref(), Some("kept"));
+        let words = lib.with(|db| crate::words::words(db, 43, 3, 16));
+        assert!(words.unwrap().is_empty());
+        let love = lib.with(|db| crate::words::definition(db, "G25"));
+        assert!(love.unwrap().is_none());
     }
 }

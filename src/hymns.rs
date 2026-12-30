@@ -203,10 +203,21 @@ pub fn delete(db: &Connection, id: i64) -> Result<()> {
     Ok(())
 }
 
-/// Lowercase words between single spaces: no chords, punctuation or apostrophes.
+/// Lower-case words, each after a space, without accents, apostrophes or punctuation.
 fn words(text: &str) -> String {
-    let plain: String = text.lines().map(|l| line(l).text + "\n").collect();
-    let plain = plain.to_lowercase().replace(['\'', '’'], "");
+    let plain: String = crate::words::folded(text)
+        .filter(|c| !matches!(c, '\'' | '‘' | '’'))
+        .map(|c| match c {
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+            'è' | 'ê' | 'ë' => 'e',
+            'ì' | 'í' | 'î' | 'ï' => 'i',
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' => 'o',
+            'ù' | 'ú' | 'û' | 'ü' => 'u',
+            'ç' => 'c',
+            'ñ' => 'n',
+            c => c,
+        })
+        .collect();
     let mut out = String::new();
     for word in plain.split(|c: char| !c.is_alphanumeric()) {
         if !word.is_empty() {
@@ -217,32 +228,54 @@ fn words(text: &str) -> String {
     out
 }
 
-/// Number first, then title, then lyrics.
-pub fn find(db: &Connection, query: &str, limit: usize) -> Result<Vec<Hymn>> {
-    let wanted = words(query);
-    if wanted.is_empty() {
+/// Hymns whose title has every typed word at the start of a word: first the titles that start
+/// with the whole text, then by alphabet. With `lyrics`, then the hymns matched only by their
+/// words, those with all of them in one line first, each with the line to show.
+pub fn find(
+    db: &Connection,
+    query: &str,
+    lyrics: bool,
+    limit: usize,
+) -> Result<Vec<(Hymn, Option<String>)>> {
+    let typed = words(query);
+    if typed.is_empty() {
         return Ok(Vec::new());
     }
-    let number: Option<u32> = query.trim().parse().ok();
+    let wanted: Vec<String> = typed.split_whitespace().map(|w| format!(" {w}")).collect();
+    let all = |text: &str| wanted.iter().all(|w| text.contains(w));
     // shortcut: reads every hymn on each search, use an FTS5 table past a few thousand songs
-    let mut statement = db.prepare(&format!("{SELECT} ORDER BY number, title"))?;
+    let mut statement = db.prepare(SELECT)?;
     let mut hits = Vec::new();
     for hymn in statement.query_map([], from_row)? {
         let hymn = hymn?;
-        let rank = if number.is_some() && hymn.number == number {
-            0
-        } else if words(&hymn.title).contains(&wanted) {
-            1
-        } else if number.is_none() && words(&hymn.lyrics).contains(&wanted) {
-            // a number would match every stanza label
-            2
+        let title = words(&hymn.title);
+        let (rank, shown) = if title.starts_with(&typed) {
+            (0, None)
+        } else if all(&title) {
+            (1, None)
+        } else if lyrics {
+            // without chords and stanza labels
+            let lines: Vec<(String, String)> = sections(&hymn.lyrics)
+                .into_iter()
+                .flat_map(|s| s.lines)
+                .map(|l| (words(&l.text), l.text))
+                .collect();
+            if let Some((_, line)) = lines.iter().find(|(w, _)| all(w)) {
+                (2, Some(line.clone()))
+            } else if all(&lines.iter().map(|(w, _)| w.as_str()).collect::<String>()) {
+                let any = |(w, _): &&(String, String)| wanted.iter().any(|x| w.contains(x));
+                (3, lines.iter().find(any).map(|(_, line)| line.clone()))
+            } else {
+                continue;
+            }
         } else {
             continue;
         };
-        hits.push((rank, hymn));
+        hits.push(((rank, title, hymn.id), hymn, shown));
     }
-    hits.sort_by_key(|(rank, _)| *rank);
-    Ok(hits.into_iter().take(limit).map(|(_, h)| h).collect())
+    hits.sort_by(|a, b| a.0.cmp(&b.0));
+    let hits = hits.into_iter().take(limit);
+    Ok(hits.map(|(_, hymn, shown)| (hymn, shown)).collect())
 }
 
 fn blob(db: &Connection, sql: &str, id: i64) -> Result<Option<Vec<u8>>> {
@@ -553,27 +586,70 @@ mod tests {
         assert!(save(&db, &h).is_err());
     }
 
+    /// The titles found, and for a match in the words the line shown.
+    fn found(db: &Connection, q: &str, lyrics: bool) -> Vec<(String, Option<String>)> {
+        let hits = find(db, q, lyrics, 10).unwrap();
+        hits.into_iter().map(|(h, line)| (h.title, line)).collect()
+    }
+
+    fn titles(db: &Connection, q: &str, lyrics: bool) -> Vec<String> {
+        found(db, q, lyrics).into_iter().map(|f| f.0).collect()
+    }
+
     #[test]
-    fn find_by_number_title_and_lyrics() {
+    fn find_by_title() {
         let db = db();
-        save(&db, &hymn(518, "Shall We Gather", &decode(RIVER))).unwrap();
-        save(&db, &hymn(7, "Joyful Joyful We Adore Thee", JOYFUL)).unwrap();
-        save(&db, &hymn(9, "Chorded", "A[G]maz[C]ing grace joyful")).unwrap();
-        let numbers = |q: &str| -> Vec<u32> {
-            find(&db, q, 10)
-                .unwrap()
-                .iter()
-                .filter_map(|h| h.number)
-                .collect()
-        };
-        assert_eq!(numbers("7"), [7]);
-        assert_eq!(numbers("1"), [0u32; 0]);
-        assert_eq!(numbers("joyful"), [7, 9]); // title before lyrics
-        assert_eq!(numbers("God of glory Lord of"), [7]);
-        assert_eq!(numbers("heavn reflect"), [7]);
-        assert_eq!(numbers("amazing"), [9]);
-        assert_eq!(numbers("\"*"), [0u32; 0]);
-        assert_eq!(find(&db, "joyful", 1).unwrap().len(), 1);
+        let joyful = "Joyful Joyful We Adore Thee";
+        for (number, title) in [
+            (7, joyful),
+            (8, "O God, Our Help in Ages Past"),
+            (9, "Come, Thou Fount"),
+            (10, "Sing, O Come"),
+            (11, "Jésus, the Very Thought"),
+            (12, "God’s Way"),
+        ] {
+            save(&db, &hymn(number, title, "1. a line\nhidden in the middle")).unwrap();
+        }
+        assert_eq!(titles(&db, "joyful adore", false), [joyful]);
+        assert_eq!(titles(&db, "ador JOY", false), [joyful]);
+        assert_eq!(titles(&db, "o god our", false), ["O God, Our Help in Ages Past"]);
+        // the title that starts with it, then by alphabet
+        assert_eq!(titles(&db, "come", false), ["Come, Thou Fount", "Sing, O Come"]);
+        assert_eq!(titles(&db, "come thou", false), ["Come, Thou Fount"]);
+        assert_eq!(titles(&db, "jesus", false), ["Jésus, the Very Thought"]);
+        for spelled in ["gods way", "god's", "GOD’S WAY"] {
+            assert_eq!(titles(&db, spelled, false), ["God’s Way"], "{spelled}");
+        }
+        // only the start of a word, no number, no words of the hymn
+        for nothing in ["oyful", "7", "hidden in the middle", "\"*", "  "] {
+            assert!(titles(&db, nothing, false).is_empty(), "{nothing}");
+        }
+        assert_eq!(find(&db, "o", false, 1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn find_by_lyrics_too() {
+        let db = db();
+        let save = |title: &str, lyrics: &str| save(&db, &hymn(1, title, lyrics)).unwrap();
+        save("Apart", "1. amazing things\nand then\nsweet grace");
+        save("Chorded", "1. first line\nA[G]maz[C]ing gr[D]ace, how sweet\nlast");
+        save("Grace Amazing", "1. nothing");
+        let line = |text: &str| Some(text.to_string());
+        assert_eq!(titles(&db, "amazing grace", false), ["Grace Amazing"]);
+        // title first, then the words together in a line, then spread over the hymn
+        assert_eq!(
+            found(&db, "amazing grace", true),
+            [
+                ("Grace Amazing".into(), None),
+                ("Chorded".into(), line("Amazing grace, how sweet")),
+                ("Apart".into(), line("amazing things")),
+            ]
+        );
+        assert_eq!(
+            found(&db, "how sweet", true),
+            [("Chorded".into(), line("Amazing grace, how sweet"))]
+        );
+        assert!(titles(&db, "1", true).is_empty());
     }
 
     const BASE: &str = "https://www.hymnsite.com/baptist/";
@@ -615,7 +691,7 @@ mod tests {
         assert_eq!(*seen.borrow(), [(1, 3), (2, 3), (3, 3)]);
         {
             let db = db.lock().unwrap();
-            let river = &find(&db, "518", 1).unwrap()[0];
+            let river = &find(&db, "gather", false, 1).unwrap()[0].0;
             assert_eq!(river.title, "Shall We Gather at the River");
             assert_eq!(river.author, "Robert Lowry");
             assert_eq!(river.composer, "Robert Lowry");
@@ -630,7 +706,7 @@ mod tests {
             assert!(river.has_music && river.has_score);
             assert_eq!(music(&db, river.id).unwrap().unwrap(), b"MThd-plain");
             assert_eq!(score(&db, river.id).unwrap().unwrap(), b"%PDF-score");
-            let joyful = &find(&db, "7", 1).unwrap()[0];
+            let joyful = &find(&db, "joyful", false, 1).unwrap()[0].0;
             assert!(!joyful.has_music && !joyful.has_score);
         }
 
@@ -662,7 +738,7 @@ mod tests {
             assert!(asked.get() <= downloads + 1);
         }
         import(&db, &site, &|| true, &|_, _| {}).unwrap();
-        let river = &find(&db.lock().unwrap(), "518", 1).unwrap()[0];
+        let river = &find(&db.lock().unwrap(), "gather", false, 1).unwrap()[0].0;
         assert!(river.has_music && river.has_score);
         let count = "SELECT count(*) FROM hymns";
         let stored: i64 = db.lock().unwrap().query_row(count, [], |r| r.get(0)).unwrap();
@@ -678,7 +754,7 @@ mod tests {
             u => site(u),
         };
         assert_eq!(import(&db, &fetch, &|| true, &|_, _| {}).unwrap(), 2);
-        let mut river = find(&db.lock().unwrap(), "518", 1).unwrap().remove(0);
+        let mut river = find(&db.lock().unwrap(), "gather", false, 1).unwrap().remove(0).0;
         assert!(!river.has_music && !river.has_score);
         river.title = "Gather".into();
         river.lyrics = "my words".into();
@@ -711,13 +787,16 @@ mod tests {
     fn an_edited_title_is_not_imported_twice() {
         let db = Mutex::new(db());
         import(&db, &site, &|| true, &|_, _| {}).unwrap();
-        let mut river = find(&db.lock().unwrap(), "518", 1).unwrap().remove(0);
+        let mut river = find(&db.lock().unwrap(), "gather", false, 1).unwrap().remove(0).0;
         river.title = "New title".into();
         save(&db.lock().unwrap(), &river).unwrap();
         import(&db, &site, &|| true, &|_, _| {}).unwrap();
-        let rows = find(&db.lock().unwrap(), "518", 10).unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].title, "New title");
+        let count = |sql| {
+            let db = db.lock().unwrap();
+            db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap()
+        };
+        assert_eq!(count("SELECT count(*) FROM hymns WHERE number = 518"), 1);
+        assert_eq!(count("SELECT count(*) FROM hymns WHERE title = 'New title'"), 1);
     }
 
     /// A sitemap of `hymns` hymns, with only the pages numbered in `up` answering.

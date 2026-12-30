@@ -1,6 +1,6 @@
 //! The real server on port 0, driven with `ureq`.
 
-use easypresenter::import::import_bible;
+use easypresenter::import::{WordsImport, import_bible};
 use easypresenter::library::Library;
 use easypresenter::live::{Hub, State};
 use easypresenter::music;
@@ -8,7 +8,7 @@ use easypresenter::server::{App, router};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,8 @@ struct Server {
     base: String,
     agent: ureq::Agent,
     hub: Arc<Hub>,
+    lib: Arc<Library>,
+    words: Arc<Mutex<WordsImport>>,
     _runtime: tokio::runtime::Runtime,
     _dir: tempfile::TempDir,
 }
@@ -36,8 +38,10 @@ fn server_on(pause: Duration, fetch: fn(&str) -> easypresenter::Result<Vec<u8>>)
         {"verse": 17, "text": "See John 3:16 above"}]}]}]});
     import_bible(&lib, "KJV", &bible.to_string()).unwrap();
     let hub = Arc::new(Hub::load(lib.clone()).unwrap());
+    let words = Arc::new(Mutex::default());
     let app = App {
-        lib,
+        lib: lib.clone(),
+        words: Arc::clone(&words),
         hub: hub.clone(),
         projector: None,
         follow_url: "http://192.168.1.2:8080/".into(),
@@ -61,6 +65,8 @@ fn server_on(pause: Duration, fetch: fn(&str) -> easypresenter::Result<Vec<u8>>)
         base,
         agent: config.build().into(),
         hub,
+        lib,
+        words,
         _runtime: runtime,
         _dir: dir,
     }
@@ -306,6 +312,7 @@ fn pages_are_served() {
     check("/projector", "projector.html");
     check("/control", "control.html");
     check("/musicians", "musicians.html");
+    check("/about", "about.html");
     for entry in std::fs::read_dir("web").unwrap() {
         let name = entry.unwrap().file_name().into_string().unwrap();
         check(&format!("/web/{name}"), &name);
@@ -344,7 +351,11 @@ fn other_web_sites_are_refused() {
 fn pages_load_nothing_external() {
     for entry in std::fs::read_dir("web").unwrap() {
         let path = entry.unwrap().path();
-        let text = std::fs::read_to_string(&path).unwrap();
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        // the credits must link to their sources; a link loads nothing
+        if path.ends_with("about.html") {
+            text = text.replace("<a href=\"https://", "<a href=\"");
+        }
         for banned in ["http://", "https://", "innerHTML"] {
             assert!(!text.contains(banned), "{path:?} has {banned}");
         }
@@ -447,10 +458,30 @@ fn tiny_bank() -> Vec<u8> {
 }
 
 fn save_hymn(s: &Server, cookie: &str, number: u32, title: &str, lyrics: &str) -> i64 {
-    let body = json!({"number": number, "title": title, "lyrics": lyrics});
+    let body = json!({"title": title, "lyrics": lyrics});
     let (status, saved, _) = s.post("/api/hymns", cookie, body);
     assert_eq!(status, 200, "{saved}");
-    saved["id"].as_i64().unwrap()
+    let id = saved["id"].as_i64().unwrap();
+    // as an imported hymn has
+    s.lib
+        .with(|db| {
+            db.execute(
+                &format!("UPDATE hymns SET number = {number} WHERE id = {id}"),
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    id
+}
+
+fn number_of(s: &Server, id: i64) -> Option<u32> {
+    s.lib
+        .with(|db| {
+            let sql = "SELECT number FROM hymns WHERE id = ?1";
+            Ok(db.query_row(sql, [id], |r| r.get(0))?)
+        })
+        .unwrap()
 }
 
 fn json_of(s: &Server, path: &str, cookie: &str) -> Value {
@@ -468,7 +499,7 @@ fn until(mut done: impl FnMut() -> bool) {
 }
 
 #[test]
-fn search_marks_hymns_and_keeps_verses_first() {
+fn search_marks_hymns_apart_from_verses() {
     let s = server();
     let cookie = s.sign_in();
     let id = save_hymn(
@@ -481,13 +512,11 @@ fn search_marks_hymns_and_keeps_verses_first() {
     let found = json_of(&s, "/api/search?q=God%20loved%20the%20world", &cookie);
     assert_eq!(found[0]["title"], "John 3:16", "{found}");
     assert!(found[0]["hymn"].is_null());
-    assert_eq!(found[1]["hymn"], id, "{found}");
-    assert!(found[1]["passage"].is_null());
-    assert_eq!(found[1]["title"], "Hymn 7 · God So Loved");
+    let found = json_of(&s, "/api/search?q=God%20loved%20the%20world&in=hymn&lyrics=1", &cookie);
+    assert_eq!(found[0]["hymn"], id, "{found}");
+    assert!(found[0]["passage"].is_null());
+    assert_eq!(found[0]["title"], "God So Loved");
 
-    let number = json_of(&s, "/api/search?q=7", &cookie);
-    assert_eq!(number[0]["hymn"], id);
-    assert_eq!(number.as_array().unwrap().len(), 1, "{number}");
     assert_eq!(
         json_of(&s, "/api/search?q=John%203:16", &cookie)[0]["title"],
         "John 3:16"
@@ -585,7 +614,7 @@ fn import_runs_once_at_a_time_stops_and_continues() {
     assert!(done["message"].as_str().unwrap().contains("Done"), "{done}");
     // the sound bank came with the hymns, and an imported hymn says so
     assert_eq!(json_of(&s, "/api/info", &cookie)["sounds"], true);
-    let found = json_of(&s, "/api/search?q=7", &cookie);
+    let found = json_of(&s, "/api/search?q=shall&in=hymn", &cookie);
     let id = found[0]["hymn"].as_i64().unwrap();
     let path = format!("/api/hymns/{id}");
     assert_eq!(json_of(&s, &path, &cookie)["imported"], true);
@@ -623,7 +652,7 @@ fn an_import_backs_up_first_and_leaves_edits_alone() {
         until(|| json_of(&s, "/api/import", &cookie)["running"] == false);
     };
     import();
-    let id = json_of(&s, "/api/search?q=7", &cookie)[0]["hymn"]
+    let id = json_of(&s, "/api/search?q=shall&in=hymn", &cookie)[0]["hymn"]
         .as_i64()
         .unwrap();
     let body = json!({"id": id, "number": 7, "title": "Ours", "lyrics": "1. our own words"});
@@ -698,7 +727,7 @@ fn music_plays_only_what_was_asked_for() {
     let cookie = s.sign_in();
     assert_eq!(s.post("/api/import", &cookie, json!({"run": true})).0, 200);
     until(|| json_of(&s, "/api/import", &cookie)["running"] == false);
-    let id = json_of(&s, "/api/search?q=7", &cookie)[0]["hymn"]
+    let id = json_of(&s, "/api/search?q=shall&in=hymn", &cookie)[0]["hymn"]
         .as_i64()
         .unwrap();
     let play = json!({"hymn": id, "verses": 2, "instrument": "organ"});
@@ -760,7 +789,7 @@ fn without_the_sound_bank_hymns_still_work() {
     assert_eq!(s.post("/api/import", &cookie, json!({"run": true})).0, 200);
     until(|| json_of(&s, "/api/import", &cookie)["running"] == false);
     assert_eq!(json_of(&s, "/api/info", &cookie)["sounds"], false);
-    let id = json_of(&s, "/api/search?q=7", &cookie)[0]["hymn"]
+    let id = json_of(&s, "/api/search?q=shall&in=hymn", &cookie)[0]["hymn"]
         .as_i64()
         .unwrap();
     assert_eq!(s.post("/api/show", &cookie, json!({"hymn": id})).0, 200);
@@ -773,4 +802,145 @@ fn without_the_sound_bank_hymns_still_work() {
             .is_some_and(|m| m.state == State::Stopped)
     });
     assert!(s.hub.current().music.unwrap().note.contains("sound bank"));
+}
+
+// ── Greek and Hebrew ──
+
+const WORDS: &str = "/api/words?book=43&chapter=3&start=16&end=17";
+
+#[test]
+fn greek_words_are_listed_defined_and_shown() {
+    let s = server();
+    let cookie = s.sign_in();
+    for path in [WORDS, "/api/definition?strongs=G25", "/api/words/status"] {
+        assert_eq!(s.get(path, "").0, 401, "{path}");
+    }
+    assert_eq!(s.post("/api/show", "", json!({"definition": "G25"})).0, 401);
+    // the credits need no PIN
+    let (status, about) = s.get("/about", "");
+    assert!(status == 200 && about.contains("STEPBible.github.io/STEPBible-Data"), "{about}");
+
+    s.words.lock().unwrap().running = true;
+    let list = json_of(&s, WORDS, &cookie);
+    assert!(list["note"].as_str().unwrap().contains("still being downloaded"), "{list}");
+    s.words.lock().unwrap().running = false;
+    let list = json_of(&s, WORDS, &cookie);
+    assert!(list["note"].as_str().unwrap().contains("not downloaded yet"), "{list}");
+    let (status, body) = s.get("/api/definition?strongs=G25", &cookie);
+    assert!(status == 404 && body.contains("not downloaded yet"), "{body}");
+
+    s.lib
+        .with(|db| {
+            db.execute_batch(
+                "INSERT INTO words VALUES (43, 3, 16, 1, 'ἠγάπησεν', 'ēgapēsen', 'loved', 'G0025');
+                 INSERT INTO definitions VALUES ('G0025', 'ἀγαπάω', 'agapaō', 'to love', '<i>as is</i>');",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    s.words.lock().unwrap().complete = true;
+    let list = json_of(&s, WORDS, &cookie);
+    assert_eq!(list["note"], "");
+    assert_eq!(list["verses"][0]["n"], 16);
+    assert_eq!(list["verses"][0]["words"][0]["original"], "ἠγάπησεν");
+    // a verse without words is listed, so the page can say so
+    assert_eq!(list["verses"][1], json!({"n": 17, "words": []}));
+
+    let love = json_of(&s, "/api/definition?strongs=G25", &cookie);
+    assert_eq!((love["strongs"].as_str(), love["meaning"].as_str()), (Some("G0025"), Some("<i>as is</i>")));
+    assert_eq!(s.get("/api/definition?strongs=G9999", &cookie).0, 404);
+
+    let (status, screen, _) = s.post("/api/show", &cookie, json!({"definition": "G25"}));
+    assert_eq!((status, screen["title"].as_str()), (200, Some("to love · G0025")), "{screen}");
+    assert_eq!(screen["lines"], json!(["<i>as is</i>"]));
+    assert_eq!(s.post("/api/show", &cookie, json!({"definition": "nope"})).0, 400);
+    assert_eq!(json_of(&s, "/api/words/status", &cookie)["complete"], true);
+}
+
+#[test]
+fn the_search_takes_one_category_at_a_time() {
+    let s = server();
+    let cookie = s.sign_in();
+    save_hymn(&s, &cookie, 16, "Love divine", "1. all loves excelling");
+    let find = |q: &str, within: &str| -> Vec<Value> {
+        let path = format!("/api/search?q={q}{within}");
+        serde_json::from_value(json_of(&s, &path, &cookie)).unwrap()
+    };
+    let titles = |found: Vec<Value>| -> Vec<String> {
+        found.iter().map(|f| f["title"].as_str().unwrap().into()).collect()
+    };
+
+    // nothing downloaded: Dictionary says so, the others work as before
+    let (status, body) = s.get("/api/search?q=love&in=dictionary", &cookie);
+    assert!(status == 400 && body.contains("not downloaded yet"), "{body}");
+
+    s.lib
+        .with(|db| {
+            for n in 1..=5 {
+                db.execute(
+                    "INSERT INTO definitions VALUES (?1, 'ἀγάπη', 'agapē', 'love', '')",
+                    [format!("G000{n}")],
+                )?;
+            }
+            db.execute("INSERT INTO definitions VALUES ('H0016', 'אָב', 'av', 'father', '')", [])?;
+            Ok(())
+        })
+        .unwrap();
+    s.words.lock().unwrap().complete = true;
+
+    // without `in` it is the Bible; neither brings in the others
+    assert_eq!(titles(find("love", "")), ["John 3:16"]);
+    assert_eq!(titles(find("love", "&in=bible")), ["John 3:16"]);
+    assert_eq!(titles(find("love", "&in=hymn")), ["Love divine"]);
+    let words = find("love", "&in=dictionary");
+    assert_eq!(words.len(), 5);
+    assert_eq!(
+        words[0],
+        json!({"definition": "G0001", "lemma": "ἀγάπη", "title": "agapē · G0001", "preview": "love"})
+    );
+    // a number is the Strong's number in Dictionary, no hymn anywhere
+    assert!(find("16", "&in=hymn").is_empty());
+    assert_eq!(titles(find("16", "&in=dictionary")), ["av · H0016"]);
+    assert!(find("16", "&in=bible").iter().all(|f| f["hymn"].is_null()));
+    assert_eq!(titles(find("John%203:16", "")), ["John 3:16", "John 3:17"]);
+    assert_eq!(find("zzz", "&in=dictionary"), Vec::<Value>::new());
+    for bad in ["films", "all", ""] {
+        assert_eq!(s.get(&format!("/api/search?q=love&in={bad}"), &cookie).0, 400, "{bad}");
+    }
+}
+
+#[test]
+fn hymns_go_by_title_and_their_numbers_stay_hidden() {
+    let s = server();
+    let cookie = s.sign_in();
+    let lyrics = "1. first line\n[G]a quiet middle line\n\n2. two";
+    let id = save_hymn(&s, &cookie, 731, "Still Waters", lyrics);
+    let search = |q: &str| json_of(&s, &format!("/api/search?q={q}"), &cookie);
+
+    // a number or a line of the words finds nothing until Lyrics is on
+    for q in ["731&in=hymn", "quiet%20middle&in=hymn", "731&in=hymn&lyrics=1"] {
+        assert_eq!(search(q), json!([]), "{q}");
+    }
+    let found = search("quiet%20middle&in=hymn&lyrics=1");
+    assert_eq!(
+        found,
+        json!([{"hymn": id, "title": "Still Waters", "preview": "a quiet middle line"}])
+    );
+    assert_eq!(search("still&in=hymn")[0]["preview"], "first line");
+
+    let body = json!({"id": id, "title": "Still Water", "lyrics": lyrics});
+    assert_eq!(s.post("/api/hymns", &cookie, body).0, 200);
+    assert_eq!(number_of(&s, id), Some(731), "editing keeps it");
+
+    let (_, screen, _) = s.post("/api/show", &cookie, json!({"hymn": id}));
+    assert_eq!(screen["title"], "Still Water");
+    let shown = [
+        screen.to_string(),
+        search("still&in=hymn").to_string(),
+        s.get(&format!("/api/preview?hymn={id}"), &cookie).1,
+        s.get(&format!("/api/hymns/{id}"), &cookie).1,
+    ];
+    for text in shown {
+        assert!(!text.contains("731") && !text.contains("number"), "{text}");
+    }
 }

@@ -11,6 +11,7 @@ It can:
 - show hymns, and play their accompaniment on the church computer
 - show Canva designs and YouTube videos (these two need internet)
 - show musicians the whole song with its chords
+- show the Greek or Hebrew words behind a verse, and their meanings
 
 ## Before you start
 
@@ -52,15 +53,22 @@ The address can change if the router gives the computer a new one. Reserving the
 
 **Import them once.** On the control page open **Settings**, then **Import hymns**. It brings in the Baptist Hymnal hymns from HymnSite, and the sounds for the music (32 MB). This needs internet, this once, and takes an hour or more, because HymnSite is asked for one file at a time. You may close the page meanwhile. You can stop it and continue later.
 
-- **Find a hymn:** type its number, its title or some of its words in the search box. Hymns are marked **HYMN**.
+- **Find a hymn:** choose **Hymns**, then type words from its title. To search the words of the hymns as well, press **Lyrics** beside the search box. Hymns are marked **HYMN**.
 - **Show it:** tap it, then **Show on projector**. **NEXT** and **BACK** move through the stanzas and the refrain. You move the words yourself; they do not follow the music.
 - **Music:** buttons appear below BACK and NEXT for hymns that have music. Choose the number of verses and piano or organ, then **Play**. The sound comes from the church computer. The line above the buttons says whether it is really playing. **BLANK**, **NEXT** and **BACK** leave it running; showing something else stops it.
 - **Your own songs:** **+ New song**, or **Edit song** under a preview. Leave a blank line between stanzas, start each with `1.` `2.` `3.`, and start the refrain with `Refrain:`. Chords go in square brackets: `[G]Amazing [C]grace`.
-- **Numbers:** they are HymnSite's. If your hymn book numbers a hymn differently, edit the number.
 - **Deleting:** an imported hymn that you delete comes back at the next import.
 - **Musicians:** they open the Follow along address with `musicians` added at the end.
 
 Nobody has yet judged how loud the music sounds on church speakers. Try it before a service.
+
+## Greek and Hebrew
+
+After the first start the program downloads the Greek and Hebrew words (about 110 MB) by itself, while you use it. The control page shows how far it is. If it does not finish, it tries again at the next start.
+
+The search box looks in one place at a time. The buttons under it choose which: **Bible**, **Dictionary** or **Hymns**. It starts on **Bible** and remembers your last choice. In **Dictionary** type an English word (love), the Greek or Hebrew word in English letters (agape) or a Strong's number (G26).
+
+Tap a verse, then **Greek words** or **Hebrew words**. Tap a word to read its meaning, and **Show on projector** to put it on screen. **NEXT** and **BACK** move through a long meaning. Who made the words and dictionaries is listed under **Settings**, **About and credits**.
 
 ## Canva and YouTube
 
@@ -97,6 +105,8 @@ It has not been proven on a real Windows computer yet. It was only tried with Wi
 - Hymns: [HymnSite](https://www.hymnsite.com), which says its texts and MIDI files are from public-domain sources.
 - Music sounds: [GeneralUser GS](https://github.com/mrbumpy409/GeneralUser-GS) by S. Christian Collins.
 - Search topics: [OpenBible.info](https://www.openbible.info), used under [CC BY](https://creativecommons.org/licenses/by/4.0/).
+- Greek and Hebrew: [STEPBible.org](https://STEPBible.github.io/STEPBible-Data), Tyndale House Cambridge, used under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+- Hebrew meanings: Strong's dictionary, data by [Open Scriptures](https://github.com/openscriptures/strongs), CC BY-SA.
 - Bible text files: [scrollmapper/bible_databases](https://github.com/scrollmapper/bible_databases).
 
 ## For programmers
