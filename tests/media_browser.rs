@@ -2,7 +2,7 @@
 use std::{path::Path, process::{Child, Command, Stdio}, sync::{Arc, Mutex}, time::Duration};
 
 use axum::{Router, extract::{Path as Seg, State}, response::Html, routing::get};
-use easypresenter::media::{Browser, Media, Video};
+use easypresenter::{media::{Browser, Media, Video}, platform::PORT_FILE};
 use tokio::time::{Instant, sleep};
 
 type Log = Arc<Mutex<Vec<String>>>;
@@ -11,6 +11,7 @@ type Log = Arc<Mutex<Vec<String>>>;
 const SLIDES: &str = r#"<!DOCTYPE html><button aria-label="Go to page">1 / 3</button><p>Lesson 3/4</p><video muted></video><canvas></canvas><script>
 let n = 1, over = false;
 const say = s => fetch('/report/' + s), counter = document.querySelector('button');
+say('webdriver-' + navigator.webdriver);
 if (location.search === '?nocounter') counter.remove();
 addEventListener('keydown', e => {
   if (location.search === '?freeze') for (;;);
@@ -84,9 +85,11 @@ impl Drop for Chromium {
 }
 
 fn chromium(profile: &Path, url: &str) -> Chromium {
-    let _ = std::fs::remove_file(profile.join("DevToolsActivePort"));
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    std::fs::write(profile.join(PORT_FILE), port.to_string()).unwrap();
     let child = Command::new("chromium")
-        .args(["--headless=new", "--remote-debugging-port=0", "--no-first-run"])
+        .args(["--headless=new", "--no-first-run"])
+        .arg(format!("--remote-debugging-port={port}"))
         .args(["--autoplay-policy=no-user-gesture-required", "--password-store=basic"])
         // nothing but this computer can be reached
         .arg("--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1")
@@ -149,6 +152,7 @@ async fn drives_slides_video_and_tabs() {
     let slides = Media::Canva { url: format!("{local}/slides") };
     b.load(&slides, &local).await.unwrap();
     wait_for(&log, "playing").await;
+    wait_for(&log, "webdriver-false").await; // or YouTube stops every video
     b.show_media().await.unwrap();
     wait_for(&log, "slides-visible").await;
     wait_for(&log, "projector-hidden").await;
@@ -198,8 +202,7 @@ fn video(id: &str) -> Media {
 
 /// Addresses of the open tabs.
 fn tabs(profile: &Path) -> Vec<String> {
-    let file = std::fs::read_to_string(profile.join("DevToolsActivePort")).unwrap();
-    let port = file.lines().next().unwrap();
+    let port = std::fs::read_to_string(profile.join(PORT_FILE)).unwrap();
     let list = ureq::get(format!("http://127.0.0.1:{port}/json/list")).call().unwrap().body_mut().read_to_string().unwrap();
     let list: Vec<serde_json::Value> = serde_json::from_str(&list).unwrap();
     list.iter().filter(|t| t["type"] == "page").map(|t| t["url"].as_str().unwrap().into()).collect()

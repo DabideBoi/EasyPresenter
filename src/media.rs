@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use tokio::{net::TcpStream, sync::{Mutex, watch}, time::{Instant, sleep, timeout, timeout_at}};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 
-use crate::Result;
+use crate::{Result, platform::PORT_FILE};
 
 /// A command, waiting included. Loading gets longer: church internet can be slow.
 const COMMAND: Duration = Duration::from_secs(5);
@@ -347,6 +347,26 @@ impl Conn {
     }
 }
 
+const STARTING: &str = "the projector browser is still starting";
+
+/// Asks the browser on `port` for its WebSocket address. Blocks.
+fn browser_address(port: u16) -> Result<String> {
+    // never through a proxy from the environment
+    let config = ureq::Agent::config_builder().proxy(None).max_redirects(0);
+    let agent: ureq::Agent = config.timeout_global(Some(Duration::from_secs(2))).build().into();
+    let text = agent
+        .get(format!("http://127.0.0.1:{port}/json/version"))
+        .call()
+        .and_then(|mut reply| reply.body_mut().read_to_string())
+        .map_err(|_| STARTING)?;
+    let reply: Value = serde_json::from_str(&text)?;
+    let address = string(&reply["webSocketDebuggerUrl"])?;
+    if !address.starts_with(&format!("ws://127.0.0.1:{port}/")) {
+        return Err("unexpected answer from the projector browser".into());
+    }
+    Ok(address)
+}
+
 fn string(value: &Value) -> Result<String> {
     Ok(value.as_str().ok_or("unexpected answer from the projector browser")?.into())
 }
@@ -369,7 +389,7 @@ impl State {
 }
 
 impl Browser {
-    /// Reads `<profile>/DevToolsActivePort`, written by the running Chromium.
+    /// Finds the browser by the port in `<profile>/devtools-port`, written when it was started.
     pub async fn connect(profile: &Path) -> Result<Browser> {
         let browser = Browser(Arc::new(Inner {
             profile: profile.into(),
@@ -387,10 +407,10 @@ impl Browser {
 
     /// A new connection. A browser seen for the first time is cleared of leftover media tabs.
     async fn open(&self) -> Result<Conn> {
-        let file = std::fs::read_to_string(self.0.profile.join("DevToolsActivePort"))
+        let file = std::fs::read_to_string(self.0.profile.join(PORT_FILE))
             .map_err(|_| "the projector browser is not running")?;
-        let (port, path) = file.trim().split_once('\n').ok_or("the projector browser is still starting")?;
-        let address = format!("ws://127.0.0.1:{}{}", port.trim().parse::<u16>()?, path.trim());
+        let port: u16 = file.trim().parse().map_err(|_| STARTING)?;
+        let address = tokio::task::spawn_blocking(move || browser_address(port)).await??;
         let (socket, _) = connect_async(&address).await?;
         let mut conn = Conn { socket, last: 0 };
         let new = {
@@ -700,6 +720,18 @@ mod tests {
     }
     fn yt(start: u32) -> Option<Media> {
         Some(Media::YouTube { id: "aqz-KE-bpKQ".into(), start })
+    }
+
+    #[tokio::test]
+    async fn a_port_nothing_listens_on_is_still_starting() {
+        let profile = tempfile::tempdir().unwrap();
+        let error = || async { Browser::connect(profile.path()).await.err().unwrap().to_string() };
+        assert_eq!(error().await, "the projector browser is not running");
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        for file in [free.to_string(), String::new()] {
+            std::fs::write(profile.path().join(PORT_FILE), file).unwrap();
+            assert_eq!(error().await, "the projector browser is still starting");
+        }
     }
 
     #[test]
