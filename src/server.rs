@@ -69,6 +69,10 @@ struct Shared {
     import: Mutex<Import>,
     stop_import: AtomicBool,
     stage: Arc<Stage>,
+    /// The place in the queue while it cannot be written, as on a full disk.
+    unsaved: Mutex<Option<i64>>,
+    /// The operator has been told so.
+    told_unsaved: AtomicBool,
 }
 
 /// The one hymn import there may be, and how it is going.
@@ -91,6 +95,8 @@ pub fn router(app: App) -> Router {
         auth,
         import: Mutex::default(),
         stop_import: AtomicBool::new(false),
+        unsaved: Mutex::default(),
+        told_unsaved: AtomicBool::new(false),
     });
     let signed_in = Router::new()
         .route("/api/search", get(find))
@@ -607,7 +613,7 @@ async fn show(State(shared): S, body: Body<Show>) -> Answer<Json<Screen>> {
     let Json(wanted) = body?;
     let shared_after = shared.clone();
     let item = blocking(shared, move |s| wanted_item(s, wanted)).await?;
-    changed(shared_after, Command::Show(item)).await
+    changed(shared_after, Command::Show(item), 0).await
 }
 
 fn wanted_item(s: &Shared, wanted: Show) -> Answer<Item> {
@@ -630,13 +636,13 @@ fn wanted_item(s: &Shared, wanted: Show) -> Answer<Item> {
 }
 
 async fn apply(State(shared): S, command: Command) -> Answer<Json<Screen>> {
-    changed(shared, command).await
+    changed(shared, command, 0).await
 }
 
 /// Applies a command, then brings the browser's tabs in line with it.
-async fn changed(shared: Arc<Shared>, command: Command) -> Answer<Json<Screen>> {
+async fn changed(shared: Arc<Shared>, command: Command, queued: i64) -> Answer<Json<Screen>> {
     let stage = shared.stage.clone();
-    let screen = blocking(shared, move |s| Ok(s.app.hub.apply(command)?)).await?;
+    let screen = blocking(shared, move |s| Ok(s.app.hub.apply_from(command, queued)?)).await?;
     // spawned: a phone that goes away must not leave the video in front
     tokio::spawn(async move { stage.follow().await })
         .await
@@ -648,7 +654,7 @@ async fn changed(shared: Arc<Shared>, command: Command) -> Answer<Json<Screen>> 
 async fn turn(State(shared): S, command: Command) -> Answer<Response> {
     let media = shared.app.hub.peek(|live, _| matches!(live.item, Item::Media { .. }));
     if !media {
-        return Ok(changed(shared, command).await?.into_response());
+        return Ok(changed(shared, command, 0).await?.into_response());
     }
     let forward = matches!(command, Command::Next);
     shared.stage.turn(forward).await?;
@@ -667,7 +673,7 @@ struct Link {
 async fn media(State(shared): S, body: Body<Link>) -> Answer<Json<Screen>> {
     let Json(Link { link, name }) = body?;
     let (media, name) = linked(&link, &name)?;
-    shared.stage.show(media, name)?;
+    shared.stage.show(media, name, 0)?;
     Ok(Json(shared.app.hub.current()))
 }
 
@@ -687,11 +693,11 @@ fn linked(link: &str, name: &str) -> Answer<(crate::media::Media, String)> {
 }
 
 async fn media_again(State(shared): S) -> Answer<Json<Screen>> {
-    let item = shared.app.hub.peek(|live, _| live.item.clone());
+    let (item, queued) = shared.app.hub.peek(|live, _| (live.item.clone(), live.queued));
     let Item::Media { media, name } = item else {
         return Err(bad("There is no Canva or YouTube item to show."));
     };
-    shared.stage.show(media, name)?;
+    shared.stage.show(media, name, queued)?;
     Ok(Json(shared.app.hub.current()))
 }
 
@@ -767,17 +773,30 @@ struct Remove {
     ids: Vec<i64>,
 }
 
+/// The id last shown from the queue.
+fn place(s: &Shared, db: &rusqlite::Connection) -> crate::Result<i64> {
+    match *s.unsaved.lock().unwrap_or_else(PoisonError::into_inner) {
+        Some(id) => Ok(id),
+        None => plan::at(db),
+    }
+}
+
 async fn queue(State(shared): S) -> Answer<Json<serde_json::Value>> {
     blocking(shared, |s| {
-        let live = s.app.hub.peek(|live, _| live.item.clone());
+        let (live, queued) = s.app.hub.peek(|live, _| (live.item.clone(), live.queued));
         let (entries, at, which) = s
             .app
             .lib
-            .with(|db| Ok((plan::list(db)?, plan::at(db)?, hymns::same_title(db)?)))?;
+            .with(|db| Ok((plan::list(db)?, place(s, db)?, hymns::same_title(db)?)))?;
         let name = |e: &plan::Entry| match &e.item {
             // a deleted song's number may be another song's by now
-            Some(Item::Hymn { id }) if e.gone.is_empty() && which.contains_key(id) => {
-                format!("{} · {}", e.name, which[id])
+            Some(item @ Item::Hymn { id }) if e.gone.is_empty() => {
+                // the song may have been renamed since it was added
+                let name = plan::name_of(&s.app.lib, item).unwrap_or_else(|_| e.name.clone());
+                match which.get(id) {
+                    Some(which) => format!("{name} · {which}"),
+                    None => name,
+                }
             }
             _ => e.name.clone(),
         };
@@ -789,9 +808,9 @@ async fn queue(State(shared): S) -> Answer<Json<serde_json::Value>> {
             })
             .collect();
         let last = entries.iter().position(|e| e.id == at);
-        let on = last
-            .map(|i| &entries[i])
-            .filter(|e| e.gone.is_empty() && e.item.as_ref() == Some(&live));
+        let on = entries
+            .iter()
+            .find(|e| e.id == queued && e.gone.is_empty() && e.item.as_ref() == Some(&live));
         let next = entries.get(last.map_or(0, |i| i + 1));
         let next = next.map(|e| json!({"id": e.id, "name": name(e)}));
         let on = on.map(|e| e.id);
@@ -819,13 +838,21 @@ async fn queue_add(State(shared): S, body: Body<Add>) -> Answer<Json<serde_json:
 }
 
 /// Shows one item. The place moves to it even when it fails, so Next item goes on from there.
-async fn queue_show(State(shared): S, body: Body<Entry>) -> Answer<Json<Screen>> {
+async fn queue_show(State(shared): S, body: Body<Entry>) -> Answer<Json<serde_json::Value>> {
     let Json(Entry { id }) = body?;
     let entry = blocking(shared.clone(), move |s| {
         let entry = s.app.lib.with(|db| {
             let entry = plan::list(db)?.into_iter().find(|e| e.id == id);
             if entry.is_some() {
-                plan::set_at(db, id)?;
+                // the item is shown all the same, and the place is kept in memory
+                let unsaved = plan::set_at(db, id).err().map(|e| {
+                    eprintln!("could not save the place in the queue: {e}");
+                    id
+                });
+                if unsaved.is_none() {
+                    s.told_unsaved.store(false, Ordering::SeqCst);
+                }
+                *s.unsaved.lock().unwrap_or_else(PoisonError::into_inner) = unsaved;
             }
             Ok(entry)
         })?;
@@ -836,14 +863,22 @@ async fn queue_show(State(shared): S, body: Body<Entry>) -> Answer<Json<Screen>>
     if !entry.gone.is_empty() {
         return Err(bad(&entry.gone));
     }
-    match entry.item {
-        None => Err(bad("A newer version of the program added this, so it cannot be shown here.")),
+    let Json(screen) = match entry.item {
+        None => return Err(bad("A newer version of the program added this, so it cannot be shown here.")),
         Some(Item::Media { media, name }) => {
-            shared.stage.show(media, name)?;
-            Ok(Json(shared.app.hub.current()))
+            shared.stage.show(media, name, id)?;
+            Json(shared.app.hub.current())
         }
-        Some(item) => changed(shared, Command::Show(item)).await,
+        Some(item) => changed(shared.clone(), Command::Show(item), id).await?,
+    };
+    let mut answer = serde_json::to_value(screen).map_err(broken)?;
+    let unsaved = shared.unsaved.lock().unwrap_or_else(PoisonError::into_inner).is_some();
+    if unsaved && !shared.told_unsaved.swap(true, Ordering::SeqCst) {
+        answer["warning"] = json!(
+            "Shown, but the place in the queue is not saved. Check that the disk is not full."
+        );
     }
+    Ok(Json(answer))
 }
 
 async fn queue_move(State(shared): S, body: Body<Move>) -> Answer<Json<serde_json::Value>> {
@@ -860,7 +895,13 @@ async fn queue_move(State(shared): S, body: Body<Move>) -> Answer<Json<serde_jso
 async fn queue_remove(State(shared): S, body: Body<Remove>) -> Answer<Json<serde_json::Value>> {
     let Json(Remove { ids }) = body?;
     blocking(shared, move |s| {
-        s.app.lib.with(|db| plan::remove(db, &ids))?;
+        s.app.lib.with(|db| {
+            let unsaved = *s.unsaved.lock().unwrap_or_else(PoisonError::into_inner);
+            if plan::remove(db, &ids, unsaved)? {
+                *s.unsaved.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            }
+            Ok(())
+        })?;
         s.app.hub.queue_changed();
         Ok(Json(json!({})))
     })
@@ -1022,8 +1063,12 @@ async fn delete_hymn(State(shared): S, body: Body<Gone>) -> Answer<impl IntoResp
     let Json(Gone { id }) = body?;
     blocking(shared, move |s| {
         s.app.lib.with(|db| {
-            hymns::delete(db, id)?;
-            plan::source_gone(db, &Item::Hymn { id }, "This song was deleted.")
+            // together, or a new song could take the number of one still queued
+            let tx = db.transaction()?;
+            hymns::delete(&tx, id)?;
+            plan::source_gone(&tx, &Item::Hymn { id }, "This song was deleted.")?;
+            tx.commit()?;
+            Ok(())
         })?;
         s.app.hub.refresh();
         s.app.hub.queue_changed();
@@ -1402,6 +1447,8 @@ mod tests {
             app,
             import: Mutex::default(),
             stop_import: AtomicBool::new(false),
+            unsaved: Mutex::default(),
+            told_unsaved: AtomicBool::new(false),
         })
     }
 

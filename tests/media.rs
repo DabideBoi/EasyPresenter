@@ -812,3 +812,49 @@ fn a_queued_item_that_cannot_load_leaves_the_screen_and_next_goes_on() {
     assert_eq!(s.queue()["on"], first);
     assert!(!s.fake.calls().contains(&"play".into()));
 }
+
+#[test]
+fn the_item_on_screen_keeps_its_mark_until_something_else_is_shown() {
+    let s = server();
+    s.add(passage_16());
+    s.add(json!({"link": VIDEO, "name": "Welcome"}));
+    let ids: Vec<Value> = s.queue()["items"].as_array().unwrap().iter().map(|i| i["id"].clone()).collect();
+    assert_eq!(s.next_item(), 200);
+    assert_eq!(s.queue()["on"], ids[0]);
+    // while the next one loads, and after it failed
+    s.fake.hold("load");
+    s.fake.set(|k| k.fail_load = true);
+    assert_eq!(s.next_item(), 200);
+    until("loading", || s.media()["loading"] == "Welcome");
+    assert_eq!((&s.queue()["on"], &s.media()["queue"]), (&ids[0], &ids[1]));
+    s.fake.release("load");
+    until("said", || s.media()["note"].is_string());
+    assert_eq!(s.queue()["on"], ids[0]);
+    // the same verse shown by its own button is not the queue's
+    let before = s.hub.queue_number();
+    s.verse();
+    assert_eq!(s.queue()["on"], Value::Null);
+    assert!(s.hub.queue_number() > before, "phones are not told");
+}
+
+#[test]
+fn a_load_names_the_queue_item_only_when_it_came_from_the_queue() {
+    let s = server();
+    s.add(json!({"link": VIDEO, "name": "Sermon"}));
+    let id = s.queue()["items"][0]["id"].clone();
+    s.fake.hold("load");
+    assert_eq!(s.post("/api/media", json!({"link": VIDEO, "name": "Sermon"})).0, 200);
+    until("loading", || s.media()["loading"] == "Sermon");
+    assert_eq!(s.media()["queue"], Value::Null);
+    assert_eq!(s.post("/api/queue/show", json!({"id": id})).0, 200);
+    until("loading", || s.media()["queue"] == id);
+    s.fake.release("load");
+    until("on screen", || s.media()["up"] == true);
+    assert_eq!(s.queue()["on"], id);
+    // Show again keeps it
+    s.fake.set(|k| k.window = "restarted".into());
+    until("closed", || s.media()["up"] == false);
+    assert_eq!(s.post("/api/media/again", json!({})).0, 200);
+    until("on screen", || s.media()["up"] == true);
+    assert_eq!(s.queue()["on"], id);
+}

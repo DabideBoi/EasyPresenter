@@ -1136,3 +1136,55 @@ fn hymns_of_one_title_are_told_apart_by_their_tunes() {
     assert_eq!(names, ["All Hail · tune: Miles Lane", "Unique"]);
     assert_eq!(queue(&s, &cookie)["next"]["name"], "All Hail · tune: Miles Lane");
 }
+
+/// Makes one kind of write fail, as a full disk would.
+fn broken_write(s: &Server, when: &str) {
+    let sql = format!("CREATE TRIGGER full BEFORE {when} BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+    s.lib.with(|db| Ok(db.execute_batch(&sql)?)).unwrap();
+}
+
+#[test]
+fn a_place_that_cannot_be_saved_still_shows_the_item_and_is_said_once() {
+    let s = server();
+    let cookie = s.sign_in();
+    let hymn = save_hymn(&s, &cookie, 7, "Joyful", "1. one");
+    add(&s, &cookie, show_16());
+    add(&s, &cookie, json!({"hymn": hymn}));
+    add(&s, &cookie, show_16());
+    broken_write(&s, "INSERT ON setting WHEN NEW.key = 'queue_at'");
+    let (status, first) = next_item(&s, &cookie);
+    assert_eq!((status, &first["title"]), (200, &json!("John 3:16")), "{first}");
+    assert!(first["warning"].as_str().is_some_and(|w| w.contains("not saved")), "{first}");
+    let (status, second) = next_item(&s, &cookie);
+    assert_eq!((status, &second["title"]), (200, &json!("Joyful")), "{second}");
+    assert_eq!(second["warning"], Value::Null, "said once");
+    // removing still knows where Next is
+    let ids: Vec<i64> = queued(&s, &cookie).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(queue(&s, &cookie)["next"]["id"], ids[2]);
+    s.lib.with(|db| Ok(db.execute_batch("DROP TRIGGER full")?)).unwrap();
+    assert_eq!(s.post("/api/queue/remove", &cookie, json!({"ids": [ids[1]]})).0, 200);
+    assert_eq!(queue(&s, &cookie)["next"]["id"], ids[2], "removing the last shown");
+}
+
+#[test]
+fn a_queued_hymn_is_listed_under_its_current_title() {
+    let s = server();
+    let cookie = s.sign_in();
+    let hymn = save_hymn(&s, &cookie, 7, "Joyful", "1. one");
+    add(&s, &cookie, json!({"hymn": hymn}));
+    let edit = json!({"id": hymn, "title": "Joyful, Joyful", "lyrics": "1. one"});
+    assert_eq!(s.post("/api/hymns", &cookie, edit).0, 200);
+    assert_eq!(queue(&s, &cookie)["items"][0]["name"], "Joyful, Joyful");
+    assert_eq!(queue(&s, &cookie)["next"]["name"], "Joyful, Joyful");
+}
+
+#[test]
+fn a_hymn_is_not_deleted_unless_its_queued_copies_are_marked() {
+    let s = server();
+    let cookie = s.sign_in();
+    let hymn = save_hymn(&s, &cookie, 7, "Joyful", "1. one");
+    add(&s, &cookie, json!({"hymn": hymn}));
+    broken_write(&s, "UPDATE ON queue");
+    assert_ne!(s.post("/api/hymns/delete", &cookie, json!({"id": hymn})).0, 200);
+    assert_eq!(s.get(&format!("/api/hymns/{hymn}"), &cookie).0, 200, "the song is still there");
+}

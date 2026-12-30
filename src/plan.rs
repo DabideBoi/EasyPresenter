@@ -122,10 +122,14 @@ pub fn step(db: &mut Connection, id: i64, up: bool) -> Result<()> {
 }
 
 /// Removing the item last shown moves the place back to the one before it, so Next item
-/// shows the one that followed it.
-pub fn remove(db: &mut Connection, ids: &[i64]) -> Result<()> {
+/// shows the one that followed it. `unsaved` is the place when it could not be written; true
+/// when the place was among `ids` and has been written again.
+pub fn remove(db: &mut Connection, ids: &[i64], unsaved: Option<i64>) -> Result<bool> {
     let tx = db.transaction()?;
-    let last = at(&tx)?;
+    let last = match unsaved {
+        Some(id) => id,
+        None => at(&tx)?,
+    };
     let (mut before, mut lost) = (0, false);
     for entry in list(&tx)? {
         let goes = ids.contains(&entry.id);
@@ -144,7 +148,7 @@ pub fn remove(db: &mut Connection, ids: &[i64]) -> Result<()> {
         set_at(&tx, before)?;
     }
     tx.commit()?;
-    Ok(())
+    Ok(lost)
 }
 
 /// The source of `item` was deleted. Its number may be given to something else, so every
@@ -207,11 +211,11 @@ mod tests {
         three(&lib);
         lib.with(|db| {
             set_at(db, 3)?;
-            remove(db, &[2])?;
+            remove(db, &[2], None)?;
             assert_eq!(at(db)?, 3, "another item was removed");
-            remove(db, &[3])?;
+            remove(db, &[3], None)?;
             assert_eq!(at(db)?, 1);
-            remove(db, &[1])?;
+            remove(db, &[1], None)?;
             assert_eq!(at(db)?, 0);
             assert_eq!(add(db, &hymn(9), "x")?, 4);
             Ok(())

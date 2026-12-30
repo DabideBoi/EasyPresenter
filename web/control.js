@@ -508,6 +508,12 @@ function showItem(button, item) {
 const KINDS = ['canva', 'youtube'];
 for (const kind of KINDS) {
   const form = $(`${kind}-form`);
+  // Go on a phone keyboard would mean Show, and put media on the church screens
+  form.onkeydown = (event) => {
+    if (event.key !== 'Enter' || event.target.tagName !== 'INPUT') return;
+    event.preventDefault();
+    event.target.blur();
+  };
   $(`add-${kind}`).onclick = () => {
     const open = form.hidden;
     $('media-error').textContent = '';
@@ -590,11 +596,18 @@ function titled(shown) {
   return shown.song && shown.song.which ? `${shown.title} · ${shown.song.which}` : shown.title;
 }
 
-async function loadQueue() {
+let queueLoad;
+function loadQueue() {
+  queueLoad = fetchQueue();
+  return queueLoad;
+}
+
+async function fetchQueue() {
   const mine = ++queueAsked;
   try {
     const found = await call('GET', '/api/queue');
-    if (mine !== queueAsked) return;
+    // a newer request is on its way: done when that one is
+    if (mine !== queueAsked) return queueLoad;
     queued = found;
     drawQueue();
   } catch (error) {
@@ -607,37 +620,79 @@ $('queue-add').onclick = async () => {
   if (!ready) return;
   const mine = previews;
   if (!await command($('queue-add'), '/api/queue/add', ready)) return;
-  if (mine === previews) $('preview-title').textContent = 'Added to the queue, not on the projector yet';
+  if (mine !== previews) return;
+  // emptied first, or a screen reader says nothing the second time
+  $('preview-title').textContent = '';
+  setTimeout(() => {
+    if (mine === previews) $('preview-title').textContent = 'Added to the queue, not on the projector yet';
+  }, 100);
 };
 
-async function queueCommand(button, path, body) {
-  await command(button, path, body);
+// Buttons here are not disabled while on their way: that would dim them and lose the focus.
+const busy = new Set();
+async function queueCommand(path, body) {
+  const key = path + JSON.stringify(body);
+  if (busy.has(key)) return;
+  busy.add(key);
+  const data = await command({}, path, body);
   await loadQueue();
+  busy.delete(key);
+  if (data && data.warning) $('error').textContent = data.warning;
+}
+
+// The list is redrawn under the finger, so a double tap must not reach a second item.
+let taken = -Infinity; // the last Next or ✕ that counted
+function tooSoon() {
+  const now = performance.now();
+  if (now - taken < 800) return true;
+  taken = now;
+  return false;
+}
+let moved = { id: 0, at: -Infinity };
+function movedAnother(id) {
+  const now = performance.now();
+  if (id !== moved.id && now - moved.at < 400) return true;
+  moved = { id, at: now };
+  return false;
 }
 
 function queueRow(item) {
   const open = el('button', 'qshow',
     make('b', item.name), make('span', item.about), make('span', item.note, 'qnote'), make('span', '', 'qmark'));
   open.type = 'button';
-  open.onclick = () => queueCommand(open, '/api/queue/show', { id: item.id });
-  const small = (text, label, path, body) => {
+  open.onclick = () => queueCommand('/api/queue/show', { id: item.id });
+  const small = (text, label, ignored, path, body) => {
     const button = make('button', text, 'qsmall');
     button.type = 'button';
     button.setAttribute('aria-label', `${label}: ${item.name}`);
-    button.onclick = () => queueCommand(button, path, body);
+    button.onclick = () => {
+      if (!ignored()) queueCommand(path, body);
+    };
     return button;
   };
+  const another = () => movedAnother(item.id);
   const row = el('div', 'qrow', open,
-    small('▲\uFE0E', 'Move up', '/api/queue/move', { id: item.id, up: true }),
-    small('▼\uFE0E', 'Move down', '/api/queue/move', { id: item.id, up: false }),
-    small('✕', 'Remove', '/api/queue/remove', { ids: [item.id] }));
+    small('▲\uFE0E', 'Move up', another, '/api/queue/move', { id: item.id, up: true }),
+    small('▼\uFE0E', 'Move down', another, '/api/queue/move', { id: item.id, up: false }),
+    small('✕', 'Remove', tooSoon, '/api/queue/remove', { ids: [item.id] }));
   row.dataset.id = item.id;
   return row;
 }
 
 function drawQueue() {
   const { items } = queued;
+  const rows = $('queue-items').children;
+  // the redraw would drop a keyboard or screen reader back to the top of the page
+  const focused = document.activeElement;
+  const from = Array.from(rows).indexOf(focused && focused.parentNode);
+  const which = from < 0 ? 0 : Array.from(rows[from].children).indexOf(focused);
+  const id = from < 0 ? '' : rows[from].dataset.id;
   setChildren($('queue-items'), ...items.map(queueRow));
+  if (from >= 0 && rows.length) {
+    // the same item; after a removal the next one
+    const row = Array.from(rows).find((r) => r.dataset.id === id) || rows[Math.min(from, rows.length - 1)];
+    row.children[which].focus({ preventScroll: true });
+  }
   $('queue-empty').hidden = items.length > 0;
   $('queue-clear').hidden = !items.length;
   $('queue-jump').textContent = `Queue (${items.length})`;
@@ -658,7 +713,7 @@ function markQueue() {
   for (const row of $('queue-items').children) {
     const id = Number(row.dataset.id);
     let mark = '';
-    if (id === queued.at && media.loading) mark = 'Getting ready…';
+    if (media.queue === id) mark = 'Getting ready…';
     else if (id === queued.on && onNow) {
       if (onNow.blank) mark = 'Hidden: the projector is blank';
       else mark = onNow.kind === 'media' && !media.up ? 'Chosen, not on screen' : 'On screen';
@@ -668,18 +723,15 @@ function markQueue() {
   }
 }
 
-$('queue-next').onclick = async () => {
+$('queue-next').onclick = () => {
   const { next } = queued;
-  if (!next) return;
   // the one named on the button, whatever another phone has done meanwhile
-  await queueCommand($('queue-next'), '/api/queue/show', { id: next.id });
-  // command() enabled the button, so the end of the queue is drawn again
-  drawNext();
+  if (next && !tooSoon()) queueCommand('/api/queue/show', { id: next.id });
 };
 $('queue-clear').onclick = () => {
   const ids = queued.items.map((item) => item.id);
   if (confirm(`Remove all ${ids.length} items from the queue?`)) {
-    queueCommand($('queue-clear'), '/api/queue/remove', { ids });
+    queueCommand('/api/queue/remove', { ids });
   }
 };
 $('queue-jump').onclick = () => $('queue').scrollIntoView(true);
@@ -703,6 +755,33 @@ document.addEventListener('keydown', (event) => {
 
 // ── On screen ──
 
+let dismissed = ''; // why something failed, once the operator has pressed on
+
+// the line above BACK, BLANK and NEXT: a phone may show nothing else about Canva or YouTube
+function drawNow() {
+  const shown = onNow;
+  if (!shown) return;
+  const media = shown.media || {};
+  const where = shown.pages > 1 ? ` (${shown.page + 1} of ${shown.pages})` : '';
+  const title = shown.title ? titled(shown) + where : '';
+  const reason = !media.loading && media.note !== dismissed ? media.note : '';
+  let text;
+  if (media.loading) text = `Getting ready: ${media.loading}…`;
+  else if (reason) text = reason;
+  else if (shown.blank) text = title ? `PROJECTOR IS BLANK. Hidden: ${title}` : 'PROJECTOR IS BLANK';
+  else {
+    const off = shown.kind === 'media' && !media.up;
+    text = title ? `${off ? 'Not on screen' : 'On screen'}: ${title}` : 'Nothing on the projector';
+  }
+  // set only when it changes, so it is not read out again and again
+  if ($('now').textContent !== text) $('now').textContent = text;
+  $('now').classList.toggle('error', Boolean(reason));
+}
+document.addEventListener('click', () => {
+  dismissed = (onNow && onNow.media && onNow.media.note) || '';
+  drawNow();
+}, true);
+
 onScreen((shown) => {
   onNow = shown;
   drawMusic();
@@ -712,18 +791,17 @@ onScreen((shown) => {
     loadQueue();
   }
   markQueue();
+  if (shown.media && shown.media.loading) dismissed = '';
+  drawNow();
   const where = shown.pages > 1 ? ` (${shown.page + 1} of ${shown.pages})` : '';
   const title = shown.title ? titled(shown) + where : '';
   document.body.classList.toggle('blanked', shown.blank);
   $('blank').textContent = shown.blank ? 'UNBLANK' : 'BLANK';
   $('blank').classList.toggle('on', shown.blank);
   if (shown.blank) {
-    $('now').textContent = title ? `PROJECTOR IS BLANK. Hidden: ${title}` : 'PROJECTOR IS BLANK';
     const hidden = { hymn: 'These words are', definition: 'These words are', media: 'This item is' }[shown.kind] || 'These verses are';
     $('live-note').textContent = title ? `The projector is blank. ${hidden} hidden.` : 'The projector is blank.';
   } else {
-    const off = shown.kind === 'media' && !shown.media.up;
-    $('now').textContent = title ? `${off ? 'Not on screen' : 'On screen'}: ${title}` : 'Nothing on the projector';
     const screens = shown.pages > 1 ? `Screen ${shown.page + 1} of ${shown.pages}` : '';
     const words = [shown.word ? '' : shown.note, screens].filter(Boolean).join(' · ');
     // a definition's note only repeats the screen number
@@ -849,6 +927,7 @@ async function openDefinition(strongs, list) {
     show.type = 'button';
     show.id = 'definition-show';
     const sent = make('p', '');
+    sent.setAttribute('role', 'status');
     show.onclick = async () => {
       sent.textContent = '';
       if (!await command(show, '/api/show', { definition: found.strongs })) return;

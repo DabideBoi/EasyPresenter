@@ -51,6 +51,9 @@ pub struct Live {
     pub item: Item,
     pub page: usize,
     pub blank: bool,
+    /// The queue entry this was shown from; 0 for anything else.
+    #[serde(default)]
+    pub queued: i64,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -421,6 +424,8 @@ pub struct Staged {
     pub serial: u64,
     /// The name of the item being loaded.
     pub loading: Option<String>,
+    /// The queue entry being loaded; 0 for anything else.
+    pub queue: i64,
     /// The live item's tab is the one in front.
     pub up: bool,
     /// The browser's media tab still holds the live item.
@@ -447,6 +452,9 @@ pub struct OnMedia {
     pub youtube: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loading: Option<String>,
+    /// The queue entry being loaded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue: Option<i64>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub note: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -475,6 +483,7 @@ impl Staged {
             up: self.up && !live.blank,
             youtube,
             loading: self.loading.clone(),
+            queue: self.loading.as_ref().map(|_| self.queue).filter(|id| *id != 0),
             note,
             video: self.video.clone(),
             slide: self.slide,
@@ -562,6 +571,11 @@ impl Hub {
 
     /// On error nothing changes. A failed save is not an error: the screen still changes.
     pub fn apply(&self, command: Command) -> Result<Screen> {
+        self.apply_from(command, 0)
+    }
+
+    /// [`Hub::apply`], where a Show comes from the queue entry `queued`.
+    pub fn apply_from(&self, command: Command, queued: i64) -> Result<Screen> {
         // held until the screen is sent, so two phones cannot interleave
         let mut inner = self.lock();
         let mut next = inner.live.clone();
@@ -570,6 +584,7 @@ impl Hub {
             Command::Show(item) => {
                 next = Live {
                     item,
+                    queued,
                     ..Live::default()
                 }
             }
@@ -582,6 +597,9 @@ impl Hub {
         let other_item = next.item != inner.live.item;
         if other_item {
             inner.music = None;
+        }
+        // the queue marks what is on screen
+        if other_item || next.queued != inner.live.queued {
             self.queue.fetch_add(1, Ordering::SeqCst);
         }
         if interrupts {
@@ -651,6 +669,8 @@ impl Hub {
         if inner.live != before {
             if inner.live.item != before.item {
                 inner.music = None;
+            }
+            if inner.live.item != before.item || inner.live.queued != before.queued {
                 self.queue.fetch_add(1, Ordering::SeqCst);
             }
             match render(&self.lib, &inner.live) {
