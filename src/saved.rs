@@ -15,6 +15,17 @@ CREATE TABLE IF NOT EXISTS saved_permission (translation TEXT PRIMARY KEY, permi
 ";
 pub const TRANSLATIONS: [&str; 5] = ["AMP", "ESV", "NASB", "LSB", "MBBTAG"];
 pub const LIMIT: usize = 250;
+/// The stored text of a verse the edition leaves out.
+pub const LEFT_OUT_TEXT: &str = "\u{1}";
+/// Verses modern editions are known to leave out, as (book, chapter, verse).
+const MAY_LEAVE_OUT: [(u8, u16, u16); 16] = [
+    (40, 17, 21), (40, 18, 11), (40, 23, 14),
+    (41, 7, 16), (41, 9, 44), (41, 9, 46), (41, 11, 26), (41, 15, 28),
+    (42, 17, 36), (42, 23, 17),
+    (43, 5, 4),
+    (44, 8, 37), (44, 15, 34), (44, 24, 7), (44, 28, 29),
+    (45, 16, 24),
+];
 /// `Passage::end` of a whole chapter.
 const WHOLE: u16 = 999;
 /// No chapter is longer (Psalm 119 has 176); a larger number is a broken page.
@@ -85,6 +96,16 @@ fn numbers(el: ElementRef, osis: &str, chapter: u16) -> Result<Option<(u16, u16)
     Ok(range)
 }
 
+pub fn may_leave_out(book: u8, chapter: u16, verse: u16) -> bool {
+    MAY_LEAVE_OUT.contains(&(book, chapter, verse))
+}
+
+/// False for a page with no passage on it, such as a check page or a changed layout.
+pub fn has_passage(html: &str, translation: &str) -> bool {
+    Selector::parse(&format!(".version-{translation} span.text"))
+        .is_ok_and(|spans| Html::parse_document(html).select(&spans).next().is_some())
+}
+
 pub fn parse_page(html: &str, translation: &str, p: &Passage) -> Result<Vec<Verse>> {
     let book = books::by_id(p.book).ok_or("unknown book")?;
     let page = Html::parse_document(html);
@@ -134,11 +155,21 @@ pub fn parse_page(html: &str, translation: &str, p: &Passage) -> Result<Vec<Vers
     let mut verses = Vec::new();
     let mut n = p.start;
     while n <= end {
-        let (&first, (last, text)) = groups
-            .range(..=n)
-            .next_back()
-            .filter(|(_, g)| g.0 >= n)
-            .ok_or_else(|| missing(n))?;
+        let found = groups.range(..=n).next_back().filter(|(_, g)| g.0 >= n);
+        // no place for it, or an empty one of its own
+        if may_leave_out(p.book, p.chapter, n)
+            && found.is_none_or(|(&first, (last, text))| {
+                first == n && *last == n && text.trim().is_empty()
+            })
+        {
+            verses.push(Verse {
+                n,
+                text: LEFT_OUT_TEXT.into(),
+            });
+            n += 1;
+            continue;
+        }
+        let (&first, (last, text)) = found.ok_or_else(|| missing(n))?;
         if first != n {
             return Err(format!("{}: it is joined with verse {first}", missing(n)).into());
         }
@@ -154,12 +185,41 @@ pub fn parse_page(html: &str, translation: &str, p: &Passage) -> Result<Vec<Vers
         }));
         n = last + 1;
     }
+    // only a page that also holds some text can be trusted about what it leaves out
+    if verses.iter().all(|v| v.text == LEFT_OUT_TEXT) {
+        return Err(missing(p.start).into());
+    }
     Ok(verses)
 }
 
 /// Verses of `p` from the store, widened to whole joined groups, or
 /// `NeedsInternet` if any is absent.
 pub fn stored(c: &Connection, translation: &str, p: &Passage, now: i64) -> Result<Found> {
+    let Some((start, upper, verses)) = find(c, translation, p)? else {
+        return Ok(Found::NeedsInternet);
+    };
+    // a full disk must not keep a saved verse off the screen
+    let _ = c.execute(
+        "UPDATE saved_verse SET used=?6 WHERE translation=?1 AND book=?2
+         AND chapter=?3 AND verse BETWEEN ?4 AND ?5",
+        params![translation, p.book, p.chapter, start, upper, now],
+    );
+    Ok(Found::Ready(verses))
+}
+
+/// Whether [`stored`] would give `p`, without counting as a use.
+pub fn has(c: &Connection, translation: &str, p: &Passage) -> Result<bool> {
+    Ok(find(c, translation, p)?.is_some())
+}
+
+/// The first and last verse numbers [`stored`] would give for `p`, without counting as a use.
+pub fn span(c: &Connection, translation: &str, p: &Passage) -> Result<Option<(u16, u16)>> {
+    let found = find(c, translation, p)?;
+    Ok(found.and_then(|(_, _, verses)| Some((verses.first()?.n, verses.last()?.n))))
+}
+
+/// The first and last number asked of the store, and the verses, if all are there.
+fn find(c: &Connection, translation: &str, p: &Passage) -> Result<Option<(u16, u16, Vec<Verse>)>> {
     // shortcut: a whole chapter is as long as in the KJV; a translation with an
     // extra last verse may show without it once that verse is evicted.
     let end = if p.end >= WHOLE {
@@ -205,15 +265,7 @@ pub fn stored(c: &Connection, translation: &str, p: &Passage, now: i64) -> Resul
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let complete = verses.first().is_some_and(|v| !v.text.is_empty())
         && (start..=end).all(|n| verses.iter().any(|v| v.n == n));
-    if !complete {
-        return Ok(Found::NeedsInternet);
-    }
-    c.execute(
-        "UPDATE saved_verse SET used=?6 WHERE translation=?1 AND book=?2
-         AND chapter=?3 AND verse BETWEEN ?4 AND ?5",
-        params![translation, p.book, p.chapter, start, upper, now],
-    )?;
-    Ok(Found::Ready(verses))
+    Ok(complete.then_some((start, upper, verses)))
 }
 
 fn count(c: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<usize> {
@@ -277,13 +329,14 @@ pub fn save(
         }
         if !permitted {
             // never a complete book: stay at least one verse short of the KJV's
-            // shortcut: a translation that omits verses has a shorter book; only
-            // matters for a book under 251 verses with omissions, and none is known
-            let book_length = count(
+            // an edition may leave some out, and its book is complete without them
+            let omissible = MAY_LEAVE_OUT.iter().filter(|v| v.0 == p.book).count();
+            let kjv_length = count(
                 &point,
                 "SELECT count(*) FROM verse WHERE translation='KJV' AND book=?1",
                 [p.book],
             )?;
+            let book_length = kjv_length.saturating_sub(omissible);
             let in_book = count(
                 &point,
                 "SELECT count(*) FROM saved_verse WHERE translation=?1 AND book=?2",
@@ -859,5 +912,29 @@ mod tests {
         );
         let sql = "SELECT count(*) FROM saved_verse WHERE used=2";
         assert_eq!(count(&c, sql, []).unwrap(), 37);
+    }
+
+    #[test]
+    fn a_listed_verse_may_be_left_out_of_an_otherwise_good_page() {
+        let page = |spans: &str| format!("<div class=\"version-ESV\">{spans}</div>");
+        let three = "<span class=\"text John-5-3\">made up</span>";
+        // some pages keep an empty place for it
+        let empty = "<span class=\"text John-5-4\"><sup class=\"versenum\">4 </sup></span>";
+        for spans in [three.to_string(), format!("{three}{empty}")] {
+            let got = parse_page(&page(&spans), "ESV", &p(43, 5, 3, 4)).unwrap();
+            assert_eq!(got, [v(3, "made up"), v(4, LEFT_OUT_TEXT)]);
+        }
+        // nothing else on the page: it may have changed
+        assert!(parse_page(&page(empty), "ESV", &p(43, 5, 4, 4)).is_err());
+        assert!(parse_page(&page(three), "ESV", &p(43, 5, 3, 5)).is_err());
+    }
+
+    #[test]
+    fn a_left_out_verse_does_not_make_room_for_a_whole_book() {
+        // John here is 36 and 54 verses; one of them may be left out
+        let mut c = db();
+        save(&mut c, "ESV", &p(43, 3, 1, 36), &verses(1, 36), &[], 1).unwrap();
+        save(&mut c, "ESV", &p(43, 4, 1, 54), &verses(1, 54), &[], 2).unwrap();
+        assert_eq!(held(&c, "ESV"), 88);
     }
 }

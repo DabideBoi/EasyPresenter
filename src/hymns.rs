@@ -3,6 +3,7 @@
 use crate::Result;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use scraper::{Html, Selector};
+use std::collections::HashMap;
 use std::cell::Cell;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -210,6 +211,43 @@ fn from_row(row: &Row) -> rusqlite::Result<Hymn> {
 pub fn get(db: &Connection, id: i64) -> Result<Option<Hymn>> {
     let sql = format!("{SELECT} WHERE id = ?1");
     Ok(db.query_row(&sql, [id], from_row).optional()?)
+}
+
+/// Tells apart the hymns that share a title, which have no number to go by on screen:
+/// id to "tune: Coronation", or the composer where there is no tune. Others are left out.
+pub fn same_title(db: &Connection) -> Result<HashMap<i64, String>> {
+    let mut query = db.prepare_cached(
+        "SELECT id, tune, composer FROM hymns WHERE title COLLATE NOCASE IN
+         (SELECT title FROM hymns GROUP BY title COLLATE NOCASE HAVING count(*) > 1)",
+    )?;
+    let rows = query.query_map([], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+    })?;
+    let mut labels = HashMap::new();
+    for row in rows {
+        let (id, tune, composer) = row?;
+        if !tune.trim().is_empty() {
+            labels.insert(id, format!("tune: {}", tune_name(&tune)));
+        } else if !composer.trim().is_empty() {
+            labels.insert(id, format!("music: {}", composer.trim()));
+        }
+    }
+    Ok(labels)
+}
+
+/// Tune names are stored in capitals: "ST. ANNE" is shown as "St. Anne".
+pub fn tune_name(tune: &str) -> String {
+    let mut start = true;
+    let mut name = String::new();
+    for c in tune.trim().chars() {
+        if start {
+            name.extend(c.to_uppercase());
+        } else {
+            name.extend(c.to_lowercase());
+        }
+        start = c.is_whitespace() || c == '-';
+    }
+    name
 }
 
 pub fn save(db: &Connection, h: &Hymn) -> Result<i64> {

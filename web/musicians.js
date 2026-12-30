@@ -16,7 +16,7 @@ onScreen(({ song }) => {
   }
   const sections = el('div', '');
   drawSong(sections, song, song.section);
-  setChildren(screenElement, el('h1', '', song.title), sections);
+  setChildren(screenElement, el('h1', '', song.tune ? `${song.title} · tune: ${song.tune}` : song.title), sections);
   if (song.has_score) {
     const score = el('a', 'score', 'Score (PDF)');
     score.href = `/score/${song.id}.pdf`;

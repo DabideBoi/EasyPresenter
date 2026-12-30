@@ -97,6 +97,11 @@ pub fn fetch(url: &str) -> Result<Vec<u8>> {
     fetch_within(url, Duration::from_secs(600))
 }
 
+/// For one passage page: a hanging request would keep every other one waiting.
+pub fn fetch_page(url: &str) -> Result<Vec<u8>> {
+    fetch_within(url, Duration::from_secs(30))
+}
+
 /// `limit` covers the whole request, the body included.
 fn fetch_within(url: &str, limit: Duration) -> Result<Vec<u8>> {
     let mut response = ureq::get(url)
@@ -104,7 +109,7 @@ fn fetch_within(url: &str, limit: Duration) -> Result<Vec<u8>> {
         .timeout_connect(Some(Duration::from_secs(30)))
         .timeout_global(Some(limit))
         .build()
-        .header("User-Agent", "easypresenter")
+        .header("User-Agent", "http-client/1.0")
         .call()?;
     // the Bibles are near ureq's 10 MB default limit
     Ok(response

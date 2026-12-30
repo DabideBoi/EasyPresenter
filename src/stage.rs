@@ -177,7 +177,7 @@ impl Stage {
     }
 
     /// Loads `media` and shows it. Returns at once; the control page is told how it went.
-    pub fn show(self: &Arc<Self>, media: Media, name: String) -> Result<()> {
+    pub fn show(self: &Arc<Self>, media: Media, name: String, queued: i64) -> Result<()> {
         let player = self.player.clone().ok_or(NO_WINDOW)?;
         if player.window().is_none() {
             return Err(CLOSED.into());
@@ -187,6 +187,7 @@ impl Stage {
             staged.serial += 1;
             (staged.up, staged.tab, staged.away) = (false, false, true);
             staged.loading = Some(name.clone());
+            staged.queue = queued;
             staged.note.clear();
             (staged.serial, had)
         });
@@ -198,7 +199,7 @@ impl Stage {
 
     /// Canva's sign-in page, as an item like any other; its picture is never sent.
     pub fn sign_in(self: &Arc<Self>) -> Result<()> {
-        self.show(Media::Canva { url: SIGN_IN.into() }, "Canva sign-in".into())
+        self.show(Media::Canva { url: SIGN_IN.into() }, "Canva sign-in".into(), 0)
     }
 
     async fn put_up(self: &Arc<Self>, player: &dyn Player, media: Media, name: String, serial: u64, had: bool) {
@@ -247,7 +248,8 @@ impl Stage {
                     if staged.serial != serial {
                         return false;
                     }
-                    *live = crate::live::Live { item: Item::Media { media, name }, ..Default::default() };
+                    let item = Item::Media { media, name };
+                    *live = crate::live::Live { item, queued: staged.queue, ..Default::default() };
                     (staged.loading, staged.up, staged.tab) = (None, true, true);
                     (staged.video, staged.slide, staged.picture) = (None, None, None);
                     staged.stuck.clear();

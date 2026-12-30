@@ -158,6 +158,10 @@ p { margin: 0; }
 .control #local-error { margin-top: 8px; }
 .control .file { margin-top: 10px; border-top: 1px solid var(--edge); padding-top: 8px; overflow-wrap: break-word; }
 .control .file p { font-size: 15px; opacity: 0.75; margin-bottom: 6px; }
+.control .file p:empty { display: none; }
+/* two buttons to a line, or their words break */
+.control .file .row { flex-wrap: wrap; margin-left: -8px; }
+.control #add-media .file .row > * { flex: 1 0 40%; margin: 0 0 8px 8px; }
 
 @media (min-width: 800px) {
   /* each column scrolls by itself, so "On screen" stays in sight beside a long result list */
@@ -196,3 +200,40 @@ p { margin: 0; }
 .control #lyrics[aria-pressed="true"] { border-color: #ffd54a; background: #ffd54a; color: #000; }
 .control #lyrics[aria-pressed="true"]::before { content: "✓ "; }
 .control .result .original { display: inline-block; margin-right: 8px; font-size: 1.3em; }
+
+/* saved translations */
+.control #preview-choice, .control #fetch-choice { margin-bottom: 8px; }
+.control #preview-choice > *, .control #fetch-choice > * { flex: 1; }
+.control #fetch { max-width: 720px; margin: 0 auto 6px; font-weight: 700; }
+.control footer #fetch button { min-height: 48px; }
+.control #copy label input { display: block; width: 100%; }
+.control #copy button { display: block; width: 100%; margin-top: 12px; }
+
+/* queue */
+.control #queuebar { flex: none; display: flex; padding: 6px 8px; border-bottom: 1px solid var(--edge); }
+.control #queuebar button + button { margin-left: 8px; }
+.control #queue-jump { flex: none; }
+.control #queue-next { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.control #show-row, .control #words .row { margin-bottom: 10px; }
+.control #show-row button, .control #words .row button { flex: 1; min-width: 0; width: auto; margin: 0; }
+.control #show-row button + button, .control #words .row button + button { margin-left: 8px; }
+.control #add-media .row > * { min-width: 0; }
+.control #media-added:not(:empty) { margin-top: 8px; font-weight: 700; }
+.control #queue { margin-top: 12px; border: 2px solid var(--edge); border-radius: 10px; padding: 8px; }
+.control #queue .row { align-items: center; }
+.control #queue-title { flex: 1; margin: 0; }
+.control .qrow { display: flex; margin-top: 8px; }
+.control .qrow .qshow { flex: 1; min-width: 0; text-align: left; overflow-wrap: break-word; word-break: break-word; }
+.control .qshow span { display: block; font-weight: 400; font-size: 14px; }
+.control .qshow span:empty { display: none; }
+.control .qshow .qnote { color: #ff8a80; font-weight: 700; }
+.control .qshow .qmark { color: #ffd54a; font-weight: 700; }
+.control .qrow.on .qshow { border-color: #ffd54a; border-width: 4px; }
+.control .qrow .qsmall { flex: none; width: 44px; margin-left: 4px; padding: 0; }
+.control #queue-clear { display: block; width: 100%; margin-top: 10px; }
+.control #editor #save { white-space: nowrap; }
+
+@media (min-width: 800px) {
+  /* the queue is in sight in the second column */
+  .control #queue-top { display: none; }
+}

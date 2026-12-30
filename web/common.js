@@ -77,14 +77,25 @@ function drawScreen(element, screen) {
     : screen.columns.map(({ translation, verses }) => {
       const column = el('section', 'column',
         el('p', 'initials', translation),
-        ...verses.map((verse) => el('p', 'verse', el('sup', 'n', verse.n), ' ', verse.text)));
-      column.lang = translation === 'ADB1905' ? 'tl' : 'en';
+        ...joinedVerses(verses).map((verse) => el('p', 'verse', el('sup', 'n', verse.n), ' ', verse.text)));
+      column.lang = translation === 'ADB1905' || translation === 'MBBTAG' ? 'tl' : 'en';
       return column;
     });
   const initials = screen.columns.map((column) => column.translation).join(' · ');
   setChildren(element,
     el('div', 'area', el('div', 'columns', ...columns)),
     el('p', 'reference', [screen.title, screen.note || initials].filter(Boolean).join(' · ')));
+}
+
+// A verse joined to the one before has no text of its own: its number goes there, as "16-17".
+function joinedVerses(verses) {
+  const joined = [];
+  for (const { n, text } of verses) {
+    const last = joined[joined.length - 1];
+    if (!text && last) last.n = `${last.first}-${n}`;
+    else joined.push({ n, first: n, text });
+  }
+  return joined;
 }
 
 // A Greek or Hebrew word; only Hebrew runs right to left.

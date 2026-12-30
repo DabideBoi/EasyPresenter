@@ -139,9 +139,10 @@ function signedIn() {
   loadInfo().catch((error) => { $('error').textContent = error.message; });
   // the search text survives a sign-out, so its results come back
   if ($('q').value.trim()) searchSoon(0);
-  if (!$('preview').hidden && !ready) openPreview(picked);
+  if (!$('preview').hidden && !toShow) openPreview(picked);
   checkImport();
   checkWords();
+  loadQueue();
 }
 
 // ── Search ──
@@ -175,6 +176,8 @@ function drawFilter() {
   for (const button of $('filters').children) button.setAttribute('aria-pressed', String(button.dataset.in === filter));
   $('q').placeholder = filter === 'hymn' && lyrics ? 'Hymn title or lyrics' : CATEGORIES[filter][0];
   $('lyrics').hidden = filter !== 'hymn';
+  $('pickers').hidden = filter !== 'bible';
+  $('new').hidden = filter !== 'hymn';
   $('lyrics').setAttribute('aria-pressed', String(lyrics));
 }
 $('lyrics').onclick = () => {
@@ -265,35 +268,41 @@ function chosen() {
 for (const id of ['translation', 'second']) {
   $(id).onchange = () => {
     save(id, $(id).value);
-    if (!$('preview').hidden && picked.passage) openPreview(picked);
+    // a choice made for one unsaved passage does not outlast a new choice here
+    if (!$('preview').hidden && picked.passage) openPreview({ passage: picked.passage });
   };
 }
 
 // ── Preview and show ──
 
 let picked; // the {passage} or {hymn} tapped last
-let ready; // what Show sends: exactly what the preview displays
+let toShow; // what Show sends: exactly what the preview displays
+let toQueue; // what Add to queue sends: known before the preview is
 let previews = 0;
 let showing = false; // a Show is on its way
 
 function closePreview() {
   previews++;
-  ready = undefined;
+  toShow = undefined;
+  toQueue = undefined;
   $('preview').hidden = true;
 }
 
 async function openPreview(wanted) {
   const mine = ++previews;
   picked = wanted;
-  ready = undefined;
+  toShow = undefined;
+  toQueue = undefined;
   $('preview').hidden = false;
   $('preview-title').textContent = NOT_SENT;
   $('show').disabled = true;
+  $('queue-add').disabled = true;
   $('edit').hidden = true;
   $('preview-note').textContent = 'Loading…';
+  $('preview-choice').hidden = true;
   setChildren($('preview-screen'));
   resetWords(wanted.passage);
-  $('show').hidden = Boolean(wanted.definition);
+  $('show-row').hidden = Boolean(wanted.definition);
   if (wanted.definition) {
     // the definition view has its own Show
     $('preview-note').textContent = '';
@@ -308,41 +317,181 @@ async function openPreview(wanted) {
     if (passage) {
       // the pickers are empty if the list could not be fetched at sign-in
       if (!$('translation').value) await loadInfo();
-      const translations = chosen();
+      const translations = wanted.translations || chosen();
       query = `book=${passage.book}&chapter=${passage.chapter}&start=${passage.start}&end=${passage.end}`
         + `&translations=${encodeURIComponent(translations.join(','))}`;
       sends = { passage, translations };
+      // queuing needs no text, so it does not wait for the preview, or for internet
+      toQueue = sends;
+      $('queue-add').disabled = false;
     }
-    const shown = await call('GET', `/api/preview?${query}`);
+    let shown = await call('GET', `/api/preview?${query}`);
+    // a saved translation that has to be fetched first; Show need not wait for the preview
+    if (shown.waiting && mine === previews) {
+      toShow = sends;
+      $('show').disabled = showing;
+      offer($('preview-choice'), sends, sends.translations.filter(isFetched), openPreview);
+    }
+    while (shown.waiting && mine === previews) {
+      $('preview-note').textContent = fetchingText(shown.waiting.seconds);
+      await oneSecond();
+      // asking keeps it wanted: a preview left behind is not fetched
+      if (mine === previews) shown = await call('GET', `/api/preview?${query}&ticket=${shown.waiting.ticket}`);
+    }
     if (mine !== previews) return;
+    $('preview-choice').hidden = true;
+    if (shown.unsaved || shown.dropped) {
+      $('show').disabled = true;
+      $('preview-note').textContent = shown.dropped || shown.unsaved.sentence.replace('Show it in', 'Preview it in');
+      if (shown.unsaved) offer($('preview-choice'), sends, [shown.unsaved.translation], openPreview);
+      return;
+    }
     let note = '';
     if (shown.song) {
       // the whole song, to check it is the right one
       drawSong($('preview-screen'), shown.song);
-      $('preview-screen').prepend(make('p', shown.title, 'reference'));
+      $('preview-screen').prepend(make('p', titled(shown), 'reference'));
       note = shown.pages > 1 ? `${shown.pages} screens. After Show, NEXT moves on.` : '';
       $('edit').hidden = false;
     } else {
       drawScreen($('preview-screen'), shown);
       if (shown.pages > 1) note = `Too long for one screen: this is 1 of ${shown.pages}. After Show, NEXT moves on.`;
     }
-    $('preview-note').textContent = note;
-    ready = sends;
+    $('preview-note').textContent = [shown.warning, note].filter(Boolean).join(' ');
+    toShow = sends;
+    toQueue = sends;
     $('show').disabled = showing;
+    $('queue-add').disabled = false;
   } catch (error) {
     if (mine === previews) $('preview-note').textContent = error.message;
   }
 }
 
 $('show').onclick = async () => {
-  if (!ready || showing) return;
+  if (!toShow || showing) return;
   const mine = previews;
+  const sends = toShow;
   showing = true;
-  const sent = await command($('show'), '/api/show', ready);
+  const sent = await command($('show'), '/api/show', sends);
   showing = false;
   // another result may have been tapped while this one was on its way
-  $('show').disabled = !ready;
-  if (sent && mine === previews) $('preview-title').textContent = 'Sent to the projector';
+  $('show').disabled = !toShow;
+  if (!sent) return;
+  followShow(sent, sends);
+  if (!sent.waiting && mine === previews) $('preview-title').textContent = 'Sent to the projector';
+};
+
+// ── Saved translations ──
+
+const oneSecond = () => new Promise((done) => setTimeout(done, 1000));
+const fetchingText = (seconds) => (seconds
+  ? `Getting it from Bible Gateway in ${seconds} seconds…`
+  : 'Getting it from Bible Gateway…');
+
+// every other translation is fetched as it is used; known even when /api/info failed
+const isFetched = (name) => name !== 'KJV' && name !== 'ADB1905';
+
+// KJV or ADB1905 in place of `unwanted`: the operator chooses, nothing is switched by itself
+function offer(box, sends, unwanted, chose) {
+  setChildren(box, ...['KJV', 'ADB1905'].map((name) => {
+    // the preview's buttons only change the preview, and say so
+    const label = box.id === 'preview-choice' ? `Preview in ${name}` : name === 'KJV' ? 'Show it in KJV' : name;
+    const button = make('button', label);
+    button.type = 'button';
+    button.onclick = () => {
+      const translations = sends.translations
+        .map((t) => (unwanted.indexOf(t) === -1 ? t : name))
+        .filter((t, i, all) => all.indexOf(t) === i);
+      box.hidden = true;
+      chose({ passage: sends.passage, translations }, button);
+    };
+    return button;
+  }));
+  box.hidden = false;
+}
+
+let shows = 0; // only the last Show is followed
+let fetching = 0; // the queue entry being fetched
+let fetchDone;
+
+// a Show that has to be fetched first: the server puts it up, this only says how it goes
+async function followShow(answer, sends, queueId) {
+  const mine = ++shows;
+  clearTimeout(fetchDone);
+  $('fetch-choice').hidden = true;
+  $('fetch').hidden = !answer.waiting;
+  fetching = answer.waiting ? queueId : 0;
+  markQueue();
+  if (!answer.waiting) return;
+  const choose = async (next, button) => {
+    // the queue row stays the one on screen, whatever it is shown in
+    const sent = await command(button, '/api/show', Object.assign({ queued: queueId || 0 }, next));
+    if (sent) followShow(sent, next, queueId);
+    else if (mine === shows) $('fetch-choice').hidden = false;
+  };
+  offer($('fetch-choice'), sends, sends.translations.filter(isFetched), choose);
+  while (answer.waiting && mine === shows) {
+    $('fetch-note').textContent = fetchingText(answer.waiting.seconds);
+    await oneSecond();
+    try {
+      if (mine === shows) answer = await call('GET', `/api/saved/wait?ticket=${answer.waiting.ticket}`);
+    } catch (error) {
+      if (mine !== shows) return;
+      // the server still has the Show: keep asking
+      $('fetch-note').textContent = error.message;
+      if ($('app').hidden) {
+        // signed out: this is followed no longer
+        fetching = 0;
+        $('fetch').hidden = true;
+        markQueue();
+        return;
+      }
+    }
+  }
+  if (mine !== shows) return;
+  fetching = 0;
+  markQueue();
+  $('fetch-choice').hidden = true;
+  if (answer.unsaved) {
+    $('fetch-note').textContent = answer.unsaved.sentence;
+    // the choice was made after pressing Show, so it shows; Show itself may be disabled by now
+    offer($('fetch-choice'), sends, [answer.unsaved.translation], choose);
+    return;
+  }
+  // a verse the edition leaves out is said here too
+  $('fetch-note').textContent = answer.dropped || (answer.shown && onNow && onNow.warning) || 'Sent to the projector';
+  // a queued passage is not the one in the preview
+  if (answer.shown && !queueId) $('preview-title').textContent = 'Sent to the projector';
+  fetchDone = setTimeout(() => { $('fetch').hidden = true; }, 8000);
+}
+
+async function loadSaved() {
+  const list = await call('GET', '/api/saved');
+  setChildren($('saved-list'), ...list.map((t) => make('p', t.permitted
+    ? `${t.translation}: ${t.used} verses, permitted copy`
+    : `${t.translation}: ${t.used} of ${t.limit} verses saved`)));
+}
+
+$('copy').onsubmit = (event) => {
+  event.preventDefault();
+  const file = $('copy-file').files[0];
+  if (!file) {
+    $('copy-state').textContent = 'Choose the file first.';
+    return;
+  }
+  const reader = new FileReader();
+  reader.onload = async () => {
+    $('copy-state').textContent = 'Importing…';
+    const done = await command($('copy-go'), '/api/saved/import', {
+      translation: $('copy-translation').value,
+      permission: $('copy-note').value,
+      json: reader.result,
+    });
+    // the reason for a refusal is in the bottom bar
+    $('copy-state').textContent = done ? `Imported ${done.verses} verses.` : $('error').textContent;
+    if (done) loadSaved().catch((error) => { $('error').textContent = error.message; });
+  };
+  reader.readAsText(file);
 };
 
 // ── Song editor ──
@@ -354,6 +503,9 @@ function showEditor(song) {
   const open = Boolean(song);
   $('editor').hidden = !open;
   for (const id of ['search', 'new', 'add-media', 'search-note', 'results']) $(id).hidden = open;
+  // "New song" is for Hymns only
+  drawFilter();
+  if (open) $('new').hidden = true;
   if (!open) return;
   closePreview();
   $('editor-title').textContent = song.id ? 'Edit song' : 'New song';
@@ -500,6 +652,12 @@ function showItem(button, item) {
 const KINDS = ['canva', 'youtube', 'local'];
 for (const kind of KINDS) {
   const form = $(`${kind}-form`);
+  // Go on a phone keyboard would mean Show, and put media on the church screens
+  form.onkeydown = (event) => {
+    if (event.key !== 'Enter' || event.target.tagName !== 'INPUT' || event.target.type === 'file') return;
+    event.preventDefault();
+    event.target.blur();
+  };
   $(`add-${kind}`).onclick = () => {
     const open = form.hidden;
     $('media-error').textContent = '';
@@ -514,7 +672,15 @@ for (const kind of KINDS) {
   form.onsubmit = async (event) => {
     event.preventDefault();
     document.activeElement.blur();
+    $('media-added').textContent = '';
     if (await showItem(form.querySelector('.send'), mediaItem(form))) form.reset();
+  };
+  form.querySelector('.queue').onclick = async () => {
+    document.activeElement.blur();
+    $('media-added').textContent = '';
+    if (!await sendMedia(form.querySelector('.queue'), '/api/queue/add', mediaItem(form))) return;
+    form.reset();
+    $('media-added').textContent = 'Added to the queue';
   };
 }
 $('sign-in').onclick = () => {
@@ -559,8 +725,18 @@ function fileRow({ file, name, video, size, missing }) {
   const show = button('Show', (node) => change(node, '/api/show', { file }));
   show.disabled = missing;
   const row = make('div', '', 'file');
-  row.append(make('b', name), make('p', what), make('div', '', 'row'));
-  row.lastChild.append(show,
+  // said in the row itself: the list can be longer than the screen
+  const added = make('p', '');
+  added.setAttribute('role', 'status');
+  const queue = button('Add to queue', async (node) => {
+    added.textContent = '';
+    $('local-error').textContent = '';
+    if (await command(node, '/api/queue/add', { file })) added.textContent = 'Added to the queue';
+    else $('local-error').textContent = $('error').textContent;
+  });
+  queue.disabled = missing;
+  row.append(make('b', name), make('p', what), make('div', '', 'row'), added);
+  row.querySelector('.row').append(show, queue,
     button('Rename', (node) => {
       const wanted = prompt('New name', name);
       if (wanted && wanted.trim()) change(node, '/api/files/rename', { file, name: wanted });
@@ -714,6 +890,172 @@ function drawClip({ file, blank }, media) {
   for (const id of ['back', 'next']) $(id).disabled = true;
 }
 
+// ── Queue ──
+
+let queued = { items: [], next: null }; // the list last received
+let queueSeen; // the number that came with it
+let queueAsked = 0;
+
+// a hymn whose title another one has is told apart by its tune
+function titled(shown) {
+  return shown.song && shown.song.which ? `${shown.title} · ${shown.song.which}` : shown.title;
+}
+
+let queueLoad;
+function loadQueue() {
+  queueLoad = fetchQueue();
+  return queueLoad;
+}
+
+async function fetchQueue() {
+  const mine = ++queueAsked;
+  try {
+    const found = await call('GET', '/api/queue');
+    // a newer request is on its way: done when that one is
+    if (mine !== queueAsked) return queueLoad;
+    queued = found;
+    drawQueue();
+  } catch (error) {
+    // asked again with the next screen
+    queueSeen = undefined;
+  }
+}
+
+$('queue-add').onclick = async () => {
+  if (!toQueue) return;
+  const mine = previews;
+  const added = await command($('queue-add'), '/api/queue/add', toQueue);
+  // another result may have been tapped meanwhile
+  $('queue-add').disabled = !toQueue;
+  if (!added || mine !== previews) return;
+  // emptied first, or a screen reader says nothing the second time
+  $('preview-title').textContent = '';
+  setTimeout(() => {
+    if (mine === previews) $('preview-title').textContent = 'Added to the queue, not on the projector yet';
+  }, 100);
+};
+
+let presses = 0; // only the last press in the queue is followed
+// Buttons here are not disabled while on their way: that would dim them and lose the focus.
+const busy = new Set();
+async function queueCommand(path, body, key = path + JSON.stringify(body)) {
+  if (busy.has(key)) return;
+  busy.add(key);
+  const shows = path === '/api/queue/show';
+  const mine = shows ? ++presses : 0;
+  const data = await command({}, path, body);
+  // fetched first: the line above BACK and NEXT says so
+  if (shows && data && mine === presses) followShow(data, data.sends, body.id);
+  // the message is up, so the retry must count: it cannot wait for the list
+  if (!data) {
+    busy.delete(key);
+    taken = -Infinity;
+  }
+  await loadQueue();
+  if (data) busy.delete(key);
+  if (data && data.warning) $('error').textContent = data.warning;
+}
+
+// The list is redrawn under the finger, so a double tap must not reach a second item.
+let taken = -Infinity; // the last Next or ✕ that counted
+function tooSoon() {
+  const now = performance.now();
+  if (now - taken < 800) return true;
+  taken = now;
+  return false;
+}
+let moved = { id: 0, at: -Infinity };
+function movedAnother(id) {
+  const now = performance.now();
+  if (id !== moved.id && now - moved.at < 400) return true;
+  moved = { id, at: now };
+  return false;
+}
+
+function queueRow(item) {
+  const open = el('button', 'qshow',
+    make('b', item.name), make('span', item.about), make('span', item.note, 'qnote'), make('span', '', 'qmark'));
+  open.type = 'button';
+  open.onclick = () => queueCommand('/api/queue/show', { id: item.id });
+  const small = (text, label, ignored, path, body) => {
+    const button = make('button', text, 'qsmall');
+    button.type = 'button';
+    button.setAttribute('aria-label', `${label}: ${item.name}`);
+    button.onclick = () => {
+      // a move is keyed on the button: a redraw makes new ones, so the next press counts
+      if (!ignored()) queueCommand(path, body, path === '/api/queue/move' ? button : undefined);
+    };
+    return button;
+  };
+  const another = () => movedAnother(item.id);
+  const row = el('div', 'qrow', open,
+    small('▲\uFE0E', 'Move up', another, '/api/queue/move', { id: item.id, up: true }),
+    small('▼\uFE0E', 'Move down', another, '/api/queue/move', { id: item.id, up: false }),
+    small('✕', 'Remove', tooSoon, '/api/queue/remove', { ids: [item.id] }));
+  row.dataset.id = item.id;
+  return row;
+}
+
+function drawQueue() {
+  const { items } = queued;
+  const rows = $('queue-items').children;
+  // the redraw would drop a keyboard or screen reader back to the top of the page
+  const focused = document.activeElement;
+  const from = Array.from(rows).indexOf(focused && focused.parentNode);
+  const which = from < 0 ? 0 : Array.from(rows[from].children).indexOf(focused);
+  const id = from < 0 ? '' : rows[from].dataset.id;
+  setChildren($('queue-items'), ...items.map(queueRow));
+  if (from >= 0 && rows.length) {
+    // the same item; after a removal the next one
+    const row = Array.from(rows).find((r) => r.dataset.id === id) || rows[Math.min(from, rows.length - 1)];
+    row.children[which].focus({ preventScroll: true });
+  }
+  $('queue-resting').textContent = queued.resting || '';
+  $('queue-resting').hidden = !queued.resting;
+  $('queue-empty').hidden = items.length > 0;
+  $('queue-clear').hidden = !items.length;
+  $('queue-jump').textContent = `Queue (${items.length})`;
+  drawNext();
+  markQueue();
+}
+
+function drawNext() {
+  const { items, next } = queued;
+  $('queue-next').disabled = !next;
+  $('queue-next').textContent = next ? `Next: ${next.name} ▶\uFE0E`
+    : items.length ? 'End of the queue' : 'Next item';
+}
+
+// which one is on the projector, or on its way there
+function markQueue() {
+  const media = (onNow && onNow.media) || {};
+  for (const row of $('queue-items').children) {
+    const id = Number(row.dataset.id);
+    let mark = '';
+    if (media.queue === id || fetching === id) mark = 'Getting ready…';
+    else if (id === queued.on && onNow) {
+      if (onNow.blank) mark = 'Hidden: the projector is blank';
+      else mark = onNow.kind === 'media' && !media.up ? 'Chosen, not on screen' : 'On screen';
+    }
+    row.querySelector('.qmark').textContent = mark;
+    row.classList.toggle('on', Boolean(mark));
+  }
+}
+
+$('queue-next').onclick = () => {
+  const { next } = queued;
+  // the one named on the button, whatever another phone has done meanwhile
+  if (next && !tooSoon()) queueCommand('/api/queue/show', { id: next.id });
+};
+$('queue-clear').onclick = () => {
+  const ids = queued.items.map((item) => item.id);
+  if (confirm(`Remove all ${ids.length} items from the queue?`)) {
+    queueCommand('/api/queue/remove', { ids });
+  }
+};
+$('queue-jump').onclick = () => $('queue').scrollIntoView(true);
+$('queue-top').onclick = () => document.querySelector('.find').scrollIntoView(true);
+
 // ── Back, blank, next ──
 
 for (const id of ['back', 'blank', 'next']) {
@@ -732,24 +1074,58 @@ document.addEventListener('keydown', (event) => {
 
 // ── On screen ──
 
+let dismissed = ''; // why something failed, once the operator has pressed on
+
+// the line above BACK, BLANK and NEXT: a phone may show nothing else about Canva or YouTube
+function drawNow() {
+  const shown = onNow;
+  if (!shown) return;
+  const media = shown.media || {};
+  const where = shown.pages > 1 ? ` (${shown.page + 1} of ${shown.pages})` : '';
+  const title = shown.title ? titled(shown) + where : '';
+  if (!media.note) dismissed = '';
+  // the load that Blank itself stopped is no news while the projector is blank
+  const stale = shown.blank && / ready was stopped\.$/.test(media.note);
+  const reason = !media.loading && !stale && media.note !== dismissed ? media.note : '';
+  let text;
+  if (media.loading) text = `Getting ready: ${media.loading}…`;
+  else if (reason) text = reason;
+  else if (shown.blank) text = title ? `PROJECTOR IS BLANK. Hidden: ${title}` : 'PROJECTOR IS BLANK';
+  else {
+    const off = shown.kind === 'media' && !media.up;
+    text = title ? `${off ? 'Not on screen' : 'On screen'}: ${title}` : 'Nothing on the projector';
+  }
+  // set only when it changes, so it is not read out again and again
+  if ($('now').textContent !== text) $('now').textContent = text;
+  $('now').classList.toggle('error', Boolean(reason));
+}
+document.addEventListener('click', () => {
+  dismissed = (onNow && onNow.media && onNow.media.note) || '';
+  drawNow();
+}, true);
+
 onScreen((shown) => {
   onNow = shown;
   drawMusic();
   drawMedia();
+  if (shown.queue !== queueSeen && !$('app').hidden) {
+    queueSeen = shown.queue;
+    loadQueue();
+  }
+  markQueue();
+  if (shown.media && shown.media.loading) dismissed = '';
+  drawNow();
   const where = shown.pages > 1 ? ` (${shown.page + 1} of ${shown.pages})` : '';
-  const title = shown.title ? shown.title + where : '';
+  const title = shown.title ? titled(shown) + where : '';
   document.body.classList.toggle('blanked', shown.blank);
   $('blank').textContent = shown.blank ? 'UNBLANK' : 'BLANK';
   $('blank').classList.toggle('on', shown.blank);
   if (shown.blank) {
-    $('now').textContent = title ? `PROJECTOR IS BLANK. Hidden: ${title}` : 'PROJECTOR IS BLANK';
     const hidden = { hymn: 'These words are', definition: 'These words are', media: 'This item is', file: 'This file is' }[shown.kind] || 'These verses are';
     $('live-note').textContent = title ? `The projector is blank. ${hidden} hidden.` : 'The projector is blank.';
   } else {
-    const off = shown.kind === 'media' && !shown.media.up;
-    $('now').textContent = title ? `${off ? 'Not on screen' : 'On screen'}: ${title}` : 'Nothing on the projector';
     const screens = shown.pages > 1 ? `Screen ${shown.page + 1} of ${shown.pages}` : '';
-    const words = [shown.word ? '' : shown.note, screens].filter(Boolean).join(' · ');
+    const words = [shown.word ? '' : shown.note, screens, shown.warning].filter(Boolean).join(' · ');
     // a definition's note only repeats the screen number
     // Canva and YouTube have no words to draw here, only their name
     $('live-note').textContent = shown.kind === 'media' || shown.kind === 'file' ? title : title ? words : 'Nothing on the projector yet.';
@@ -763,7 +1139,8 @@ onScreen((shown) => {
 // ── Settings ──
 
 function drawInfo(info) {
-  const names = info.translations.map((name) => [name, name]);
+  const names = info.translations.concat(info.saved).map((name) => [name, name]);
+  fillSelect($('copy-translation'), info.saved.map((name) => [name, name]), $('copy-translation').value);
   // the picker's own value first: storage may be blocked. An empty "second" is a chosen None.
   const second = $('second').options.length ? $('second').value : load('second') || '';
   fillSelect($('translation'), names, $('translation').value || load('translation') || 'KJV');
@@ -787,6 +1164,7 @@ async function loadInfo() {
 $('settings').addEventListener('toggle', () => {
   if (!$('settings').open) return;
   loadInfo().catch((error) => { $('error').textContent = error.message; });
+  loadSaved().catch((error) => { $('error').textContent = error.message; });
   checkImport();
 });
 
@@ -873,16 +1251,24 @@ async function openDefinition(strongs, list) {
     show.type = 'button';
     show.id = 'definition-show';
     const sent = make('p', '');
+    sent.setAttribute('role', 'status');
     show.onclick = async () => {
       sent.textContent = '';
       if (!await command(show, '/api/show', { definition: found.strongs })) return;
       sent.textContent = 'Sent to the projector';
       if (!list) $('preview-title').textContent = sent.textContent;
     };
+    const queue = make('button', 'Add to queue');
+    queue.type = 'button';
+    queue.id = 'definition-queue';
+    queue.onclick = async () => {
+      sent.textContent = '';
+      if (await command(queue, '/api/queue/add', { definition: found.strongs })) sent.textContent = 'Added to the queue';
+    };
     setChildren($('words'), ...back,
       original('p', 'lemma', found.lemma, found.strongs[0] === 'H'),
       make('p', `${found.translit} · ${found.gloss} · ${found.strongs}`, 'sounds'),
-      show, sent,
+      el('div', 'row', show, queue), sent,
       ...found.meaning.split('\n').map((line) => make('p', line, 'meaning')));
   } catch (error) {
     if (mine === wordsAsked) setChildren($('words'), ...back, make('p', error.message));

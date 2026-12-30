@@ -210,6 +210,8 @@ fn server() -> Server {
         player: Some(fake.clone()),
         settle: Duration::from_millis(50),
         words: Default::default(),
+        pages: Arc::new(|_| Err("no network".into())),
+        page_pause: Duration::ZERO,
     };
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
@@ -749,4 +751,133 @@ fn hymn_music_stops_when_media_is_shown() {
     s.hub.prepare(id, 1, easypresenter::music::Instrument::Piano).unwrap();
     s.put_up(VIDEO);
     assert_eq!(s.screen()["music"], Value::Null);
+}
+
+// ── Queue ──
+
+impl Server {
+    fn add(&self, what: Value) {
+        assert_eq!(self.post("/api/queue/add", what).0, 200);
+    }
+    fn queue(&self) -> Value {
+        let url = format!("{}/api/queue", self.base);
+        let mut r = self.agent.get(url).header("cookie", &self.cookie).call().unwrap();
+        serde_json::from_str(&r.body_mut().read_to_string().unwrap()).unwrap()
+    }
+    fn next_item(&self) -> u16 {
+        let id = self.queue()["next"]["id"].clone();
+        self.post("/api/queue/show", json!({"id": id})).0
+    }
+}
+
+fn passage_16() -> Value {
+    json!({"passage": {"book": 43, "chapter": 3, "start": 16, "end": 16}, "translations": ["KJV"]})
+}
+
+#[test]
+fn next_item_while_media_is_getting_ready_goes_to_the_one_after() {
+    let s = server();
+    s.add(json!({"link": VIDEO, "name": "Welcome"}));
+    s.add(json!({"link": DESIGN, "name": "Notices"}));
+    s.add(passage_16());
+    s.fake.hold("load");
+    assert_eq!(s.next_item(), 200);
+    until("loading", || s.media()["loading"] == "Welcome");
+    assert_eq!(s.queue()["next"]["name"], "Notices");
+    assert_eq!(s.next_item(), 200);
+    until("loading", || s.media()["loading"] == "Notices");
+    assert_eq!(s.next_item(), 200);
+    s.fake.release("load");
+    assert_eq!(s.screen()["kind"], "passage");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!((&s.screen()["kind"], s.fake.front()), (&json!("passage"), "projector"));
+}
+
+#[test]
+fn a_queued_item_that_cannot_load_leaves_the_screen_and_next_goes_on() {
+    let s = server();
+    s.verse();
+    s.add(json!({"link": VIDEO, "name": "Welcome"}));
+    s.add(passage_16());
+    s.fake.set(|k| k.fail_load = true);
+    assert_eq!(s.next_item(), 200);
+    until("said", || s.media()["note"].as_str().is_some_and(|n| n.starts_with("Could not show Welcome")));
+    assert_eq!(s.screen()["kind"], "passage");
+    // the verse on screen is not the queue's: nothing is marked
+    assert_eq!(s.queue()["on"], Value::Null);
+    assert_eq!(s.queue()["next"]["name"], "John 3:16 · KJV");
+    // once it works it is on screen, marked, and the video waits for Play
+    s.fake.set(|k| k.fail_load = false);
+    let first = s.queue()["items"][0]["id"].clone();
+    s.post("/api/queue/show", json!({"id": first}));
+    until("on screen", || s.media()["up"] == true);
+    assert_eq!(s.queue()["on"], first);
+    assert!(!s.fake.calls().contains(&"play".into()));
+}
+
+#[test]
+fn the_item_on_screen_keeps_its_mark_until_something_else_is_shown() {
+    let s = server();
+    s.add(passage_16());
+    s.add(json!({"link": VIDEO, "name": "Welcome"}));
+    let ids: Vec<Value> = s.queue()["items"].as_array().unwrap().iter().map(|i| i["id"].clone()).collect();
+    assert_eq!(s.next_item(), 200);
+    assert_eq!(s.queue()["on"], ids[0]);
+    // while the next one loads, and after it failed
+    s.fake.hold("load");
+    s.fake.set(|k| k.fail_load = true);
+    assert_eq!(s.next_item(), 200);
+    until("loading", || s.media()["loading"] == "Welcome");
+    assert_eq!((&s.queue()["on"], &s.media()["queue"]), (&ids[0], &ids[1]));
+    s.fake.release("load");
+    until("said", || s.media()["note"].is_string());
+    assert_eq!(s.queue()["on"], ids[0]);
+    // the same verse shown by its own button is not the queue's
+    let before = s.hub.queue_number();
+    s.verse();
+    assert_eq!(s.queue()["on"], Value::Null);
+    assert!(s.hub.queue_number() > before, "phones are not told");
+}
+
+#[test]
+fn a_load_names_the_queue_item_only_when_it_came_from_the_queue() {
+    let s = server();
+    s.add(json!({"link": VIDEO, "name": "Sermon"}));
+    let id = s.queue()["items"][0]["id"].clone();
+    s.fake.hold("load");
+    assert_eq!(s.post("/api/media", json!({"link": VIDEO, "name": "Sermon"})).0, 200);
+    until("loading", || s.media()["loading"] == "Sermon");
+    assert_eq!(s.media()["queue"], Value::Null);
+    assert_eq!(s.post("/api/queue/show", json!({"id": id})).0, 200);
+    until("loading", || s.media()["queue"] == id);
+    s.fake.release("load");
+    until("on screen", || s.media()["up"] == true);
+    assert_eq!(s.queue()["on"], id);
+    // Show again keeps it
+    s.fake.set(|k| k.window = "restarted".into());
+    until("closed", || s.media()["up"] == false);
+    assert_eq!(s.post("/api/media/again", json!({})).0, 200);
+    until("on screen", || s.media()["up"] == true);
+    assert_eq!(s.queue()["on"], id);
+}
+
+#[test]
+fn the_queue_goes_from_media_to_a_file_and_back() {
+    let s = server();
+    std::fs::create_dir_all(s._dir.path().join("files")).unwrap();
+    std::fs::write(s._dir.path().join("files/p.png"), b"bytes").unwrap();
+    let listed = "INSERT INTO files(file, name) VALUES ('p.png', 'Picnic')";
+    s.lib.with(|db| Ok(db.execute_batch(listed)?)).unwrap();
+    assert_eq!(s.post("/api/queue/add", json!({"link": VIDEO, "name": "Sermon"})).0, 200);
+    assert_eq!(s.post("/api/queue/add", json!({"file": "p.png"})).0, 200);
+    let show = |id: u32| assert_eq!(s.post("/api/queue/show", json!({"id": id})).0, 200);
+    show(1);
+    until("video up", || s.media()["up"] == true);
+    show(2);
+    until("the projector page is back", || s.fake.front() == "projector");
+    let screen = s.screen();
+    assert_eq!((&screen["kind"], &screen["media"]), (&json!("file"), &Value::Null));
+    show(1);
+    until("video up again", || s.media()["up"] == true);
+    assert_eq!(s.screen()["file"], Value::Null);
 }

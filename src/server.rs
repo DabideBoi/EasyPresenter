@@ -4,19 +4,22 @@
 //! lockout need each connection's real address.
 
 use crate::auth::{Auth, Refused, is_this_computer};
+use crate::gateway::{Gateway, Status};
+use crate::saved;
 use crate::files;
 use crate::hymns::{self, Hymn};
 use crate::import::WordsImport;
 use crate::library::Library;
 use crate::live::{ClipHeard, ClipReport, Command, Hub, Item, Live, Report, Screen, render};
 use crate::music::{self, Instrument};
+use crate::plan;
 use crate::platform::{self, Monitor, ProjectorHandle};
 use crate::reference::{Passage, parse};
 use crate::search::search;
 use crate::words;
 use crate::stage::{self, Player, Stage};
 use axum::extract::rejection::{JsonRejection, QueryRejection};
-use axum::extract::{ConnectInfo, Path, Query, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, Uri, header, uri::Authority};
 use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -62,6 +65,12 @@ pub struct App {
     pub player: Option<Arc<dyn Player>>,
     /// How long a loaded video page is left alone before it is shown.
     pub settle: Duration,
+
+    // ── Saved translations ──
+    /// Gets a passage page from Bible Gateway.
+    pub pages: Fetch,
+    /// Between two such requests.
+    pub page_pause: Duration,
 }
 
 struct Shared {
@@ -70,6 +79,12 @@ struct Shared {
     import: Mutex<Import>,
     stop_import: AtomicBool,
     stage: Arc<Stage>,
+    /// The only way to Bible Gateway.
+    gateway: Arc<Gateway>,
+    /// The place in the queue while it cannot be written, as on a full disk.
+    unsaved: Mutex<Option<i64>>,
+    /// The operator has been told so.
+    told_unsaved: AtomicBool,
 }
 
 /// The one hymn import there may be, and how it is going.
@@ -88,12 +103,18 @@ pub fn router(app: App) -> Router {
     files::clean(&app.lib, &app.data);
     let auth = Auth::new(app.lib.clone());
     let stage = Stage::new(app.hub.clone(), app.player.clone(), app.settle);
+    let gateway = Gateway::new(app.lib.clone(), app.hub.clone(), app.pages.clone(), app.page_pause);
+    // resumes what was waiting to be saved; without a runtime yet, the first request starts it
+    gateway.start(&stage);
     let shared = Arc::new(Shared {
+        gateway,
         stage,
         app,
         auth,
         import: Mutex::default(),
         stop_import: AtomicBool::new(false),
+        unsaved: Mutex::default(),
+        told_unsaved: AtomicBool::new(false),
     });
     let signed_in = Router::new()
         .route("/api/search", get(find))
@@ -125,6 +146,20 @@ pub fn router(app: App) -> Router {
                 })
             }),
         )
+        // Saved translations
+        .route("/api/saved", get(saved_list))
+        .route("/api/saved/wait", get(saved_wait))
+        .route(
+            "/api/saved/import",
+            // a whole Bible is a few megabytes
+            post(import_copy).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
+        // queue
+        .route("/api/queue", get(queue))
+        .route("/api/queue/add", post(queue_add))
+        .route("/api/queue/show", post(queue_show))
+        .route("/api/queue/move", post(queue_move))
+        .route("/api/queue/remove", post(queue_remove))
         // ── Files ──
         .route("/api/files", get(list_files).post(upload))
         .route("/api/files/check", post(check_file))
@@ -329,10 +364,21 @@ async fn file(name: &str) -> Response {
     )
 }
 
+/// A screen, and the number that changes when the queue does.
+#[derive(Serialize)]
+struct Told {
+    #[serde(flatten)]
+    screen: Screen,
+    queue: u64,
+}
+
 /// The current screen at once, then each change. A slow phone skips to the latest.
 async fn events(State(shared): S) -> impl IntoResponse {
-    let screens = WatchStream::new(shared.app.hub.subscribe())
-        .map(|screen| Event::default().json_data(screen));
+    let hub = shared.app.hub.clone();
+    let screens = WatchStream::new(hub.subscribe()).map(move |screen| {
+        let queue = hub.queue_number();
+        Event::default().json_data(Told { screen, queue })
+    });
     Sse::new(screens).keep_alive(pings(Duration::from_secs(15)))
 }
 
@@ -413,7 +459,8 @@ fn stored(lib: &Library) -> Answer<Vec<String>> {
 
 fn item(lib: &Library, passage: Passage, translations: Vec<String>) -> Answer<Item> {
     let known = stored(lib)?;
-    if !(1..=2).contains(&translations.len()) || !translations.iter().all(|t| known.contains(t)) {
+    let offered = |t: &String| known.contains(t) || saved::TRANSLATIONS.contains(&t.as_str());
+    if !(1..=2).contains(&translations.len()) || !translations.iter().all(offered) {
         return Err(bad("Choose one or two of the stored translations."));
     }
     Ok(Item::Passage {
@@ -457,7 +504,10 @@ struct Found {
 }
 
 /// Under the title: the line that matched, or the first one.
-fn found_hymn((hymn, line): (Hymn, Option<String>)) -> Found {
+fn found_hymn((mut hymn, line): (Hymn, Option<String>), which: Option<String>) -> Found {
+    if let Some(which) = which {
+        hymn.title = format!("{} · {which}", hymn.title);
+    }
     let sections = hymns::sections(&hymn.lyrics);
     let first = sections.first().and_then(|s| s.lines.first());
     Found {
@@ -522,11 +572,14 @@ async fn find(State(shared): S, query: Result<Query<Find>, QueryRejection>) -> A
     let found = blocking(shared, move |s| match within {
         Within::Bible => find_verses(&s.app.lib, &q),
         Within::Hymn => {
-            let songs = s
-                .app
-                .lib
-                .with(|db| hymns::find(db, &q, lyrics == 1, FOUND))?;
-            Ok(songs.into_iter().map(found_hymn).collect())
+            let (songs, mut which) = s.app.lib.with(|db| {
+                Ok((hymns::find(db, &q, lyrics == 1, FOUND)?, hymns::same_title(db)?))
+            })?;
+            let found = songs.into_iter().map(|song| {
+                let label = which.remove(&song.0.id);
+                found_hymn(song, label)
+            });
+            Ok(found.collect())
         }
         Within::Dictionary => {
             let found = find_words(s, &q)?;
@@ -549,13 +602,16 @@ struct Preview {
     end: Option<u16>,
     #[serde(default)]
     translations: String,
+    /// From the answer that said to wait.
+    ticket: Option<u64>,
 }
 
 async fn preview(
     State(shared): S,
     query: Result<Query<Preview>, QueryRejection>,
-) -> Answer<Json<Screen>> {
+) -> Answer<Response> {
     let Query(p) = query?;
+    shared.gateway.start(&shared.stage);
     blocking(shared, move |s| {
         let item = match (p.hymn, p.book, p.chapter, p.start, p.end) {
             (Some(id), ..) => Item::Hymn { id },
@@ -571,11 +627,26 @@ async fn preview(
             }
             _ => return Err(bad("The request could not be read.")),
         };
+        if let Item::Passage {
+            passage,
+            translations,
+        } = &item
+            && s.gateway.missing(passage, translations)?.is_some()
+        {
+            let status = match p.ticket {
+                Some(ticket) => s.gateway.status(ticket),
+                None => {
+                    let ticket = s.gateway.preview(*passage, translations.clone());
+                    s.gateway.status(ticket)
+                }
+            };
+            return Ok(Json(status).into_response());
+        }
         let live = Live {
             item,
             ..Live::default()
         };
-        Ok(Json(render(&s.app.lib, &live)?))
+        Ok(Json(render(&s.app.lib, &live)?).into_response())
     })
     .await
 }
@@ -589,42 +660,82 @@ struct Show {
     translations: Vec<String>,
     /// A Strong's number.
     definition: Option<String>,
+    /// The queue entry this is still the passage of, when another translation was chosen for it.
+    #[serde(default)]
+    queued: i64,
 }
 
-async fn show(State(shared): S, body: Body<Show>) -> Answer<Json<Screen>> {
-    let Json(Show {
+async fn show(State(shared): S, body: Body<Show>) -> Answer<Response> {
+    let Json(wanted) = body?;
+    let shared_after = shared.clone();
+    let queued = wanted.queued;
+    let item = blocking(shared, move |s| wanted_item(s, wanted)).await?;
+    put_up(shared_after, item, queued).await
+}
+
+/// Shows an item.
+async fn put_up(shared: Arc<Shared>, item: Item, queued: i64) -> Answer<Response> {
+    if let Some(status) = fetch_first(&shared, &item, queued, None).await? {
+        return Ok(Json(status).into_response());
+    }
+    Ok(changed(shared, Command::Show(item), queued).await?.into_response())
+}
+
+/// A passage not saved yet is fetched first, and shown unless the operator does something else
+/// meanwhile. None: there is nothing to fetch.
+/// `mark`: what [`crate::live::Hub::act`] gave for this press, if it has been called.
+async fn fetch_first(shared: &Arc<Shared>, item: &Item, queued: i64, mark: Option<u64>) -> Answer<Option<Status>> {
+    let Item::Passage {
+        passage,
+        translations,
+    } = item
+    else {
+        return Ok(None);
+    };
+    let (passage, translations) = (*passage, translations.clone());
+    shared.gateway.start(&shared.stage);
+    blocking(shared.clone(), move |s| {
+        if s.gateway.missing(&passage, &translations)?.is_none() {
+            return Ok(None);
+        }
+        // a Show counts as doing something, so an older one is not shown after it
+        let mark = mark.unwrap_or_else(|| s.app.hub.act());
+        let ticket = s.gateway.show(passage, translations, queued, mark);
+        Ok(Some(s.gateway.status(ticket)))
+    })
+    .await
+}
+
+fn wanted_item(s: &Shared, wanted: Show) -> Answer<Item> {
+    let Show {
         hymn,
         file,
         passage,
         translations,
         definition,
-    }) = body?;
-    let shared_after = shared.clone();
-    let item = blocking(shared, move |s| {
-        if let Some(wanted) = definition {
-            let strongs = stored_definition(s, &wanted)?.strongs;
-            return Ok(Item::Definition { strongs });
-        }
-        let item = match (hymn, passage, file) {
-            (None, None, Some(file)) => file_item(&s.app, file)?,
-            (Some(id), None, None) => Item::Hymn { id },
-            (None, Some(passage), None) => item(&s.app.lib, passage, translations)?,
-            _ => return Err(bad("The request could not be read.")),
-        };
-        Ok(item)
-    })
-    .await?;
-    changed(shared_after, Command::Show(item)).await
+        queued: _,
+    } = wanted;
+    if let Some(wanted) = definition {
+        let strongs = stored_definition(s, &wanted)?.strongs;
+        return Ok(Item::Definition { strongs });
+    }
+    let item = match (hymn, passage, file) {
+        (None, None, Some(file)) => file_item(&s.app, file)?,
+        (Some(id), None, None) => Item::Hymn { id },
+        (None, Some(passage), None) => item(&s.app.lib, passage, translations)?,
+        _ => return Err(bad("The request could not be read.")),
+    };
+    Ok(item)
 }
 
 async fn apply(State(shared): S, command: Command) -> Answer<Json<Screen>> {
-    changed(shared, command).await
+    changed(shared, command, 0).await
 }
 
 /// Applies a command, then brings the browser's tabs in line with it.
-async fn changed(shared: Arc<Shared>, command: Command) -> Answer<Json<Screen>> {
+async fn changed(shared: Arc<Shared>, command: Command, queued: i64) -> Answer<Json<Screen>> {
     let stage = shared.stage.clone();
-    let screen = blocking(shared, move |s| Ok(s.app.hub.apply(command)?)).await?;
+    let screen = blocking(shared, move |s| Ok(s.app.hub.apply_from(command, queued)?)).await?;
     // spawned: a phone that goes away must not leave the video in front
     tokio::spawn(async move { stage.follow().await })
         .await
@@ -636,9 +747,10 @@ async fn changed(shared: Arc<Shared>, command: Command) -> Answer<Json<Screen>> 
 async fn turn(State(shared): S, command: Command) -> Answer<Response> {
     let media = shared.app.hub.peek(|live, _| matches!(live.item, Item::Media { .. }));
     if !media {
-        return Ok(changed(shared, command).await?.into_response());
+        return Ok(changed(shared, command, 0).await?.into_response());
     }
     let forward = matches!(command, Command::Next);
+    shared.app.hub.act();
     shared.stage.turn(forward).await?;
     Ok(Json(shared.app.hub.current()).into_response())
 }
@@ -654,7 +766,14 @@ struct Link {
 
 async fn media(State(shared): S, body: Body<Link>) -> Answer<Json<Screen>> {
     let Json(Link { link, name }) = body?;
-    let Some(media) = crate::media::parse_link(&link) else {
+    let (media, name) = linked(&link, &name)?;
+    shared.stage.show(media, name, 0)?;
+    Ok(Json(shared.app.hub.current()))
+}
+
+/// The link and the name of a Canva or YouTube item.
+fn linked(link: &str, name: &str) -> Answer<(crate::media::Media, String)> {
+    let Some(media) = crate::media::parse_link(link) else {
         return Err(bad("Paste a link to a Canva design or a YouTube video. It starts with https://"));
     };
     let mut name = name.trim().to_string();
@@ -664,16 +783,15 @@ async fn media(State(shared): S, body: Body<Link>) -> Answer<Json<Screen>> {
     if name.is_empty() {
         name = stage::usual_name(&media).into();
     }
-    shared.stage.show(media, name)?;
-    Ok(Json(shared.app.hub.current()))
+    Ok((media, name))
 }
 
 async fn media_again(State(shared): S) -> Answer<Json<Screen>> {
-    let item = shared.app.hub.peek(|live, _| live.item.clone());
+    let (item, queued) = shared.app.hub.peek(|live, _| (live.item.clone(), live.queued));
     let Item::Media { media, name } = item else {
         return Err(bad("There is no Canva or YouTube item to show."));
     };
-    shared.stage.show(media, name)?;
+    shared.stage.show(media, name, queued)?;
     Ok(Json(shared.app.hub.current()))
 }
 
@@ -705,6 +823,7 @@ async fn media_seek(State(shared): S, body: Body<Press>) -> Answer<Json<Screen>>
 
 async fn press(shared: Arc<Shared>, body: Body<Press>, what: stage::Press) -> Answer<Json<Screen>> {
     let Json(Press { serial, .. }) = body?;
+    shared.app.hub.act();
     // the same buttons work a video from a file
     if shared.app.hub.peek(|live, _| matches!(live.item, Item::File { .. })) {
         press_file(shared.clone(), serial, what).await?;
@@ -726,6 +845,205 @@ async fn slide(State(shared): S) -> Response {
     }
 }
 
+// ── Queue ──
+
+/// What Show takes, or a link and name as Add media takes them.
+#[derive(Deserialize)]
+struct Add {
+    link: Option<String>,
+    #[serde(default)]
+    name: String,
+    #[serde(flatten)]
+    show: Show,
+}
+
+#[derive(Deserialize)]
+struct Entry {
+    id: i64,
+}
+
+#[derive(Deserialize)]
+struct Move {
+    id: i64,
+    up: bool,
+}
+
+#[derive(Deserialize)]
+struct Remove {
+    ids: Vec<i64>,
+}
+
+/// The queue's list changed: pages fetch it again, and what is saved ahead follows it.
+fn listed(s: &Shared, removed: bool) {
+    s.gateway.start(&s.stage);
+    s.gateway.queue_changed(removed);
+    s.app.hub.queue_changed();
+}
+
+/// The id last shown from the queue.
+fn place(s: &Shared, db: &rusqlite::Connection) -> crate::Result<i64> {
+    match *s.unsaved.lock().unwrap_or_else(PoisonError::into_inner) {
+        Some(id) => Ok(id),
+        None => plan::at(db),
+    }
+}
+
+async fn queue(State(shared): S) -> Answer<Json<serde_json::Value>> {
+    blocking(shared, |s| {
+        let (live, queued) = s.app.hub.peek(|live, _| (live.item.clone(), live.queued));
+        let (entries, at, which) = s
+            .app
+            .lib
+            .with(|db| Ok((plan::list(db)?, place(s, db)?, hymns::same_title(db)?)))?;
+        // a song or file may have been renamed since it was added
+        let current = |item: &Item| plan::name_of(&s.app.lib, item).ok();
+        let name = |e: &plan::Entry| match &e.item {
+            // a deleted song's number may be another song's by now
+            Some(item @ Item::Hymn { id }) if e.gone.is_empty() => {
+                let name = current(item).unwrap_or_else(|| e.name.clone());
+                match which.get(id) {
+                    Some(which) => format!("{name} · {which}"),
+                    None => name,
+                }
+            }
+            Some(item @ Item::File { .. }) => current(item).unwrap_or_else(|| e.name.clone()),
+            _ => e.name.clone(),
+        };
+        let mut items = Vec::new();
+        let mut unsaved = false;
+        for e in &entries {
+            let saved = match &e.item {
+                Some(Item::Passage {
+                    passage,
+                    translations,
+                }) => s.gateway.ready_offline(passage, translations)?,
+                _ => true,
+            };
+            unsaved |= !saved;
+            let about = plan::about(e.item.as_ref(), saved);
+            items.push(json!({"id": e.id, "name": name(e), "about": about, "note": e.gone}));
+        }
+        let last = entries.iter().position(|e| e.id == at);
+        // in whichever translation: KJV may have been chosen for it
+        let same = |item: &Item| match (item, &live) {
+            (Item::Passage { passage: a, .. }, Item::Passage { passage: b, .. }) => a == b,
+            _ => *item == live,
+        };
+        let on = entries
+            .iter()
+            .find(|e| e.id == queued && e.gone.is_empty() && e.item.as_ref().is_some_and(same));
+        let next = entries.get(last.map_or(0, |i| i + 1));
+        let next = next.map(|e| json!({"id": e.id, "name": name(e)}));
+        let on = on.map(|e| e.id);
+        let resting = unsaved.then(|| s.gateway.resting()).flatten();
+        Ok(Json(json!({"items": items, "at": at, "on": on, "next": next, "resting": resting})))
+    })
+    .await
+}
+
+async fn queue_add(State(shared): S, body: Body<Add>) -> Answer<Json<serde_json::Value>> {
+    let Json(Add { link, name, show }) = body?;
+    blocking(shared, move |s| {
+        let item = match link {
+            Some(link) => {
+                let (media, name) = linked(&link, &name)?;
+                Item::Media { media, name }
+            }
+            None => wanted_item(s, show)?,
+        };
+        let name = plan::name_of(&s.app.lib, &item)?;
+        s.app.lib.with(|db| plan::add(db, &item, &name))?;
+        listed(s, false);
+        Ok(Json(json!({})))
+    })
+    .await
+}
+
+/// Shows one item. The place moves to it even when it fails, so Next item goes on from there.
+async fn queue_show(State(shared): S, body: Body<Entry>) -> Answer<Json<serde_json::Value>> {
+    let Json(Entry { id }) = body?;
+    // a press, even one that ends in an error: a passage still being fetched must not replace it
+    let mark = shared.app.hub.act();
+    let entry = blocking(shared.clone(), move |s| {
+        let entry = s.app.lib.with(|db| {
+            let entry = plan::list(db)?.into_iter().find(|e| e.id == id);
+            if entry.is_some() {
+                // the item is shown all the same, and the place is kept in memory
+                let unsaved = plan::set_at(db, id).err().map(|e| {
+                    eprintln!("could not save the place in the queue: {e}");
+                    id
+                });
+                if unsaved.is_none() {
+                    s.told_unsaved.store(false, Ordering::SeqCst);
+                }
+                *s.unsaved.lock().unwrap_or_else(PoisonError::into_inner) = unsaved;
+            }
+            Ok(entry)
+        })?;
+        s.app.hub.queue_changed();
+        entry.ok_or_else(|| bad("That is no longer in the queue."))
+    })
+    .await?;
+    if !entry.gone.is_empty() {
+        return Err(bad(&entry.gone));
+    }
+    let mut answer = match entry.item {
+        None => return Err(bad("A newer version of the program added this, so it cannot be shown here.")),
+        Some(Item::Media { media, name }) => {
+            shared.stage.show(media, name, id)?;
+            json!(shared.app.hub.current())
+        }
+        Some(Item::File { file }) => {
+            // a file gone from the disk is said, and the projector keeps what it had
+            let item = blocking(shared.clone(), move |s| file_item(&s.app, file)).await?;
+            json!(changed(shared.clone(), Command::Show(item), id).await?.0)
+        }
+        Some(item) => match fetch_first(&shared, &item, id, Some(mark)).await? {
+            Some(status) => {
+                let mut answer = json!(status);
+                // what the page needs to offer KJV or ADB1905 instead
+                answer["sends"] = json!(item);
+                answer
+            }
+            None => json!(changed(shared.clone(), Command::Show(item), id).await?.0),
+        },
+    };
+    let unsaved = shared.unsaved.lock().unwrap_or_else(PoisonError::into_inner).is_some();
+    if unsaved && !shared.told_unsaved.swap(true, Ordering::SeqCst) {
+        let said = answer["warning"].as_str().unwrap_or_default();
+        let warning = "Shown, but the place in the queue is not saved. Check that the disk is not full.";
+        answer["warning"] = json!(format!("{said} {warning}").trim());
+    }
+    Ok(Json(answer))
+}
+
+async fn queue_move(State(shared): S, body: Body<Move>) -> Answer<Json<serde_json::Value>> {
+    let Json(Move { id, up }) = body?;
+    blocking(shared, move |s| {
+        s.app.lib.with(|db| plan::step(db, id, up))?;
+        listed(s, false);
+        Ok(Json(json!({})))
+    })
+    .await
+}
+
+/// One item, or for Clear all the ones that phone saw.
+async fn queue_remove(State(shared): S, body: Body<Remove>) -> Answer<Json<serde_json::Value>> {
+    let Json(Remove { ids }) = body?;
+    blocking(shared, move |s| {
+        s.app.lib.with(|db| {
+            let unsaved = *s.unsaved.lock().unwrap_or_else(PoisonError::into_inner);
+            if plan::remove(db, &ids, unsaved)? {
+                *s.unsaved.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            }
+            Ok(())
+        })?;
+        listed(s, true);
+        Ok(Json(json!({})))
+    })
+    .await
+}
+
 // ── Projector ────────────────────────────────────────────────────────────────
 
 #[derive(Serialize)]
@@ -735,6 +1053,8 @@ struct Info {
     monitors: Vec<Monitor>,
     monitor: Option<String>,
     projector_open: bool,
+    /// The translations that are saved as they are used.
+    saved: [&'static str; 5],
     /// The sound bank is here.
     sounds: bool,
 }
@@ -746,6 +1066,7 @@ fn read_info(app: &App) -> Answer<Json<Info>> {
         monitors: platform::monitors(),
         monitor: app.lib.setting(MONITOR)?,
         projector_open: app.projector.as_ref().is_some_and(|p| p.is_open()),
+        saved: saved::TRANSLATIONS,
         sounds: music::has_bank(&app.data),
     }))
 }
@@ -865,6 +1186,8 @@ async fn save_hymn(State(shared): S, body: Body<Edited>) -> Answer<impl IntoResp
         };
         let id = s.app.lib.with(|db| hymns::save(db, &hymn))?;
         s.app.hub.refresh();
+        // a title may now be shared, or no longer
+        s.app.hub.queue_changed();
         Ok(Json(json!({"id": id})))
     })
     .await
@@ -878,8 +1201,16 @@ struct Gone {
 async fn delete_hymn(State(shared): S, body: Body<Gone>) -> Answer<impl IntoResponse> {
     let Json(Gone { id }) = body?;
     blocking(shared, move |s| {
-        s.app.lib.with(|db| hymns::delete(db, id))?;
+        s.app.lib.with(|db| {
+            // together, or a new song could take the number of one still queued
+            let tx = db.transaction()?;
+            hymns::delete(&tx, id)?;
+            plan::source_gone(&tx, &Item::Hymn { id }, "This song was deleted.")?;
+            tx.commit()?;
+            Ok(())
+        })?;
         s.app.hub.refresh();
+        s.app.hub.queue_changed();
         Ok(Json(json!({})))
     })
     .await
@@ -1022,6 +1353,72 @@ async fn import(State(shared): S, body: Body<Run>) -> Answer<impl IntoResponse> 
     Ok(Json(json!({})))
 }
 
+// ── Saved translations ───────────────────────────────────────────────────────
+
+async fn saved_list(State(shared): S) -> Answer<Response> {
+    shared.gateway.start(&shared.stage);
+    blocking(shared, |s| {
+        let list = s.app.lib.with(|db| {
+            let mut list = Vec::new();
+            for translation in saved::TRANSLATIONS {
+                let sql = "SELECT count(*) FROM saved_verse WHERE translation=?1";
+                let used: i64 = db.query_row(sql, [translation], |r| r.get(0))?;
+                list.push(json!({
+                    "translation": translation,
+                    "used": used,
+                    "limit": saved::LIMIT,
+                    "permitted": saved::is_permitted(db, translation)?,
+                }));
+            }
+            Ok(list)
+        })?;
+        Ok(Json(list).into_response())
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct Ticket {
+    ticket: u64,
+}
+
+async fn saved_wait(
+    State(shared): S,
+    query: Result<Query<Ticket>, QueryRejection>,
+) -> Answer<Json<Status>> {
+    let Query(Ticket { ticket }) = query?;
+    blocking(shared, move |s| Ok(Json(s.gateway.status(ticket)))).await
+}
+
+#[derive(Deserialize)]
+struct Copy {
+    translation: String,
+    permission: String,
+    /// The file's text.
+    json: String,
+}
+
+async fn import_copy(State(shared): S, body: Body<Copy>) -> Answer<impl IntoResponse> {
+    let Json(copy) = body?;
+    blocking(shared, move |s| {
+        let verses = s.app.lib.with(|db| {
+            saved::import_permitted(db, &copy.translation, &copy.json, &copy.permission)
+        });
+        let verses = verses.map_err(|e| {
+            if e.is::<serde_json::Error>() {
+                bad("That file is not a list of book, chapter, verse and text.")
+            } else {
+                Fail::from(e)
+            }
+        })?;
+        s.app.hub.refresh();
+        s.gateway.verses_changed();
+        s.app.hub.queue_changed();
+        Ok(Json(json!({"verses": verses})))
+    })
+    .await
+}
+
 // ── Greek and Hebrew ─────────────────────────────────────────────────────────
 
 fn words_progress(shared: &Shared) -> WordsImport {
@@ -1147,6 +1544,7 @@ async fn play(State(shared): S, body: Body<Play>) -> Answer<impl IntoResponse> {
             return Err(bad("The projector window is closed, so nothing can play."));
         }
         let serial = s.app.hub.prepare(play.hymn, play.verses, play.instrument)?;
+        s.app.hub.act();
         // the first time takes a download, so the answer does not wait for it
         tokio::task::spawn_blocking(move || {
             let file = rendered(&renderer.app, &midi, &play, serial);
@@ -1336,6 +1734,7 @@ async fn rename_file(State(shared): S, body: Body<Rename>) -> Answer<impl IntoRe
         let name = file_name(&name, files::is_video(&file))?;
         rename(&s.app.lib, &file, &name)?;
         s.app.hub.refresh();
+        s.app.hub.queue_changed();
         Ok(Json(json!({})))
     })
     .await
@@ -1354,6 +1753,7 @@ async fn delete_file(State(shared): S, body: Body<Unwanted>) -> Answer<impl Into
             rest = files::delist(&s.app.lib, &s.app.data, file)?;
             Ok(())
         })?;
+        s.app.hub.queue_changed();
         // up to 4 GB: not while the screen waits
         if let Some(path) = rest {
             files::unlink(&path);
@@ -1494,13 +1894,18 @@ mod tests {
             words: Arc::default(),
             player: None,
             settle: Duration::ZERO,
+            pages: Arc::new(|_| Err("no network".into())),
+            page_pause: Duration::ZERO,
         };
         Arc::new(Shared {
             stage: Stage::new(app.hub.clone(), None, Duration::ZERO),
+            gateway: Gateway::new(lib.clone(), app.hub.clone(), app.pages.clone(), Duration::ZERO),
             auth: Auth::new(lib),
             app,
             import: Mutex::default(),
             stop_import: AtomicBool::new(false),
+            unsaved: Mutex::default(),
+            told_unsaved: AtomicBool::new(false),
         })
     }
 

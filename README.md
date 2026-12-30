@@ -57,11 +57,17 @@ The address can change if the router gives the computer a new one. Reserving the
 - **Find a hymn:** choose **Hymns**, then type words from its title. To search the words of the hymns as well, press **Lyrics** beside the search box. Hymns are marked **HYMN**.
 - **Show it:** tap it, then **Show on projector**. **NEXT** and **BACK** move through the stanzas and the refrain. You move the words yourself; they do not follow the music.
 - **Music:** buttons appear below BACK and NEXT for hymns that have music. Choose the number of verses and piano or organ, then **Play**. The sound comes from the church computer. The line above the buttons says whether it is really playing. **BLANK**, **NEXT** and **BACK** leave it running; showing something else stops it.
-- **Your own songs:** **+ New song**, or **Edit song** under a preview. Leave a blank line between stanzas, start each with `1.` `2.` `3.`, and start the refrain with `Refrain:`. Chords go in square brackets: `[G]Amazing [C]grace`.
+- **Your own songs:** **+ New song** (with **Hymns** chosen), or **Edit song** under a preview. Leave a blank line between stanzas, start each with `1.` `2.` `3.`, and start the refrain with `Refrain:`. Chords go in square brackets: `[G]Amazing [C]grace`.
 - **Deleting:** an imported hymn that you delete comes back at the next import.
 - **Musicians:** they open the Follow along address with `musicians` added at the end.
 
 Nobody has yet judged how loud the music sounds on church speakers. Try it before a service.
+
+## Other translations
+
+The **Bible** and **Also show** lists also have AMP, ESV, NASB, LSB and MBBTAG. A passage in one of these is fetched from Bible Gateway the first time you preview or show it, which needs internet, and is then saved on the church computer. The program asks for at most one page every 15 seconds, and says how long you are waiting. Without internet, an unsaved passage is not shown: you are asked whether to use KJV or ADB1905 instead. Searching by words still looks in KJV and ADB1905.
+
+**At most 250 verses of each are saved, and never a whole book.** These translations are copyrighted, and their publishers allow only limited quotation without written permission. When the 250 are full, the verses used longest ago make room for new ones. A few verses, such as John 5:4, are left out by some modern editions: the rest of the passage is shown, and the control page says which verse the translation leaves out. If a publisher permits your church to keep a full copy, import it under **Settings**, **Saved translations**, and write down who gave the permission. The file is a JSON list like `[{"book": 43, "chapter": 3, "verse": 16, "text": "..."}]`, with books numbered 1 to 66.
 
 ## Greek and Hebrew
 
@@ -79,6 +85,19 @@ These two need internet. Under **Add media** on the control page, press **Canva*
 - **YouTube:** nothing plays until you press **Play**. **Pause** and **Go to** (for example `1:30`) work too. Adverts may appear. When the video ends, the projector turns black. Phones following along are told to watch the main screen.
 - **Show again:** if the projector window was closed, or the program was restarted, press it to put the item back.
 
+## Lining up a service
+
+Press **Add to queue** beside **Show**, under a verse preview, a hymn preview, a definition, a Canva or YouTube link, or a file. The queue can be prepared before the service and is still there after a restart. It holds 200 items.
+
+- **See it:** press **Queue** at the top of the control page. Use **▲** and **▼** to change the order, **✕** to remove one item, and **Clear all** to empty it. **▲ Search** takes you back.
+- **During the service:** press **Next** at the top, which names the item it will show. It follows the item you last showed from the queue. **NEXT** and **BACK** at the bottom still move inside the item on screen. You can also tap any item in the queue.
+- A video still waits for **Play**, and hymn music never starts by itself.
+- If an item cannot be shown (a deleted song, no internet), the page says why. Press **Next** again to go on.
+
+Two hymns with the same title are shown with the name of their tune.
+
+**Before church, with internet:** add the passages in AMP, ESV, NASB, LSB or MBBTAG to the queue at home. The program saves them in queue order, one request at a time, and each row changes from **needs internet** to **ready offline**. Leave it running until they all have. The limit still holds: at most 250 verses of each translation are saved, however long the queue is, so a passage that does not fit stays **needs internet**.
+
 ## Your own pictures and videos
 
 Under **Add media**, press **Local file**, choose a picture or video on the phone or computer you are holding, give it a name if you like, and press **Add**. It is copied to the church computer, so showing it later needs no internet. Keep the page open until the copy is finished. **Cancel** stops it.
@@ -87,6 +106,7 @@ Under **Add media**, press **Local file**, choose a picture or video on the phon
 - **Show:** files already copied are listed there. A picture fills the screen. A video waits until you press **Play**; **Pause** and **Go to** work too, and the projector turns black when it ends. **BLANK** pauses it where it is. The line under "On screen" says whether it is really playing, and if the projector's browser cannot play it.
 - **Delete** removes the copy from the church computer. The file that is on the projector cannot be deleted.
 - Phones following along see a picture; for a video they are told to watch the main screen.
+- **Add to queue** puts a file in the queue, where it shows like any other item. Deleting a file leaves its queue entry, marked as deleted, for you to remove or replace.
 
 **The daily backups do not contain your pictures and videos.** They are in the `files` folder next to the backups; keep your own copies.
 

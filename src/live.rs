@@ -7,11 +7,13 @@ use crate::library::{Library, Verse};
 use crate::media::{Media, Slide, Video};
 use crate::music::Instrument;
 use crate::reference::Passage;
+use crate::saved;
 use crate::stage::Press;
 use crate::words;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
@@ -56,6 +58,9 @@ pub struct Live {
     pub item: Item,
     pub page: usize,
     pub blank: bool,
+    /// The queue entry this was shown from; 0 for anything else.
+    #[serde(default)]
+    pub queued: i64,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -81,6 +86,9 @@ pub struct Screen {
     /// The Greek or Hebrew word whose definition is in `lines`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub word: Option<Headword>,
+    /// Something the operator should check before showing; not for the projector.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub warning: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub song: Option<Song>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -108,6 +116,12 @@ pub struct Song {
     pub stanzas: u32,
     pub has_music: bool,
     pub has_score: bool,
+    /// For the musicians; empty when the hymn has none.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub tune: String,
+    /// Tells it from another hymn of the same title, on the control page only.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub which: String,
     pub sections: Vec<Section>,
     /// The one on screen.
     pub section: usize,
@@ -156,6 +170,40 @@ pub enum Report {
 
 /// The screen for `live`; a page past the end shows the last one.
 pub fn render(lib: &Library, live: &Live) -> Result<Screen> {
+    Ok(draw(lib, None, live)?.0)
+}
+
+/// A passage as read from the library, all its screens. That of the live item is held, so
+/// BLANK, NEXT and BACK do not depend on the library still having it.
+struct Gathered {
+    /// Widened to whole joined groups.
+    passage: Passage,
+    columns: Vec<Column>,
+    warning: String,
+    /// The verses editions leave out, as sentences.
+    left_out: String,
+}
+
+type Held = Option<(Item, Gathered)>;
+
+/// Draws from `held` if it is the same item, else reads the library and returns what to hold.
+fn draw(lib: &Library, held: Option<&(Item, Gathered)>, live: &Live) -> Result<(Screen, Held)> {
+    if let Item::Passage {
+        passage,
+        translations,
+    } = &live.item
+    {
+        if let Some((_, gathered)) = held.filter(|h| h.0 == live.item) {
+            return Ok((paginate(gathered, translations, live.page, live.blank)?, None));
+        }
+        let gathered = gather(lib, passage, translations)?;
+        let screen = paginate(&gathered, translations, live.page, live.blank)?;
+        return Ok((screen, Some((live.item.clone(), gathered))));
+    }
+    Ok((draw_other(lib, live)?, None))
+}
+
+fn draw_other(lib: &Library, live: &Live) -> Result<Screen> {
     match &live.item {
         Item::Empty => Ok(Screen {
             kind: "empty".into(),
@@ -167,6 +215,7 @@ pub fn render(lib: &Library, live: &Live) -> Result<Screen> {
             lines: Vec::new(),
             note: String::new(),
             word: None,
+            warning: String::new(),
             song: None,
             music: None,
             media: None,
@@ -182,6 +231,7 @@ pub fn render(lib: &Library, live: &Live) -> Result<Screen> {
             lines: Vec::new(),
             note: String::new(),
             word: None,
+            warning: String::new(),
             song: None,
             music: None,
             media: None,
@@ -198,6 +248,7 @@ pub fn render(lib: &Library, live: &Live) -> Result<Screen> {
                 columns: Vec::new(),
                 lines: Vec::new(),
                 note: String::new(),
+                warning: String::new(),
                 song: None,
                 music: None,
                 media: None,
@@ -208,30 +259,84 @@ pub fn render(lib: &Library, live: &Live) -> Result<Screen> {
         Item::Hymn { id } => {
             let hymn = lib.with(|db| hymns::get(db, *id))?;
             let hymn = hymn.ok_or("that hymn no longer exists")?;
-            render_hymn(&hymn, live.page, live.blank)
+            let mut screen = render_hymn(&hymn, live.page, live.blank)?;
+            if let Some(song) = &mut screen.song {
+                song.which = lib.with(|db| hymns::same_title(db))?.remove(id).unwrap_or_default();
+            }
+            Ok(screen)
         }
         Item::Definition { strongs } => render_definition(lib, strongs, live.page, live.blank),
-        Item::Passage {
-            passage,
-            translations,
-        } => render_passage(lib, passage, translations, live.page, live.blank),
+        Item::Passage { .. } => Err("a passage is drawn by `draw`".into()),
     }
 }
 
-fn render_passage(
-    lib: &Library,
-    passage: &Passage,
+fn gather(lib: &Library, passage: &Passage, translations: &[String]) -> Result<Gathered> {
+    let passage = &lib.widened(passage, translations)?;
+    let mut columns = Vec::new();
+    for translation in translations {
+        let verses = lib.verses(translation, passage)?;
+        // a saved translation must have all of it, or an empty column would go unnoticed
+        if verses.is_empty() && saved::TRANSLATIONS.contains(&translation.as_str()) {
+            return Err(format!("this passage isn't saved in {translation}").into());
+        }
+        columns.push(Column {
+            translation: translation.clone(),
+            verses,
+        });
+    }
+    let count = verse_count_warning(lib, passage, &columns)?;
+    let left_out: Vec<String> = columns.iter().filter_map(|c| leaves_out(passage, c)).collect();
+    let left_out = left_out.join(" ");
+    let warning = [count.as_str(), &left_out].join(" ").trim().to_string();
+    Ok(Gathered {
+        passage: *passage,
+        columns,
+        warning,
+        left_out,
+    })
+}
+
+/// "The ESV leaves out John 5:4.", if it does.
+fn leaves_out(passage: &Passage, column: &Column) -> Option<String> {
+    let names: Vec<String> = column
+        .verses
+        .iter()
+        .filter(|v| v.text == saved::LEFT_OUT_TEXT)
+        .map(|v| Passage { start: v.n, end: v.n, ..*passage }.display(false))
+        .collect();
+    let (last, rest) = names.split_last()?;
+    let names = match rest {
+        [] => last.clone(),
+        _ => format!("{} and {last}", rest.join(", ")),
+    };
+    Some(format!("The {} leaves out {names}.", column.translation))
+}
+
+fn paginate(
+    gathered: &Gathered,
     translations: &[String],
     page: usize,
     blank: bool,
 ) -> Result<Screen> {
-    let mut columns = Vec::new();
-    for translation in translations {
-        columns.push(Column {
-            translation: translation.clone(),
-            verses: lib.verses(translation, passage)?,
-        });
+    let Gathered {
+        passage,
+        columns,
+        warning,
+        left_out,
+    } = gathered;
+    let mut columns = columns.clone();
+    let last = columns.iter().flat_map(|c| &c.verses).map(|v| v.n).max();
+    // never drawn, and the numbers around it stay as they are
+    for column in &mut columns {
+        column.verses.retain(|v| v.text != saved::LEFT_OUT_TEXT);
     }
+    // a joined verse has no text of its own: no screen may start at one
+    let joined: BTreeSet<u16> = columns
+        .iter()
+        .flat_map(|c| &c.verses)
+        .filter(|v| v.text.is_empty())
+        .map(|v| v.n)
+        .collect();
 
     // each verse number's length in every column, so all columns break at the same numbers
     let mut lengths = BTreeMap::new();
@@ -244,7 +349,7 @@ fn render_passage(
     }
     // the title stops at the last verse there is; a whole chapter stays "John 3"
     let mut shown = *passage;
-    if let Some((&last, _)) = lengths.last_key_value()
+    if let Some(last) = last
         && (shown.start > 1 || shown.end < 999)
     {
         shown.end = shown.end.min(last);
@@ -253,7 +358,7 @@ fn render_passage(
     let mut used = vec![0; columns.len()];
     for (n, verse) in lengths {
         let full = used.iter().zip(&verse).any(|(u, l)| u + l > PAGE_CHARS);
-        if starts.is_empty() || full {
+        if starts.is_empty() || (full && !joined.contains(&n)) {
             starts.push(n);
             used = verse;
         } else {
@@ -261,7 +366,11 @@ fn render_passage(
         }
     }
     if starts.is_empty() {
-        return Err("there are no verses in that passage".into());
+        // the period is added again where errors are sent
+        return Err(match left_out.strip_suffix('.') {
+            Some(why) => why.into(),
+            None => "there are no verses in that passage".into(),
+        });
     }
 
     let page = page.min(starts.len() - 1);
@@ -271,7 +380,7 @@ fn render_passage(
     }
     Ok(Screen {
         kind: "passage".into(),
-        title: shown.display(translations[0] == "ADB1905"),
+        title: shown.display(["ADB1905", "MBBTAG"].contains(&translations[0].as_str())),
         blank,
         page,
         pages: starts.len(),
@@ -279,10 +388,33 @@ fn render_passage(
         lines: Vec::new(),
         note: String::new(),
         word: None,
+        warning: warning.clone(),
         song: None,
         music: None,
         media: None,
         file: None,
+    })
+}
+
+/// A whole chapter in a saved translation is checked against the KJV's length.
+fn verse_count_warning(lib: &Library, passage: &Passage, columns: &[Column]) -> Result<String> {
+    if passage.start != 1 || passage.end < 999 {
+        return Ok(String::new());
+    }
+    let kjv = lib.verses("KJV", passage)?.len();
+    let off: Vec<String> = columns
+        .iter()
+        .filter(|c| saved::TRANSLATIONS.contains(&c.translation.as_str()))
+        .filter(|c| kjv > 0 && c.verses.len() != kjv)
+        .map(|c| format!("{} has {} verses", c.translation, c.verses.len()))
+        .collect();
+    Ok(if off.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "{} in this chapter and KJV has {kjv}: check it before showing.",
+            off.join(", ")
+        )
     })
 }
 
@@ -340,12 +472,15 @@ fn render_hymn(hymn: &Hymn, page: usize, blank: bool) -> Result<Screen> {
             .collect(),
         note,
         word: None,
+        warning: String::new(),
         song: Some(Song {
             id: hymn.id,
             title: hymn.title.clone(),
             stanzas,
             has_music: hymn.has_music,
             has_score: hymn.has_score,
+            tune: hymns::tune_name(&hymn.tune),
+            which: String::new(),
             sections,
             section,
         }),
@@ -423,6 +558,7 @@ fn render_definition(lib: &Library, strongs: &str, page: usize, blank: bool) -> 
             translit: d.translit,
             gloss: d.gloss,
         }),
+        warning: String::new(),
         song: None,
         music: None,
         media: None,
@@ -597,8 +733,8 @@ impl Hub {
         let moving = matches!(clip.state, ClipState::Starting | ClipState::Playing);
         let trouble = match heard.state {
             ClipReport::Refused => {
-                "The projector's browser would not play. Click the projector screen once, \
-                 then press Play again."
+                "The projector's browser would not play. Close any other projector page, \
+                 click the projector screen once, then press Play again."
             }
             ClipReport::Reloaded => {
                 "The video was paused because the projector page was opened again."
@@ -686,6 +822,8 @@ pub struct Staged {
     pub serial: u64,
     /// The name of the item being loaded.
     pub loading: Option<String>,
+    /// The queue entry being loaded; 0 for anything else.
+    pub queue: i64,
     /// The live item's tab is the one in front.
     pub up: bool,
     /// The browser's media tab still holds the live item.
@@ -712,6 +850,9 @@ pub struct OnMedia {
     pub youtube: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loading: Option<String>,
+    /// The queue entry being loaded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue: Option<i64>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub note: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -740,6 +881,7 @@ impl Staged {
             up: self.up && !live.blank,
             youtube,
             loading: self.loading.clone(),
+            queue: self.loading.as_ref().map(|_| self.queue).filter(|id| *id != 0),
             note,
             video: self.video.clone(),
             slide: self.slide,
@@ -772,16 +914,26 @@ pub enum Command {
 
 struct Inner {
     live: Live,
+    held: Held,
     music: Option<Music>,
     serial: u64,
     staged: Staged,
+    /// Counts what the operator did to the screen.
+    acted: u64,
     clip: Option<Clip>,
+}
+
+// both numbers only grow, so their sum changes whenever either does
+fn mark_of(inner: &Inner) -> u64 {
+    inner.acted + inner.staged.serial
 }
 
 pub struct Hub {
     lib: Arc<Library>,
     live: Mutex<Inner>,
     screen: watch::Sender<Screen>,
+    /// Changes with the queue and with what it marks, so control pages fetch it again.
+    queue: AtomicU64,
 }
 
 impl Hub {
@@ -791,9 +943,9 @@ impl Hub {
             .setting(SETTING)?
             .and_then(|json| serde_json::from_str(&json).ok())
             .unwrap_or_default();
-        let (mut live, screen) = match render(&lib, &saved) {
-            Ok(screen) => (saved, screen),
-            Err(_) => (Live::default(), render(&lib, &Live::default())?),
+        let (mut live, (screen, held)) = match draw(&lib, None, &saved) {
+            Ok(drawn) => (saved, drawn),
+            Err(_) => (Live::default(), draw(&lib, None, &Live::default())?),
         };
         // the library may have shrunk since the save
         live.page = screen.page;
@@ -809,9 +961,11 @@ impl Hub {
         screen.media = staged.told(&live);
         let mut inner = Inner {
             live,
+            held,
             music: None,
             serial,
             staged,
+            acted: 0,
             clip: None,
         };
         inner.new_clip();
@@ -820,6 +974,7 @@ impl Hub {
             lib,
             live: Mutex::new(inner),
             screen: watch::Sender::new(screen),
+            queue: AtomicU64::new(serial),
         })
     }
 
@@ -829,15 +984,47 @@ impl Hub {
 
     /// On error nothing changes. A failed save is not an error: the screen still changes.
     pub fn apply(&self, command: Command) -> Result<Screen> {
+        self.apply_from(command, 0)
+    }
+
+    /// [`Hub::apply`], where a Show comes from the queue entry `queued`.
+    pub fn apply_from(&self, command: Command, queued: i64) -> Result<Screen> {
         // held until the screen is sent, so two phones cannot interleave
+        self.apply_to(&mut self.lock(), command, queued)
+    }
+
+    /// Like [`Hub::apply`], unless the operator has done something since [`Hub::act`] gave `mark`.
+    pub fn apply_if(&self, mark: u64, command: Command, queued: i64) -> Result<Option<Screen>> {
         let mut inner = self.lock();
+        if mark_of(&inner) != mark {
+            return Ok(None);
+        }
+        self.apply_to(&mut inner, command, queued).map(Some)
+    }
+
+    /// The operator did something: a passage still being fetched must not replace it.
+    pub fn act(&self) -> u64 {
+        let mut inner = self.lock();
+        inner.acted += 1;
+        mark_of(&inner)
+    }
+
+    /// Changes with every [`Hub::act`], command, and new Canva or YouTube request.
+    pub fn mark(&self) -> u64 {
+        mark_of(&self.lock())
+    }
+
+    fn apply_to(&self, inner: &mut Inner, command: Command, queued: i64) -> Result<Screen> {
+        inner.acted += 1;
         let mut next = inner.live.clone();
         let interrupts = matches!(command, Command::Show(_) | Command::Blank);
+        let moves = !matches!(command, Command::Blank);
         let shows = matches!(command, Command::Show(_));
         match command {
             Command::Show(item) => {
                 next = Live {
                     item,
+                    queued,
                     ..Live::default()
                 }
             }
@@ -845,11 +1032,24 @@ impl Hub {
             Command::Back => next.page = next.page.saturating_sub(1),
             Command::Blank => next.blank = !next.blank,
         }
-        let mut screen = render(&self.lib, &next)?;
+        // a Show reads the library anew; the rest keep to what is on screen
+        let held = inner.held.as_ref().filter(|_| !shows);
+        let (mut screen, drawn) = draw(&self.lib, held, &next)?;
+        if drawn.is_some() {
+            inner.held = drawn;
+        }
         next.page = screen.page;
         let other_item = next.item != inner.live.item;
         if other_item {
             inner.music = None;
+        }
+        // the queue marks what is on screen
+        if other_item || next.queued != inner.live.queued {
+            self.queue.fetch_add(1, Ordering::SeqCst);
+        }
+        // why something failed is old news once anything new is on the projector
+        if moves && (other_item || next.page != inner.live.page) {
+            inner.staged.note.clear();
         }
         if interrupts {
             inner.staged.interrupt(other_item);
@@ -877,8 +1077,16 @@ impl Hub {
     /// Draws the screen again after a hymn was edited or deleted.
     pub fn refresh(&self) {
         let mut inner = self.lock();
-        let mut screen = match render(&self.lib, &inner.live) {
-            Ok(screen) => screen,
+        // anew, so an edit or an imported copy shows; else what is held
+        let drawn = draw(&self.lib, None, &inner.live)
+            .or_else(|_| draw(&self.lib, inner.held.as_ref(), &inner.live));
+        let mut screen = match drawn {
+            Ok((screen, held)) => {
+                if held.is_some() {
+                    inner.held = held;
+                }
+                screen
+            }
             Err(_) => {
                 inner.live = Live {
                     blank: inner.live.blank,
@@ -902,6 +1110,16 @@ impl Hub {
         self.screen.send_replace(screen);
     }
 
+    pub fn queue_number(&self) -> u64 {
+        self.queue.load(Ordering::SeqCst)
+    }
+
+    /// Tells every page that the queue has changed.
+    pub fn queue_changed(&self) {
+        self.queue.fetch_add(1, Ordering::SeqCst);
+        self.screen.send_modify(|_| ());
+    }
+
     /// Reads how Canva and YouTube stand.
     pub fn peek<T>(&self, read: impl FnOnce(&Live, &Staged) -> T) -> T {
         let inner = self.lock();
@@ -919,6 +1137,9 @@ impl Hub {
             if inner.live.item != before.item {
                 inner.music = None;
                 inner.new_clip();
+            }
+            if inner.live.item != before.item || inner.live.queued != before.queued {
+                self.queue.fetch_add(1, Ordering::SeqCst);
             }
             match render(&self.lib, &inner.live) {
                 Ok(drawn) => screen = drawn,
@@ -1488,6 +1709,22 @@ mod tests {
     }
 
     #[test]
+    fn why_something_failed_goes_when_something_new_is_shown() {
+        let (_dir, _lib, hub) = two_pages();
+        let failed = || hub.stage(|_, staged| staged.note = "Could not show Film.".into());
+        let note = || hub.current().media.map(|m| m.note).unwrap_or_default();
+        failed();
+        hub.apply(Command::Next).unwrap();
+        assert_eq!(note(), "");
+        failed();
+        // the last page: nothing new is shown
+        hub.apply(Command::Next).unwrap();
+        assert_eq!(note(), "Could not show Film.");
+        hub.apply(Command::Blank).unwrap();
+        assert_eq!(note(), "Could not show Film.");
+    }
+
+    #[test]
     fn a_long_definition_is_walked_in_parts() {
         let (_dir, lib) = library(&[20]);
         let meaning = format!("first\n{}\nlast", "word ".repeat(300));
@@ -1668,7 +1905,7 @@ mod tests {
         hub.clip_press(c.serial, Press::Play).unwrap();
         assert_eq!((clip(&hub).state, clip(&hub).at), (ClipState::Starting, 0.0));
         for (report, word) in [
-            (ClipReport::Refused, "would not play"),
+            (ClipReport::Refused, "other projector page"),
             (ClipReport::Reloaded, "opened again"),
             (ClipReport::Unplayable, "cannot"),
             (ClipReport::Missing, "missing"),

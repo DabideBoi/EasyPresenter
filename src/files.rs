@@ -4,6 +4,8 @@
 
 use crate::Result;
 use crate::library::Library;
+use crate::live::Item;
+use crate::plan;
 use futures_util::{Stream, StreamExt};
 use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
@@ -139,7 +141,14 @@ pub fn delist(lib: &Library, data: &Path, file: &str) -> Result<Option<PathBuf>>
             return Err("that file could not be deleted; try again in a moment".into());
         }
     };
-    if let Err(e) = lib.with(|db| Ok(db.execute("DELETE FROM files WHERE file = ?1", [file])?)) {
+    // one transaction: the file never leaves the list with its queued copies unmarked
+    let removed = lib.with(|db| {
+        let tx = db.transaction()?;
+        tx.execute("DELETE FROM files WHERE file = ?1", [file])?;
+        plan::source_gone(&tx, &Item::File { file: file.into() }, "This file was deleted.")?;
+        Ok(tx.commit()?)
+    });
+    if let Err(e) = removed {
         if moved {
             let _ = std::fs::rename(&gone, &path);
         }
