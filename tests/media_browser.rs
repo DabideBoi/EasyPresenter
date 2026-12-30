@@ -2,18 +2,22 @@
 use std::{path::Path, process::{Child, Command, Stdio}, sync::{Arc, Mutex}, time::Duration};
 
 use axum::{Router, extract::{Path as Seg, State}, response::Html, routing::get};
-use easypresenter::media::{Browser, Media};
-use tokio::time::sleep;
+use easypresenter::media::{Browser, Media, Video};
+use tokio::time::{Instant, sleep};
 
 type Log = Arc<Mutex<Vec<String>>>;
 
-const SLIDES: &str = r#"<!DOCTYPE html><p id="c">1 / 3</p><video muted></video><canvas></canvas><script>
+/// `?nocounter` has no counter element, only `#n`; `?freeze` hangs on the first key.
+const SLIDES: &str = r#"<!DOCTYPE html><button aria-label="Go to page">1 / 3</button><p>Lesson 3/4</p><video muted></video><canvas></canvas><script>
 let n = 1, over = false;
-const say = s => fetch('/report/' + s);
+const say = s => fetch('/report/' + s), counter = document.querySelector('button');
+if (location.search === '?nocounter') counter.remove();
 addEventListener('keydown', e => {
-  if (e.key === 'ArrowRight') { if (n < 3) n++; else { over = true; say('overlay'); } }
-  if (e.key === 'ArrowLeft') { if (over) over = false; else if (n > 1) n--; }
-  c.textContent = n + ' / 3';
+  if (location.search === '?freeze') for (;;);
+  if (e.key === 'ArrowRight') { if (over) return; if (n < 3) location.hash = ++n; else { over = true; say('overlay'); } }
+  if (e.key === 'ArrowLeft') { if (over) { over = false; say('closed'); } else if (n > 1) location.hash = --n; }
+  counter.textContent = n + ' / 3';
+  say('at-' + n);
 });
 document.onvisibilitychange = () => say('slides-' + document.visibilityState);
 const v = document.querySelector('video'), cv = document.querySelector('canvas');
@@ -28,8 +32,48 @@ const PROJECTOR: &str = r#"<!DOCTYPE html><script>
 document.onvisibilitychange = () => fetch('/report/projector-' + document.visibilityState);
 </script>"#;
 
-const PLAYER: &str = r#"<!DOCTYPE html><script>
-window.command = (func, args = []) => fetch('/report/' + [func, ...args].join(','));
+/// Stands in for YouTube's player inside the real `web/youtube.js`: it answers the messages
+/// the page posts. The id picks how it behaves.
+const FAKE_PLAYER: &str = r#"<script>
+{ // its names must not clash with youtube.js
+const port = new MessageChannel().port1;
+Object.defineProperty(HTMLIFrameElement.prototype, 'contentWindow', { get: () => port });
+const id = new URLSearchParams(location.search).get('v');
+const say = s => fetch('/report/' + encodeURIComponent(s));
+const send = (data, origin = 'https://www.youtube.com', source = port) =>
+  dispatchEvent(new MessageEvent('message', { data: JSON.stringify(data), origin, source }));
+port.postMessage = (text, origin) => {
+  const m = JSON.parse(text);
+  say('post ' + origin + ' ' + text);
+  if (id === 'silent00000') return;
+  if (m.event === 'listening') {
+    send({ event: 'onError', info: 150 }, 'https://evil.example');
+    send({ event: 'onError', info: 150 }, undefined, window);
+    send({ event: 'onReady', info: null });
+  }
+  if (id === 'forbidden00' && m.func === 'addEventListener' && m.args[0] === 'onError') send({ event: 'onError', info: 150 });
+  if (id === 'removed0000' && m.func === 'addEventListener' && m.args[0] === 'onError') send({ event: 'onError', info: 100 });
+  if (m.func === 'playVideo') send({ event: 'onStateChange', info: 1 });
+  if (m.func === 'pauseVideo') send({ event: 'infoDelivery', info: { playerState: 2 } });
+};
+window.leave = url => { say(url); location.replace('/watch'); };
+}
+</script>"#;
+
+/// The normal watch page as YouTube behaves: it wants to start by itself, loads nothing while
+/// in the background, and tries again if stopped.
+const WATCH: &str = r#"<!DOCTYPE html><video muted></video><canvas></canvas><script>
+const say = s => fetch('/report/' + s);
+const v = document.querySelector('video'), cv = document.querySelector('canvas');
+cv.getContext('2d').fillRect(0, 0, 9, 9);
+Object.defineProperty(v, 'currentTime', { set: t => say('watch-seek-' + t) });
+v.onplaying = () => v.paused || say('watch-playing');
+v.onpause = () => say('watch-paused');
+const show = () => { if (document.visibilityState === 'visible') v.srcObject ??= cv.captureStream(5); };
+document.onvisibilitychange = show;
+v.play();
+setTimeout(() => v.play(), 2500);
+show();
 </script>"#;
 
 struct Chromium(Child);
@@ -72,7 +116,15 @@ async fn serve() -> (String, Log) {
     let app = Router::new()
         .route("/projector", get(|| async { Html(PROJECTOR) }))
         .route("/slides", get(|| async { Html(SLIDES) }))
-        .route("/youtube.html", get(|| async { Html(PLAYER) }))
+        .route("/youtube.html", get(|| async {
+            let page = include_str!("../web/youtube.html");
+            Html(page.replace("<script src=", &format!("{FAKE_PLAYER}<script src=")))
+        }))
+        .route("/youtube.js", get(|| async {
+            ([("content-type", "text/javascript")], include_str!("../web/youtube.js"))
+        }))
+        .route("/watch", get(|| async { Html(WATCH) }))
+        .route("/hang", get(std::future::pending::<()>))
         .route("/real/youtube.html", get(|| async { Html(include_str!("../web/youtube.html")) }))
         .route("/real/youtube.js", get(|| async {
             ([("content-type", "text/javascript")], include_str!("../web/youtube.js"))
@@ -133,21 +185,14 @@ async fn drives_slides_video_and_tabs() {
     wait_for(&log, "paused").await;
     wait_for(&log, "projector-visible").await;
     wait_for(&log, "slides-hidden").await;
-
-    let video = Media::YouTube { id: "aqz-KE-bpKQ".into(), start: 0 };
-    b.load(&video, &local).await.unwrap();
-    b.show_media().await.unwrap();
-    b.play().await.unwrap();
-    wait_for(&log, "playVideo").await;
-    b.pause().await.unwrap();
-    wait_for(&log, "pauseVideo").await;
-    b.seek(75.5).await.unwrap();
-    wait_for(&log, "seekTo,75.5,true").await;
-    assert_eq!(b.slide().await.unwrap(), None);
+    assert_eq!(b.video().await.unwrap(), None);
 
     // an address that is neither Canva nor ours is refused, and a dead one is an error
     assert!(b.load(&Media::Canva { url: "file:///etc/passwd".into() }, &local).await.is_err());
     assert!(b.load(&Media::Canva { url: "https://www.canva.com/x".into() }, &local).await.is_err());
+    // only what parse_link itself would give
+    let raw = Media::Canva { url: "https://www.canva.com/design/a/b/edit".into() };
+    assert_eq!(b.load(&raw, &local).await.unwrap_err().to_string(), "not a Canva or YouTube link");
 
     drop(first);
     assert!(b.slide().await.is_err());
@@ -183,4 +228,167 @@ async fn youtube_page_takes_only_an_id() {
         let dom = dump(bad).await;
         assert!(!dom.contains("<iframe") && !dom.contains("<img"), "{bad}: {dom}");
     }
+}
+
+fn video(id: &str) -> Media {
+    Media::YouTube { id: id.into(), start: 30 }
+}
+
+/// Addresses of the open tabs.
+fn tabs(profile: &Path) -> Vec<String> {
+    let file = std::fs::read_to_string(profile.join("DevToolsActivePort")).unwrap();
+    let port = file.lines().next().unwrap();
+    let list = ureq::get(format!("http://127.0.0.1:{port}/json/list")).call().unwrap().body_mut().read_to_string().unwrap();
+    let list: Vec<serde_json::Value> = serde_json::from_str(&list).unwrap();
+    list.iter().filter(|t| t["type"] == "page").map(|t| t["url"].as_str().unwrap().into()).collect()
+}
+
+async fn wait_video(b: &Browser, want: Video) {
+    for _ in 0..30 {
+        if b.video().await.unwrap() == Some(want.clone()) {
+            return;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    panic!("never {want:?}: {:?}", b.video().await);
+}
+
+#[tokio::test]
+#[ignore = "needs Chromium"]
+async fn without_a_counter_next_never_leaves_the_end_screen() {
+    let (local, log) = serve().await;
+    let profile = tempfile::tempdir().unwrap();
+    let _chromium = chromium(profile.path(), &format!("{local}/projector?screen=1#top"));
+    let b = connect(profile.path()).await;
+    b.load(&Media::Canva { url: format!("{local}/slides?nocounter") }, &local).await.unwrap();
+    b.show_media().await.unwrap();
+    for _ in 0..2 {
+        b.next().await.unwrap();
+    }
+    wait_for(&log, "at-3").await;
+    assert!(!log.lock().unwrap().iter().any(|s| s == "overlay"));
+    assert_eq!(b.slide().await.unwrap(), None);
+    b.next().await.unwrap();
+    wait_for(&log, "overlay").await;
+    wait_for(&log, "closed").await;
+    log.lock().unwrap().clear();
+    b.back().await.unwrap();
+    wait_for(&log, "at-2").await;
+    // the projector page is found whatever its query and fragment
+    b.show_projector().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs Chromium"]
+async fn youtube_states_and_the_watch_page() {
+    let (local, log) = serve().await;
+    let profile = tempfile::tempdir().unwrap();
+    let _chromium = chromium(profile.path(), &format!("{local}/projector"));
+    let b = connect(profile.path()).await;
+
+    b.load(&video("aqz-KE-bpKQ"), &local).await.unwrap();
+    b.show_media().await.unwrap();
+    wait_video(&b, Video::Paused).await;
+    b.play().await.unwrap();
+    wait_video(&b, Video::Playing).await;
+    b.pause().await.unwrap();
+    wait_video(&b, Video::Paused).await;
+    b.seek(75.5).await.unwrap();
+    for message in [
+        r#"{"event":"listening","id":1,"channel":"widget"}"#,
+        r#"{"event":"command","func":"addEventListener","args":["onStateChange"]}"#,
+        r#"{"event":"command","func":"playVideo","args":[]}"#,
+        r#"{"event":"command","func":"pauseVideo","args":[]}"#,
+        r#"{"event":"command","func":"seekTo","args":[75.5,true]}"#,
+    ] {
+        wait_for(&log, &format!("post https://www.youtube.com {message}")).await;
+    }
+    assert_eq!(b.slide().await.unwrap(), None);
+    b.next().await.unwrap(); // nothing to do for a video
+
+    // a video that cannot be played is not put up, and the last one stays
+    let error = b.load(&video("removed0000"), &local).await.unwrap_err().to_string();
+    assert!(error.contains("100"), "{error}");
+    let started = Instant::now();
+    let error = b.load(&video("silent00000"), &local).await.unwrap_err().to_string();
+    assert_eq!(error, "YouTube did not answer. Check the internet.");
+    assert!(started.elapsed() < Duration::from_secs(23));
+    assert_eq!(tabs(profile.path()).len(), 2, "{:?}", tabs(profile.path()));
+
+    // embedding forbidden: the watch page, paused until asked
+    log.lock().unwrap().clear();
+    b.load(&video("forbidden00"), &local).await.unwrap();
+    wait_for(&log, "https://www.youtube.com/watch?v=forbidden00&t=30s").await;
+    wait_video(&b, Video::Paused).await;
+    b.show_media().await.unwrap();
+    sleep(Duration::from_secs(2)).await;
+    // nothing starts until Play is pressed
+    assert_eq!(b.video().await.unwrap(), Some(Video::Paused));
+    assert!(!log.lock().unwrap().iter().any(|s| s == "watch-playing"));
+    log.lock().unwrap().clear();
+    b.play().await.unwrap();
+    wait_for(&log, "watch-playing").await;
+    wait_video(&b, Video::Playing).await;
+    b.pause().await.unwrap();
+    wait_for(&log, "watch-paused").await;
+    b.seek(75.0).await.unwrap();
+    wait_for(&log, "watch-seek-75").await;
+    b.play().await.unwrap();
+    wait_video(&b, Video::Playing).await;
+    log.lock().unwrap().clear();
+    b.show_projector().await.unwrap();
+    wait_for(&log, "watch-paused").await;
+}
+
+#[tokio::test]
+#[ignore = "needs Chromium"]
+async fn a_slow_or_stuck_page_does_not_stop_the_service() {
+    let (local, log) = serve().await;
+    let profile = tempfile::tempdir().unwrap();
+    let _chromium = chromium(profile.path(), "about:blank");
+    let b = connect(profile.path()).await;
+    let error = b.show_projector().await.unwrap_err().to_string();
+    assert_eq!(error, "The projector page is not open.");
+    drop(_chromium);
+
+    let _chromium = chromium(profile.path(), &format!("{local}/projector"));
+    connect(profile.path()).await;
+    let loading = tokio::spawn({
+        let (b, local) = (b.clone(), local.clone());
+        async move { b.load(&Media::Canva { url: format!("{local}/hang") }, &local).await }
+    });
+    sleep(Duration::from_secs(1)).await;
+    let started = Instant::now();
+    b.show_projector().await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(loading.await.unwrap().is_err());
+    sleep(Duration::from_millis(500)).await; // a closed tab is listed a moment longer
+    assert_eq!(tabs(profile.path()), [format!("{local}/projector")]);
+    assert!(b.show_media().await.is_err(), "nothing was switched");
+
+    b.load(&Media::Canva { url: format!("{local}/slides?freeze") }, &local).await.unwrap();
+    b.show_media().await.unwrap();
+    let started = Instant::now();
+    assert!(b.next().await.is_err());
+    assert!(started.elapsed() < Duration::from_millis(5500));
+    log.lock().unwrap().clear();
+    let started = Instant::now();
+    b.show_projector().await.unwrap();
+    assert!(started.elapsed() < Duration::from_millis(2500), "{:?}", started.elapsed());
+    wait_for(&log, "projector-visible").await;
+}
+
+#[tokio::test]
+#[ignore = "needs Chromium"]
+async fn a_restarted_program_closes_leftover_video() {
+    let (local, _) = serve().await;
+    let profile = tempfile::tempdir().unwrap();
+    let _chromium = chromium(profile.path(), &format!("{local}/projector"));
+    let b = connect(profile.path()).await;
+    b.load(&video("aqz-KE-bpKQ"), &local).await.unwrap();
+    assert_eq!(tabs(profile.path()).len(), 2);
+    drop(b);
+    connect(profile.path()).await;
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(tabs(profile.path()), [format!("{local}/projector")]);
 }

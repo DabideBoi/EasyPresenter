@@ -1,16 +1,18 @@
 //! Canva and YouTube in the projector's Chromium, driven over the DevTools protocol.
-use std::{path::{Path, PathBuf}, sync::Arc, time::Duration};
+use std::{path::{Path, PathBuf}, sync::Arc, sync::MutexGuard, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::{net::TcpStream, sync::{Mutex, MutexGuard}, time::{Instant, sleep, timeout}};
+use tokio::{net::TcpStream, sync::{Mutex, watch}, time::{Instant, sleep, timeout, timeout_at}};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 
 use crate::Result;
 
-const TIMEOUT: Duration = Duration::from_secs(5);
+/// A command, waiting included. Loading gets longer: church internet can be slow.
+const COMMAND: Duration = Duration::from_secs(5);
+const LOAD: Duration = Duration::from_secs(20);
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub enum Media {
@@ -24,7 +26,11 @@ pub fn parse_link(link: &str) -> Option<Media> {
     if link.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\\') {
         return None;
     }
-    let rest = link.strip_prefix("https://")?;
+    // phones capitalise the first letter
+    if !link.get(..8)?.eq_ignore_ascii_case("https://") {
+        return None;
+    }
+    let rest = &link[8..];
     let (rest, fragment) = rest.split_once('#').unwrap_or((rest, ""));
     let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
     let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
@@ -87,16 +93,33 @@ pub struct Slide {
     pub total: u32,
 }
 
+#[derive(Serialize, Clone, PartialEq, Debug)]
+pub enum Video {
+    Loading,
+    Playing,
+    Paused,
+    Ended,
+    Failed(String),
+}
+
+/// Every command opens its own connection, so one stuck page or a long load holds up nothing else.
 #[derive(Clone)]
 pub struct Browser(Arc<Inner>);
 
 struct Inner {
     profile: PathBuf,
-    state: Mutex<State>,
+    /// Never held across an await.
+    state: std::sync::Mutex<State>,
+    /// One Next or Back at a time, so a double press sees the first one's slide.
+    pressing: Mutex<()>,
+    /// Told when a load in progress is no longer wanted.
+    stop_loading: watch::Sender<()>,
 }
 
+#[derive(Default)]
 struct State {
-    conn: Conn,
+    /// The DevTools address, which changes when the browser restarts.
+    address: String,
     media: Option<Tab>,
     /// Replaced media tabs, closed once something else is in front.
     old: Vec<String>,
@@ -105,8 +128,7 @@ struct State {
 #[derive(Clone)]
 struct Tab {
     target: String,
-    session: String,
-    canva: bool,
+    youtube: bool,
 }
 
 struct Conn {
@@ -114,18 +136,16 @@ struct Conn {
     last: u64,
 }
 
-impl Conn {
-    async fn open(profile: &Path) -> Result<Conn> {
-        let file = std::fs::read_to_string(profile.join("DevToolsActivePort"))
-            .map_err(|_| "the projector browser is not running")?;
-        let (port, path) = file.trim().split_once('\n').ok_or("the projector browser is still starting")?;
-        let url = format!("ws://127.0.0.1:{}{}", port.trim().parse::<u16>()?, path.trim());
-        let (socket, _) = timeout(TIMEOUT, connect_async(url))
-            .await
-            .map_err(|_| "the projector browser did not answer")??;
-        Ok(Conn { socket, last: 0 })
-    }
+/// Where a slide show is: Canva's own counter, if it can be read, and the address's `#n`.
+type Position = (Option<(u32, u32)>, String);
 
+const PAUSE: &str = "window.command?.('pauseVideo'); document.querySelectorAll('video').forEach(v => v.pause())";
+
+/// The watch page starts by itself, often only once it is seen; hold it until Play.
+const HOLD: &str = "window.held ?? (window.held = true, document.addEventListener('play', e => window.held && e.target.pause(), true));
+    document.querySelectorAll('video').forEach(v => v.pause())";
+
+impl Conn {
     async fn call(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<Value> {
         self.last += 1;
         let id = self.last;
@@ -133,44 +153,75 @@ impl Conn {
         if let Some(session) = session {
             message["sessionId"] = session.into();
         }
-        let reply = async {
-            self.socket.send(Message::text(message.to_string())).await?;
-            while let Some(message) = self.socket.next().await {
-                let Message::Text(text) = message? else { continue };
-                let mut reply: Value = serde_json::from_str(&text)?;
-                if reply["id"] != id {
-                    continue;
-                }
-                if let Some(error) = reply["error"]["message"].as_str() {
-                    return Err(format!("the projector browser refused: {error}").into());
-                }
-                return Ok(reply["result"].take());
+        self.socket.send(Message::text(message.to_string())).await?;
+        while let Some(message) = self.socket.next().await {
+            let Message::Text(text) = message? else { continue };
+            let mut reply: Value = serde_json::from_str(&text)?;
+            if reply["id"] != id {
+                continue;
             }
-            Err("the projector browser closed".into())
-        };
-        timeout(TIMEOUT, reply).await.map_err(|_| "the projector browser did not answer in time")?
+            if let Some(error) = reply["error"]["message"].as_str() {
+                return Err(format!("the projector browser refused: {error}").into());
+            }
+            return Ok(reply["result"].take());
+        }
+        Err("the projector browser closed".into())
+    }
+
+    async fn attach(&mut self, target: &str) -> Result<String> {
+        let params = json!({ "targetId": target, "flatten": true });
+        string(&self.call(None, "Target.attachToTarget", params).await?["sessionId"])
     }
 
     /// Runs JavaScript in a tab and returns its value.
-    async fn run(&mut self, tab: &Tab, expression: &str) -> Result<Value> {
+    async fn run(&mut self, session: &str, expression: &str) -> Result<Value> {
         let params = json!({ "expression": expression, "returnByValue": true, "userGesture": true });
-        let mut reply = self.call(Some(&tab.session), "Runtime.evaluate", params).await?;
+        let mut reply = self.call(Some(session), "Runtime.evaluate", params).await?;
         if !reply["exceptionDetails"].is_null() {
             return Err("the page could not do that".into());
         }
         Ok(reply["result"]["value"].take())
     }
 
-    async fn slide(&mut self, tab: &Tab) -> Result<Option<Slide>> {
-        // Canva's counter "n / N" is the last such text on the page, after any slide text.
-        const COUNTER: &str = r"[...document.body.innerText.matchAll(/(\d+)\s*\/\s*(\d+)/g)]
-            .map(m => [+m[1], +m[2]]).filter(([n, of]) => n >= 1 && n <= of).pop() ?? null";
-        if !tab.canva {
-            return Ok(None);
-        }
-        let value = self.run(tab, COUNTER).await?;
-        let found: Option<(u32, u32)> = serde_json::from_value(value)?;
-        Ok(found.map(|(current, total)| Slide { current, total }))
+    async fn position(&mut self, session: &str) -> Result<Position> {
+        // Canva's "Go to page" button holds "n / N"; slide text such as "3/4" is not it.
+        const POSITION: &str = r#"(() => {
+            const m = document.querySelector('[aria-label="Go to page"]')?.innerText.match(/(\d+)\s*\/\s*(\d+)/);
+            return [m ? [+m[1], +m[2]] : null, location.hash];
+        })()"#;
+        Ok(serde_json::from_value(self.run(session, POSITION).await?)?)
+    }
+
+    /// `None` until the player has answered, or the watch page has a video. The flag says which page.
+    async fn probe(&mut self, session: &str) -> Result<(bool, Option<Video>)> {
+        const PROBE: &str = r#"location.pathname === '/youtube.html' ? [false, window.state ?? null]
+            : [true, (v => !v ? null : v.error ? 'error' : v.ended ? 'ended' : v.paused ? 'paused'
+                : v.readyState < 3 ? 'loading' : 'playing')(document.querySelector('video'))]"#;
+        let (watch, state): (bool, Option<String>) = serde_json::from_value(self.run(session, PROBE).await?)?;
+        let video = state.map(|state| match state.as_str() {
+            "playing" => Video::Playing,
+            "paused" => Video::Paused,
+            "ended" => Video::Ended,
+            "loading" => Video::Loading,
+            "error:100" => Video::Failed("This video was removed or is private (YouTube error 100).".into()),
+            other => Video::Failed(format!("YouTube cannot play this video ({other}).")),
+        });
+        Ok((watch, video))
+    }
+
+    /// Ids and addresses of the open tabs.
+    async fn pages(&mut self) -> Result<Vec<(String, String)>> {
+        let reply = self.call(None, "Target.getTargets", json!({})).await?;
+        let targets = reply["targetInfos"].as_array().into_iter().flatten();
+        targets
+            .filter(|t| t["type"] == "page")
+            .map(|t| Ok((string(&t["targetId"])?, string(&t["url"])?)))
+            .collect()
+    }
+
+    async fn create_tab(&mut self) -> Result<String> {
+        let params = json!({ "url": "about:blank", "background": true });
+        string(&self.call(None, "Target.createTarget", params).await?["targetId"])
     }
 
     async fn close(&mut self, target: &str) {
@@ -183,24 +234,61 @@ impl Conn {
         Ok(())
     }
 
-    /// A new background tab showing `url`, or an error if it could not be opened.
-    async fn open_tab(&mut self, url: &str, canva: bool) -> Result<Tab> {
-        let params = json!({ "url": "about:blank", "background": true });
-        let target = string(&self.call(None, "Target.createTarget", params).await?["targetId"])?;
-        let opened = async {
-            let params = json!({ "targetId": target, "flatten": true });
-            let session = string(&self.call(None, "Target.attachToTarget", params).await?["sessionId"])?;
-            let reply = self.call(Some(&session), "Page.navigate", json!({ "url": url })).await?;
-            match reply["errorText"].as_str() {
-                Some(error) => Err(format!("could not open the page. Is the internet working? ({error})").into()),
-                None => Ok(Tab { target: target.clone(), session, canva }),
-            }
+    /// Closes video and slide tabs nobody is tracking any more; an orphaned video would keep playing.
+    async fn close_leftovers(&mut self) -> Result<()> {
+        let (media, others): (Vec<_>, Vec<_>) = self
+            .pages()
+            .await?
+            .into_iter()
+            .partition(|(_, url)| parse_link(url).is_some() || path(url) == "/youtube.html");
+        if others.is_empty() && !media.is_empty() {
+            self.create_tab().await?; // closing the last tab would close the browser
         }
-        .await;
-        if opened.is_err() {
+        for (target, _) in media {
             self.close(&target).await;
         }
-        opened
+        Ok(())
+    }
+
+    /// Opens `url` in a background tab and waits until it is fit to be seen.
+    async fn fill(&mut self, target: &str, url: &str, youtube: bool) -> Result<()> {
+        let session = self.attach(target).await?;
+        let reply = self.call(Some(&session), "Page.navigate", json!({ "url": url })).await?;
+        if let Some(error) = reply["errorText"].as_str() {
+            return Err(format!("Could not open the page. Is the internet working? ({error})").into());
+        }
+        // Errors while waiting are the page changing under us; the caller's limit ends a dead one.
+        let mut since = None;
+        loop {
+            if youtube {
+                match self.probe(&session).await {
+                    Ok((watch, Some(video))) => {
+                        if let Video::Failed(why) = video {
+                            return Err(why.into());
+                        }
+                        if watch {
+                            let _ = self.run(&session, HOLD).await;
+                        }
+                        // A refusal to embed can follow "ready", and the watch page rebuilds its video.
+                        if since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(if watch { 2 } else { 1 }) {
+                            return Ok(());
+                        }
+                    }
+                    _ => since = None,
+                }
+            } else {
+                if matches!(self.position(&session).await, Ok((Some(_), _))) {
+                    return Ok(());
+                }
+                // A page without a readable counter is shown as it is, a while after loading.
+                if matches!(self.run(&session, "document.readyState === 'complete'").await, Ok(Value::Bool(true)))
+                    && since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(5)
+                {
+                    return Ok(());
+                }
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
     }
 }
 
@@ -208,17 +296,18 @@ fn string(value: &Value) -> Result<String> {
     Ok(value.as_str().ok_or("unexpected answer from the projector browser")?.into())
 }
 
+/// The path of an address, without query or fragment.
+fn path(url: &str) -> &str {
+    let url = url.split(['?', '#']).next().unwrap_or("");
+    let rest = url.split_once("://").map_or("", |(_, rest)| rest);
+    rest.find('/').map_or("", |start| &rest[start..])
+}
+
+async fn within<T>(limit: Duration, work: impl Future<Output = Result<T>>) -> Result<T> {
+    timeout(limit, work).await.unwrap_or_else(|_| Err("the projector browser did not answer in time".into()))
+}
+
 impl State {
-    fn media(&self) -> Result<Tab> {
-        Ok(self.media.clone().ok_or("no Canva or YouTube item is loaded")?)
-    }
-
-    async fn close_old(&mut self) {
-        for target in std::mem::take(&mut self.old) {
-            self.conn.close(&target).await;
-        }
-    }
-
     fn replace(&mut self, tab: Tab) {
         self.old.extend(self.media.replace(tab).map(|t| t.target));
     }
@@ -227,166 +316,274 @@ impl State {
 impl Browser {
     /// Reads `<profile>/DevToolsActivePort`, written by the running Chromium.
     pub async fn connect(profile: &Path) -> Result<Browser> {
-        let state = State { conn: Conn::open(profile).await?, media: None, old: Vec::new() };
-        Ok(Browser(Arc::new(Inner { profile: profile.into(), state: Mutex::new(state) })))
+        let browser = Browser(Arc::new(Inner {
+            profile: profile.into(),
+            state: Default::default(),
+            pressing: Mutex::new(()),
+            stop_loading: watch::Sender::new(()),
+        }));
+        within(COMMAND, browser.open()).await?;
+        Ok(browser)
     }
 
-    /// One command at a time. Reconnects first if the browser was restarted.
-    async fn state(&self) -> Result<MutexGuard<'_, State>> {
-        let mut state = self.0.state.lock().await;
-        if state.conn.call(None, "Browser.getVersion", json!({})).await.is_err() {
-            state.conn = Conn::open(&self.0.profile).await?;
-            state.media = None;
-            state.old.clear();
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.0.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A new connection. A browser seen for the first time is cleared of leftover media tabs.
+    async fn open(&self) -> Result<Conn> {
+        let file = std::fs::read_to_string(self.0.profile.join("DevToolsActivePort"))
+            .map_err(|_| "the projector browser is not running")?;
+        let (port, path) = file.trim().split_once('\n').ok_or("the projector browser is still starting")?;
+        let address = format!("ws://127.0.0.1:{}{}", port.trim().parse::<u16>()?, path.trim());
+        let (socket, _) = connect_async(&address).await?;
+        let mut conn = Conn { socket, last: 0 };
+        let new = {
+            let mut state = self.state();
+            let new = state.address != address;
+            if new {
+                *state = State { address, ..State::default() };
+            }
+            new
+        };
+        if new {
+            conn.close_leftovers().await?;
         }
-        Ok(state)
+        Ok(conn)
+    }
+
+    /// A connection attached to the media tab.
+    async fn media(&self) -> Result<(Conn, Tab, String)> {
+        let mut conn = self.open().await?;
+        let tab = self.state().media.clone().ok_or("no Canva or YouTube item is loaded")?;
+        let session = conn.attach(&tab.target).await?;
+        Ok((conn, tab, session))
+    }
+
+    async fn close_old(&self, conn: &mut Conn) {
+        let old = std::mem::take(&mut self.state().old);
+        for target in old {
+            conn.close(&target).await;
+        }
     }
 
     /// Loads in a background tab; `local` is this program's address.
     pub async fn load(&self, media: &Media, local: &str) -> Result<()> {
-        let (url, canva) = match media {
-            Media::Canva { url } if parse_link(url).is_some() || url.starts_with(&format!("{local}/")) => {
-                (url.clone(), true)
+        match media {
+            // the stand-in pages of the tests; a release build takes only real links
+            Media::Canva { url }
+                if parse_link(url).as_ref() == Some(media)
+                    || cfg!(debug_assertions) && url.starts_with(&format!("{local}/")) =>
+            {
+                self.put_up(url, false).await
             }
             Media::YouTube { id, start } if is_video_id(id) => {
-                (format!("{local}/youtube.html?v={id}&start={start}"), false)
+                self.put_up(&format!("{local}/youtube.html?v={id}&start={start}"), true).await
             }
-            _ => return Err("not a Canva or YouTube link".into()),
-        };
-        let mut state = self.state().await?;
-        let tab = state.conn.open_tab(&url, canva).await?;
-        // Give the page a chance to finish before anyone sees it; a slow one is shown as it is.
-        let end = Instant::now() + TIMEOUT;
-        while Instant::now() < end {
-            let done = state.conn.run(&tab, "document.readyState === 'complete'").await;
-            let counted = !canva || matches!(state.conn.slide(&tab).await, Ok(Some(_)));
-            if matches!(done, Ok(Value::Bool(true))) && counted {
-                break;
-            }
-            sleep(Duration::from_millis(100)).await;
+            _ => Err("not a Canva or YouTube link".into()),
         }
-        state.replace(tab);
-        Ok(())
+    }
+
+    /// Makes `url` the media tab, unless the projector or another load is asked for meanwhile.
+    async fn put_up(&self, url: &str, youtube: bool) -> Result<()> {
+        self.0.stop_loading.send_replace(());
+        let mut stop = self.0.stop_loading.subscribe();
+        let deadline = Instant::now() + LOAD;
+        let (mut conn, target) = within(COMMAND, async {
+            let mut conn = self.open().await?;
+            let target = conn.create_tab().await?;
+            Ok((conn, target))
+        })
+        .await?;
+        let filled = tokio::select! {
+            biased;
+            _ = stop.changed() => Err("loading was stopped".into()),
+            filled = timeout_at(deadline, conn.fill(&target, url, youtube)) => filled.unwrap_or_else(|_| {
+                Err(if youtube {
+                    "YouTube did not answer. Check the internet."
+                } else {
+                    "The page took too long to load. Check the internet."
+                }
+                .into())
+            }),
+        };
+        let result = filled.and_then(|()| {
+            let mut state = self.state();
+            if stop.has_changed()? {
+                return Err("loading was stopped".into());
+            }
+            state.replace(Tab { target: target.clone(), youtube });
+            Ok(())
+        });
+        if result.is_err() {
+            let _ = within(COMMAND, async {
+                conn.close(&target).await;
+                Ok(())
+            })
+            .await;
+        }
+        result
     }
 
     pub async fn show_media(&self) -> Result<()> {
-        let mut state = self.state().await?;
-        let tab = state.media()?;
-        state.conn.activate(&tab.target).await?;
-        state.close_old().await;
-        Ok(())
+        within(COMMAND, async {
+            let (mut conn, tab, _) = self.media().await?;
+            conn.activate(&tab.target).await?;
+            self.close_old(&mut conn).await;
+            Ok(())
+        })
+        .await
     }
 
-    /// Pauses video, then switches.
+    /// Stops any load, pauses video, then switches.
     pub async fn show_projector(&self) -> Result<()> {
-        const PAUSE: &str = "window.command?.('pauseVideo'); document.querySelectorAll('video').forEach(v => v.pause())";
-        let mut state = self.state().await?;
-        if let Some(tab) = state.media.clone() {
-            // a stuck media page must not keep the verse off the screen
-            let _ = state.conn.run(&tab, PAUSE).await;
-        }
-        let targets = state.conn.call(None, "Target.getTargets", json!({})).await?;
-        let media = state.media.as_ref().map(|t| t.target.as_str());
-        let pages: Vec<&Value> = targets["targetInfos"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|t| t["type"] == "page")
-            .filter(|t| t["targetId"].as_str() != media)
-            .filter(|t| !state.old.iter().any(|old| t["targetId"] == old.as_str()))
-            .collect();
-        let projector = pages
-            .iter()
-            .find(|t| t["url"].as_str().is_some_and(|u| u.ends_with("/projector")))
-            .or(pages.first())
-            .ok_or("the projector page is not open")?;
-        let projector = string(&projector["targetId"])?;
-        state.conn.activate(&projector).await?;
-        state.close_old().await;
-        Ok(())
+        self.0.stop_loading.send_replace(());
+        within(COMMAND, async {
+            let mut conn = self.open().await?;
+            let media = self.state().media.clone();
+            if let Some(tab) = media {
+                // a stuck media page must not keep the verse off the screen
+                let _ = timeout(Duration::from_secs(1), async {
+                    let session = conn.attach(&tab.target).await?;
+                    conn.run(&session, PAUSE).await
+                })
+                .await;
+            }
+            let pages = conn.pages().await?;
+            let (projector, _) = pages
+                .iter()
+                .find(|(_, url)| path(url) == "/projector")
+                .ok_or("The projector page is not open.")?;
+            conn.activate(projector).await?;
+            self.close_old(&mut conn).await;
+            Ok(())
+        })
+        .await
     }
 
     pub async fn next(&self) -> Result<()> {
-        self.arrow("ArrowRight", 39, true).await
+        self.arrow("ArrowRight", 39).await
     }
 
     pub async fn back(&self) -> Result<()> {
-        self.arrow("ArrowLeft", 37, false).await
+        self.arrow("ArrowLeft", 37).await
     }
 
-    async fn arrow(&self, key: &str, code: u32, forward: bool) -> Result<()> {
-        let mut state = self.state().await?;
-        let tab = state.media()?;
-        let before = state.conn.slide(&tab).await?;
-        // Right on Canva's last slide opens "Thanks for viewing!".
-        // shortcut: animation steps left on the last slide are not played, read Canva's steps if one is needed
-        if forward && before.is_some_and(|s| s.current >= s.total) {
-            return Ok(());
-        }
-        for kind in ["keyDown", "keyUp"] {
-            let params = json!({ "type": kind, "key": key, "code": key, "windowsVirtualKeyCode": code });
-            state.conn.call(Some(&tab.session), "Input.dispatchKeyEvent", params).await?;
-        }
-        // Wait for the counter, so a quick second press sees the new slide.
-        // An animation step leaves it unchanged, hence the limit.
-        if before.is_some() {
+    async fn arrow(&self, key: &str, code: u32) -> Result<()> {
+        within(COMMAND, async {
+            let _turn = self.0.pressing.lock().await;
+            let (mut conn, tab, session) = self.media().await?;
+            if tab.youtube {
+                return Ok(()); // no slides; on the watch page the arrows would seek
+            }
+            let forward = key == "ArrowRight";
+            let before = conn.position(&session).await?;
+            // Right on Canva's last slide opens "Thanks for viewing!".
+            // shortcut: animation steps left on the last slide are not played, read Canva's steps if one is needed
+            if forward && before.0.is_some_and(|(current, total)| current >= total) {
+                return Ok(());
+            }
+            press(&mut conn, &session, key, code).await?;
+            // Wait to see it move. An animation step changes nothing, hence the limit.
             let end = Instant::now() + Duration::from_secs(1);
-            while Instant::now() < end && state.conn.slide(&tab).await? == before {
+            while Instant::now() < end {
+                if conn.position(&session).await? != before {
+                    return Ok(());
+                }
                 sleep(Duration::from_millis(50)).await;
             }
-        }
-        Ok(())
+            // Without a counter, nothing moving means the end screen opened: close it.
+            // With no `#n` either there is nothing to judge by, so the press stands.
+            // shortcut: an animation step is undone when the counter is unreadable, fix the selector if Canva renames it
+            if forward && before.0.is_none() && !before.1.is_empty() {
+                press(&mut conn, &session, "ArrowLeft", 37).await?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     pub async fn slide(&self) -> Result<Option<Slide>> {
-        let mut state = self.state().await?;
-        match state.media.clone() {
-            Some(tab) => state.conn.slide(&tab).await,
-            None => Ok(None),
-        }
+        within(COMMAND, async {
+            if self.state().media.as_ref().is_none_or(|tab| tab.youtube) {
+                return Ok(None);
+            }
+            let (mut conn, _, session) = self.media().await?;
+            let (counter, _) = conn.position(&session).await?;
+            Ok(counter.map(|(current, total)| Slide { current, total }))
+        })
+        .await
+    }
+
+    /// `None` when the item is not a video.
+    pub async fn video(&self) -> Result<Option<Video>> {
+        within(COMMAND, async {
+            if !self.state().media.as_ref().is_some_and(|tab| tab.youtube) {
+                return Ok(None);
+            }
+            let (mut conn, _, session) = self.media().await?;
+            Ok(Some(conn.probe(&session).await?.1.unwrap_or(Video::Loading)))
+        })
+        .await
     }
 
     pub async fn play(&self) -> Result<()> {
-        self.command("command('playVideo')").await
+        self.command("command('playVideo')", "window.held = false; v.play()").await
     }
 
     pub async fn pause(&self) -> Result<()> {
-        self.command("command('pauseVideo')").await
+        self.command("command('pauseVideo')", "v.pause()").await
     }
 
     pub async fn seek(&self, seconds: f64) -> Result<()> {
         if !seconds.is_finite() {
             return Err("not a time".into());
         }
-        self.command(&format!("command('seekTo', [{}, true])", seconds.max(0.0))).await
+        let seconds = seconds.max(0.0);
+        let player = format!("command('seekTo', [{seconds}, true])");
+        self.command(&player, &format!("v.currentTime = {seconds}")).await
     }
 
-    /// Calls the function `web/youtube.js` provides.
-    async fn command(&self, expression: &str) -> Result<()> {
-        let mut state = self.state().await?;
-        let tab = state.media()?;
-        state.conn.run(&tab, expression).await?;
-        Ok(())
+    /// `player` uses `web/youtube.js`; `watch` acts on the watch page's video `v`.
+    async fn command(&self, player: &str, watch: &str) -> Result<()> {
+        let script = format!(
+            "location.pathname === '/youtube.html' ? {player} : void (v => {{ {watch} }})(document.querySelector('video'))"
+        );
+        within(COMMAND, async {
+            let (mut conn, tab, session) = self.media().await?;
+            if !tab.youtube {
+                return Err("no video is loaded".into());
+            }
+            conn.run(&session, &script).await?;
+            Ok(())
+        })
+        .await
     }
 
     /// JPEG of the media tab.
     pub async fn picture(&self) -> Result<Vec<u8>> {
-        let mut state = self.state().await?;
-        let tab = state.media()?;
-        let params = json!({ "format": "jpeg", "quality": 70 });
-        let reply = state.conn.call(Some(&tab.session), "Page.captureScreenshot", params).await?;
-        Ok(STANDARD.decode(string(&reply["data"])?)?)
+        within(COMMAND, async {
+            let (mut conn, _, session) = self.media().await?;
+            let params = json!({ "format": "jpeg", "quality": 70 });
+            let reply = conn.call(Some(&session), "Page.captureScreenshot", params).await?;
+            Ok(STANDARD.decode(string(&reply["data"])?)?)
+        })
+        .await
     }
 
     /// Canva's sign-in page, in front, in place of the media tab.
     pub async fn open_canva_login(&self) -> Result<()> {
-        let mut state = self.state().await?;
-        let tab = state.conn.open_tab("https://www.canva.com/login", false).await?;
-        state.conn.activate(&tab.target).await?;
-        state.replace(tab);
-        state.close_old().await;
-        Ok(())
+        self.put_up("https://www.canva.com/login", false).await?;
+        self.show_media().await
     }
+}
+
+async fn press(conn: &mut Conn, session: &str, key: &str, code: u32) -> Result<()> {
+    for kind in ["keyDown", "keyUp"] {
+        let params = json!({ "type": kind, "key": key, "code": key, "windowsVirtualKeyCode": code });
+        conn.call(Some(session), "Input.dispatchKeyEvent", params).await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -430,6 +627,12 @@ mod tests {
         assert_eq!(parse_link("https://www.youtube.com/watch?v=aqz-KE-bpKQ&t=1m30s"), yt(90));
         assert_eq!(parse_link("https://youtu.be/aqz-KE-bpKQ?t=1h2m3s"), yt(3723));
         assert_eq!(parse_link("https://youtu.be/aqz-KE-bpKQ?t=junk"), yt(0));
+    }
+
+    #[test]
+    fn phones_capitalise_https() {
+        assert_eq!(parse_link("Https://youtu.be/aqz-KE-bpKQ"), yt(0));
+        assert_eq!(parse_link("HTTPS://youtu.be/aqz-KE-bpKQ"), yt(0));
     }
 
     #[test]
