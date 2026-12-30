@@ -137,3 +137,24 @@ p { margin: 0; }
   .control .find, .control .side { flex: 1; min-width: 0; overflow-y: auto; padding: 16px 12px; }
   .control #onscreen { margin-top: 0; }
 }
+
+/* Greek and Hebrew */
+[lang="he"] { font-family: "SBL Hebrew", "Noto Serif Hebrew", "Noto Sans Hebrew", "Times New Roman", serif; }
+.lemma { font-size: 1.8em; line-height: 1.5; text-align: center; }
+.sounds { text-align: center; color: #ffd54a; margin-bottom: 0.6em; }
+:root[data-theme="light"] .sounds { color: #7a4f00; }
+.meaning + .meaning { margin-top: 0.4em; }
+.control #words-open, .control #definition-show { display: block; width: 100%; margin-bottom: 10px; }
+.control #definition-show { background: #1b5e20; border-color: #81c784; color: #fff; }
+.control #words { margin-bottom: 12px; overflow-wrap: break-word; }
+.control #words p { margin-top: 8px; }
+.control .word-row { display: block; width: 100%; margin-top: 8px; text-align: left; }
+.control .word-row span { display: block; font-weight: 400; }
+.control .word-row .original { font-size: 1.5em; line-height: 1.5; text-align: left; }
+.control #words .lemma { margin-top: 8px; }
+.control #words-note:not(:empty) { margin-top: 12px; font-weight: 700; }
+.control #settings a { display: inline-block; color: inherit; padding: 12px 0; }
+.about { background: var(--back); color: var(--text); line-height: 1.5; overflow-wrap: break-word; }
+.about main { max-width: 40em; margin: 0 auto; padding: 16px; }
+.about h2 { font-size: 1.1em; margin-bottom: 0.3em; }
+.about a { color: #ffd54a; }

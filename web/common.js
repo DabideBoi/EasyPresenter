@@ -70,7 +70,9 @@ function drawScreen(element, screen) {
     setChildren(element);
     return;
   }
-  const columns = screen.lines
+  const columns = screen.word
+    ? [definitionColumn(screen)]
+    : screen.lines
     ? [el('section', 'column hymn', ...screen.lines.map((line) => el('p', 'line', line || '\u00a0')))]
     : screen.columns.map(({ translation, verses }) => {
       const column = el('section', 'column',
@@ -83,6 +85,21 @@ function drawScreen(element, screen) {
   setChildren(element,
     el('div', 'area', el('div', 'columns', ...columns)),
     el('p', 'reference', [screen.title, screen.note || initials].filter(Boolean).join(' · ')));
+}
+
+// A Greek or Hebrew word; only Hebrew runs right to left.
+function original(tag, className, text, hebrew) {
+  const node = el(tag, className, text);
+  node.lang = hebrew ? 'he' : 'el';
+  if (hebrew) node.dir = 'rtl';
+  return node;
+}
+
+function definitionColumn({ word, lines }) {
+  return el('section', 'column definition',
+    original('p', 'lemma', word.lemma, word.hebrew),
+    el('p', 'sounds', `${word.translit} · ${word.gloss}`),
+    ...lines.map((line) => el('p', 'meaning', line)));
 }
 
 // A lyrics line with each chord over the letter it starts on; words are never broken.

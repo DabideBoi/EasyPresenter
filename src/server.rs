@@ -5,12 +5,14 @@
 
 use crate::auth::{Auth, Refused, is_this_computer};
 use crate::hymns::{self, Hymn};
+use crate::import::WordsImport;
 use crate::library::Library;
 use crate::live::{Command, Hub, Item, Live, Report, Screen, hymn_title, render};
 use crate::music::{self, Instrument};
 use crate::platform::{self, Monitor, ProjectorHandle};
 use crate::reference::{Passage, parse};
 use crate::search::search;
+use crate::words;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, Uri, header, uri::Authority};
@@ -53,6 +55,8 @@ pub struct App {
     pub fetch: Fetch,
     /// Between requests to HymnSite.
     pub pause: Duration,
+    /// The download of the Greek and Hebrew words.
+    pub words: Arc<Mutex<WordsImport>>,
 }
 
 struct Shared {
@@ -105,6 +109,10 @@ pub fn router(app: App) -> Router {
                 })
             }),
         )
+        // Greek and Hebrew
+        .route("/api/words", get(verse_words))
+        .route("/api/words/status", get(words_status))
+        .route("/api/definition", get(definition))
         .route_layer(from_fn_with_state(shared.clone(), need_session));
     let api = Router::new()
         .route("/api/events", get(events))
@@ -121,6 +129,7 @@ pub fn router(app: App) -> Router {
         .route("/projector", get(|| file("projector.html")))
         .route("/control", get(|| file("control.html")))
         .route("/musicians", get(|| file("musicians.html")))
+        .route("/about", get(|| file("about.html")))
         .route(
             "/web/{file}",
             get(|Path(name): Path<String>| async move { file(&name).await }),
@@ -284,6 +293,7 @@ async fn file(name: &str) -> Response {
     built_in!(
         "control.html" "text/html",
         "control.js" "text/javascript",
+        "about.html" "text/html",
         "projector.html" "text/html",
         "projector.js" "text/javascript",
         "follow.html" "text/html",
@@ -515,6 +525,8 @@ struct Show {
     passage: Option<Passage>,
     #[serde(default)]
     translations: Vec<String>,
+    /// A Strong's number.
+    definition: Option<String>,
 }
 
 async fn show(State(shared): S, body: Body<Show>) -> Answer<Json<Screen>> {
@@ -522,8 +534,14 @@ async fn show(State(shared): S, body: Body<Show>) -> Answer<Json<Screen>> {
         hymn,
         passage,
         translations,
+        definition,
     }) = body?;
     blocking(shared, move |s| {
+        if let Some(wanted) = definition {
+            let strongs = stored_definition(s, &wanted)?.strongs;
+            let item = Item::Definition { strongs };
+            return Ok(Json(s.app.hub.apply(Command::Show(item))?));
+        }
         let item = match (hymn, passage) {
             (Some(id), None) => Item::Hymn { id },
             (None, Some(passage)) => item(&s.app.lib, passage, translations)?,
@@ -830,6 +848,90 @@ async fn import(State(shared): S, body: Body<Run>) -> Answer<impl IntoResponse> 
     Ok(Json(json!({})))
 }
 
+// ── Greek and Hebrew ─────────────────────────────────────────────────────────
+
+fn words_progress(shared: &Shared) -> WordsImport {
+    let words = &shared.app.words;
+    words.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// Why words or definitions may be missing; empty once every file is in the library.
+fn words_note(shared: &Shared) -> &'static str {
+    let now = words_progress(shared);
+    match (now.complete, now.running) {
+        (true, _) => "",
+        (false, true) => "The Greek and Hebrew words are still being downloaded.",
+        (false, false) => "The Greek and Hebrew words are not downloaded yet.",
+    }
+}
+
+async fn words_status(State(shared): S) -> Json<WordsImport> {
+    Json(words_progress(&shared))
+}
+
+#[derive(Deserialize)]
+struct Verses {
+    book: u8,
+    chapter: u16,
+    start: u16,
+    end: u16,
+}
+
+/// The words of each verse of a passage, whatever translations are shown.
+async fn verse_words(
+    State(shared): S,
+    query: Result<Query<Verses>, QueryRejection>,
+) -> Answer<Response> {
+    let Query(v) = query?;
+    blocking(shared, move |s| {
+        let lib = &s.app.lib;
+        let passage = Passage {
+            book: v.book,
+            chapter: v.chapter,
+            start: v.start,
+            end: v.end,
+        };
+        // any stored Bible says which verses there are; KJV is the one the words follow
+        let mut names = stored(lib)?;
+        names.sort_by_key(|n| n != "KJV");
+        let mut verses = Vec::new();
+        if let Some(translation) = names.first() {
+            for verse in lib.verses(translation, &passage)? {
+                let found = lib.with(|db| words::words(db, v.book, v.chapter, verse.n))?;
+                verses.push(json!({"n": verse.n, "words": found}));
+            }
+        }
+        Ok(Json(json!({"note": words_note(s), "verses": verses})).into_response())
+    })
+    .await
+}
+
+fn stored_definition(shared: &Shared, strongs: &str) -> Answer<words::Definition> {
+    let found = shared.app.lib.with(|db| words::definition(db, strongs))?;
+    found.ok_or_else(|| match words_note(shared) {
+        "" => bad("There is no definition for that word."),
+        note => bad(note),
+    })
+}
+
+#[derive(Deserialize)]
+struct Wanting {
+    strongs: String,
+}
+
+async fn definition(
+    State(shared): S,
+    query: Result<Query<Wanting>, QueryRejection>,
+) -> Answer<Json<words::Definition>> {
+    let Query(Wanting { strongs }) = query?;
+    blocking(shared, move |s| {
+        let found = stored_definition(s, &strongs)
+            .map_err(|Fail(_, why)| Fail(StatusCode::NOT_FOUND, why))?;
+        Ok(Json(found))
+    })
+    .await
+}
+
 // ── Music ────────────────────────────────────────────────────────────────────
 
 #[derive(Deserialize)]
@@ -975,6 +1077,7 @@ mod tests {
             data: dir.into(),
             fetch: Arc::new(|_| Err("no network".into())),
             pause: Duration::ZERO,
+            words: Arc::default(),
         };
         Arc::new(Shared {
             auth: Auth::new(lib),

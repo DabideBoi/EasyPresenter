@@ -10,6 +10,7 @@ It can:
 - let others follow along on their phones
 - show hymns, and play their accompaniment on the church computer
 - show musicians the whole song with its chords
+- show the Greek or Hebrew words behind a verse, and their meanings
 
 ## Before you start
 
@@ -61,6 +62,12 @@ The address can change if the router gives the computer a new one. Reserving the
 
 Nobody has yet judged how loud the music sounds on church speakers. Try it before a service.
 
+## Greek and Hebrew
+
+After the first start the program downloads the Greek and Hebrew words (about 110 MB) by itself, while you use it. The control page shows how far it is. If it does not finish, it tries again at the next start.
+
+Tap a verse, then **Greek words** or **Hebrew words**. Tap a word to read its meaning, and **Show on projector** to put it on screen. **NEXT** and **BACK** move through a long meaning. Who made the words and dictionaries is listed under **Settings**, **About and credits**.
+
 ## To stop
 
 1. Close the projector from the control page's settings.
@@ -88,6 +95,8 @@ It has not been proven on a real Windows computer yet. It was only tried with Wi
 - Hymns: [HymnSite](https://www.hymnsite.com), which says its texts and MIDI files are from public-domain sources.
 - Music sounds: [GeneralUser GS](https://github.com/mrbumpy409/GeneralUser-GS) by S. Christian Collins.
 - Search topics: [OpenBible.info](https://www.openbible.info), used under [CC BY](https://creativecommons.org/licenses/by/4.0/).
+- Greek and Hebrew: [STEPBible.org](https://STEPBible.github.io/STEPBible-Data), Tyndale House Cambridge, used under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+- Hebrew meanings: Strong's dictionary, data by [Open Scriptures](https://github.com/openscriptures/strongs), CC BY-SA.
 - Bible text files: [scrollmapper/bible_databases](https://github.com/scrollmapper/bible_databases).
 
 ## For programmers

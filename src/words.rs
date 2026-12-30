@@ -4,6 +4,8 @@
 
 use crate::Result;
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+use std::sync::{Mutex, PoisonError};
 
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS words (
@@ -49,7 +51,7 @@ const CODES: &str = "Gen Exo Lev Num Deu Jos Jdg Rut 1Sa 2Sa 1Ki 2Ki 1Ch 2Ch Ezr
     Mat Mrk Luk Jhn Act Rom 1Co 2Co Gal Eph Php Col 1Th 2Th 1Ti 2Ti Tit Phm Heb Jas 1Pe 2Pe \
     1Jn 2Jn 3Jn Jud Rev";
 
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 pub struct Word {
     pub position: u16,
     pub original: String,
@@ -58,7 +60,7 @@ pub struct Word {
     pub strongs: String,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Serialize)]
 pub struct Definition {
     pub strongs: String,
     pub lemma: String,
@@ -83,17 +85,91 @@ const SIZES: [(&str, usize); 9] = [
 /// Loads one of `FILES`, told apart by its file name. Refuses a file that is not whole.
 /// Returns the number of words, definitions or meanings stored.
 pub fn import(conn: &mut Connection, name: &str, text: &str) -> Result<usize> {
+    import_sized(conn, name, text, size_of(name)?)
+}
+
+/// About what one turn at the database takes in; a verse is never cut.
+const PIECE: usize = 256 * 1024;
+
+/// Like [`import`], but locks the database for one piece at a time, so the screen can change
+/// meanwhile. A failure can leave some of the file's verses stored; importing again repairs that.
+pub fn import_in_turns(db: &Mutex<Connection>, name: &str, text: &str) -> Result<usize> {
+    in_turns(db, name, text, size_of(name)?, PIECE)
+}
+
+fn in_turns(
+    db: &Mutex<Connection>,
+    name: &str,
+    text: &str,
+    size: usize,
+    piece: usize,
+) -> Result<usize> {
+    whole(name, text, size)?;
+    let mut count = 0;
+    for part in pieces(name, text, piece) {
+        count += store(
+            &mut db.lock().unwrap_or_else(PoisonError::into_inner),
+            name,
+            part,
+        )?;
+        // the lock is not fair: without a pause this thread would take it straight back
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    something(name, count)
+}
+
+/// Cuts at line ends, in a word file only where the verse changes.
+fn pieces<'a>(name: &str, text: &'a str, size: usize) -> Vec<&'a str> {
+    // the Strong's file is one JSON object, and small
+    if name.contains("strongs-hebrew") {
+        return vec![text];
+    }
+    let words = !name.contains("TBES");
+    let (mut out, mut start, mut at, mut last) = (Vec::new(), 0, 0, None);
+    for line in text.split_inclusive('\n') {
+        let key = line.split_once('#').and_then(|(r, _)| verse_key(r));
+        let may_cut = !words || (key.is_some() && key != last);
+        if at - start >= size && may_cut {
+            out.push(&text[start..at]);
+            start = at;
+        }
+        last = key.or(last);
+        at += line.len();
+    }
+    out.push(&text[start..]);
+    out
+}
+
+fn size_of(name: &str) -> Result<usize> {
     let Some((_, size)) = SIZES.iter().find(|(part, _)| name.contains(part)) else {
         return Err(format!("not a word study file: {name}").into());
     };
-    import_sized(conn, name, text, *size)
+    Ok(*size)
 }
 
-fn import_sized(conn: &mut Connection, name: &str, text: &str, size: usize) -> Result<usize> {
+fn whole(name: &str, text: &str, size: usize) -> Result<()> {
     if text.len() != size {
         let got = text.len();
         return Err(format!("{name} is incomplete or changed: {got} bytes, not {size}").into());
     }
+    Ok(())
+}
+
+/// A changed format must not look like a finished import.
+fn something(name: &str, count: usize) -> Result<usize> {
+    if count == 0 {
+        return Err(format!("nothing to import in {name}").into());
+    }
+    Ok(count)
+}
+
+fn import_sized(conn: &mut Connection, name: &str, text: &str, size: usize) -> Result<usize> {
+    whole(name, text, size)?;
+    something(name, store(conn, name, text)?)
+}
+
+/// One transaction.
+fn store(conn: &mut Connection, name: &str, text: &str) -> Result<usize> {
     let tx = conn.transaction()?;
     let count = if name.contains("strongs-hebrew") {
         import_strongs(&tx, text)?
@@ -104,10 +180,6 @@ fn import_sized(conn: &mut Connection, name: &str, text: &str, size: usize) -> R
     } else {
         import_words(&tx, text, hebrew)?
     };
-    // A changed format must not look like a finished import.
-    if count == 0 {
-        return Err(format!("nothing to import in {name}").into());
-    }
     tx.commit()?;
     Ok(count)
 }
@@ -637,5 +709,28 @@ mod tests {
     fn strong_symbols_are_removed() {
         let text = "{nine} ([phrase] -teen), ([phrase]) arrow, [idiom] one [round] coin";
         assert_eq!(strong_text(text), "nine (-teen), arrow, one [round] coin");
+    }
+
+    #[test]
+    fn pieces_import_the_same_words() {
+        let whole = loaded();
+        let pieces = Connection::open_in_memory().unwrap();
+        pieces.execute_batch(SCHEMA).unwrap();
+        let pieces = Mutex::new(pieces);
+        for (name, text) in SAMPLES {
+            in_turns(&pieces, name, text, text.len(), 1).unwrap();
+        }
+        let dump = |conn: &Connection| -> Vec<String> {
+            let sql = "SELECT concat_ws('|', book, chapter, verse, position, original, gloss, strongs)
+                       FROM words UNION ALL SELECT concat_ws('|', strongs, meaning) FROM definitions
+                       UNION ALL SELECT concat_ws('|', strongs, meaning) FROM strong_hebrew";
+            let mut query = conn.prepare(sql).unwrap();
+            let rows = query.query_map([], |r| r.get(0)).unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        assert_eq!(dump(&pieces.lock().unwrap()), dump(&whole));
+        // a wrong size or a changed format is refused here too
+        assert!(import_in_turns(&pieces, "TBESG", "short").is_err());
+        assert!(in_turns(&pieces, "TBESG", "notes\n", 6, 1).is_err());
     }
 }

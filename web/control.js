@@ -141,6 +141,7 @@ function signedIn() {
   if ($('q').value.trim()) searchSoon(0);
   if (!$('preview').hidden && !ready) openPreview(picked);
   checkImport();
+  checkWords();
 }
 
 // ── Search ──
@@ -253,6 +254,7 @@ async function openPreview(wanted) {
   $('edit').hidden = true;
   $('preview-note').textContent = 'Loading…';
   setChildren($('preview-screen'));
+  resetWords(wanted.passage);
   try {
     const { passage, hymn } = wanted;
     let query = `hymn=${hymn}`;
@@ -465,11 +467,12 @@ onScreen((shown) => {
   $('blank').classList.toggle('on', shown.blank);
   if (shown.blank) {
     $('now').textContent = title ? `PROJECTOR IS BLANK. Hidden: ${title}` : 'PROJECTOR IS BLANK';
-    $('live-note').textContent = title ? `The projector is blank. These ${shown.kind === 'hymn' ? 'words' : 'verses'} are hidden.` : 'The projector is blank.';
+    $('live-note').textContent = title ? `The projector is blank. These ${shown.kind === 'passage' ? 'verses' : 'words'} are hidden.` : 'The projector is blank.';
   } else {
     $('now').textContent = title ? `On screen: ${title}` : 'Nothing on the projector';
     const screens = shown.pages > 1 ? `Screen ${shown.page + 1} of ${shown.pages}` : '';
-    const words = [shown.note, screens].filter(Boolean).join(' · ');
+    // a definition's note only repeats the screen number
+    const words = [shown.word ? '' : shown.note, screens].filter(Boolean).join(' · ');
     $('live-note').textContent = title ? words : 'Nothing on the projector yet.';
   }
   drawScreen($('live'), shown);
@@ -526,6 +529,104 @@ $('monitor').onchange = async () => {
     $('error').textContent = error.message;
   }
 };
+
+// ── Greek and Hebrew ──
+
+let wordsAsked = 0; // a slower, older answer is dropped
+
+function resetWords(passage) {
+  wordsAsked++;
+  $('words').hidden = true;
+  setChildren($('words'));
+  $('words-open').hidden = !passage;
+  if (passage) $('words-open').textContent = passage.book < 40 ? 'Hebrew words' : 'Greek words';
+}
+
+async function openWords() {
+  const mine = ++wordsAsked;
+  const { book, chapter, start, end } = picked.passage;
+  $('words').hidden = false;
+  setChildren($('words'), make('p', 'Loading…'));
+  try {
+    const found = await call('GET', `/api/words?book=${book}&chapter=${chapter}&start=${start}&end=${end}`);
+    if (mine === wordsAsked) drawWords(found, book < 40);
+  } catch (error) {
+    if (mine === wordsAsked) setChildren($('words'), make('p', error.message));
+  }
+}
+
+function drawWords({ note, verses }, hebrew) {
+  const list = el('div', '');
+  for (const { n, words } of verses) {
+    if (verses.length > 1) list.append(make('p', `Verse ${n}`, 'label'));
+    if (!words.length) list.append(make('p', note || 'No Greek or Hebrew words for this verse.'));
+    for (const word of words) {
+      const button = el('button', 'word-row',
+        original('span', 'original', word.original, hebrew),
+        make('span', `${word.translit} · ${word.gloss} · ${word.strongs}`));
+      button.type = 'button';
+      button.onclick = () => openDefinition(word.strongs, list);
+      list.append(button);
+    }
+  }
+  setChildren($('words'), list);
+}
+
+async function openDefinition(strongs, list) {
+  const mine = ++wordsAsked;
+  const back = make('button', '◀\uFE0E All words');
+  back.type = 'button';
+  back.onclick = () => {
+    wordsAsked++;
+    setChildren($('words'), list);
+  };
+  setChildren($('words'), back, make('p', 'Loading…'));
+  $('words').scrollIntoView(true);
+  try {
+    const found = await call('GET', `/api/definition?strongs=${encodeURIComponent(strongs)}`);
+    if (mine !== wordsAsked) return;
+    const show = make('button', 'Show on projector');
+    show.type = 'button';
+    show.id = 'definition-show';
+    const sent = make('p', '');
+    show.onclick = async () => {
+      sent.textContent = '';
+      if (await command(show, '/api/show', { definition: found.strongs })) sent.textContent = 'Sent to the projector';
+    };
+    setChildren($('words'), back,
+      original('p', 'lemma', found.lemma, found.strongs[0] === 'H'),
+      make('p', `${found.translit} · ${found.gloss} · ${found.strongs}`, 'sounds'),
+      show, sent,
+      ...found.meaning.split('\n').map((line) => make('p', line, 'meaning')));
+  } catch (error) {
+    if (mine === wordsAsked) setChildren($('words'), back, make('p', error.message));
+  }
+}
+
+$('words-open').onclick = () => {
+  if ($('words').hidden) openWords();
+  else resetWords(picked.passage);
+};
+
+let wordsTimer;
+
+// the download after the first start
+async function checkWords() {
+  clearTimeout(wordsTimer);
+  if ($('app').hidden) return;
+  let again = true;
+  try {
+    const now = await call('GET', '/api/words/status');
+    again = now.running;
+    $('words-note').textContent = now.running
+      ? `Downloading the Greek and Hebrew words: ${now.done} of ${now.total} files`
+      : now.message;
+  } catch (error) {
+    $('words-note').textContent = '';
+  }
+  clearTimeout(wordsTimer);
+  if (again) wordsTimer = setTimeout(checkWords, 3000);
+}
 
 // iOS draws its keyboard over the page: shrink the app to the part still in sight
 // shortcut: iOS 12 has no visualViewport, so there the keyboard covers the bottom bar until Search is pressed

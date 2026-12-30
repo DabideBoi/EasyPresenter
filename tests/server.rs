@@ -1,6 +1,6 @@
 //! The real server on port 0, driven with `ureq`.
 
-use easypresenter::import::import_bible;
+use easypresenter::import::{WordsImport, import_bible};
 use easypresenter::library::Library;
 use easypresenter::live::{Hub, State};
 use easypresenter::music;
@@ -8,7 +8,7 @@ use easypresenter::server::{App, router};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,8 @@ struct Server {
     base: String,
     agent: ureq::Agent,
     hub: Arc<Hub>,
+    lib: Arc<Library>,
+    words: Arc<Mutex<WordsImport>>,
     _runtime: tokio::runtime::Runtime,
     _dir: tempfile::TempDir,
 }
@@ -36,8 +38,10 @@ fn server_on(pause: Duration, fetch: fn(&str) -> easypresenter::Result<Vec<u8>>)
         {"verse": 17, "text": "See John 3:16 above"}]}]}]});
     import_bible(&lib, "KJV", &bible.to_string()).unwrap();
     let hub = Arc::new(Hub::load(lib.clone()).unwrap());
+    let words = Arc::new(Mutex::default());
     let app = App {
-        lib,
+        lib: lib.clone(),
+        words: Arc::clone(&words),
         hub: hub.clone(),
         projector: None,
         follow_url: "http://192.168.1.2:8080/".into(),
@@ -59,6 +63,8 @@ fn server_on(pause: Duration, fetch: fn(&str) -> easypresenter::Result<Vec<u8>>)
         base,
         agent: config.build().into(),
         hub,
+        lib,
+        words,
         _runtime: runtime,
         _dir: dir,
     }
@@ -304,6 +310,7 @@ fn pages_are_served() {
     check("/projector", "projector.html");
     check("/control", "control.html");
     check("/musicians", "musicians.html");
+    check("/about", "about.html");
     for entry in std::fs::read_dir("web").unwrap() {
         let name = entry.unwrap().file_name().into_string().unwrap();
         check(&format!("/web/{name}"), &name);
@@ -342,7 +349,11 @@ fn other_web_sites_are_refused() {
 fn pages_load_nothing_external() {
     for entry in std::fs::read_dir("web").unwrap() {
         let path = entry.unwrap().path();
-        let text = std::fs::read_to_string(&path).unwrap();
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        // the credits must link to their sources; a link loads nothing
+        if path.ends_with("about.html") {
+            text = text.replace("<a href=\"https://", "<a href=\"");
+        }
         for banned in ["http://", "https://", "innerHTML"] {
             assert!(!text.contains(banned), "{path:?} has {banned}");
         }
@@ -755,4 +766,57 @@ fn without_the_sound_bank_hymns_still_work() {
             .is_some_and(|m| m.state == State::Stopped)
     });
     assert!(s.hub.current().music.unwrap().note.contains("sound bank"));
+}
+
+// ── Greek and Hebrew ──
+
+const WORDS: &str = "/api/words?book=43&chapter=3&start=16&end=17";
+
+#[test]
+fn greek_words_are_listed_defined_and_shown() {
+    let s = server();
+    let cookie = s.sign_in();
+    for path in [WORDS, "/api/definition?strongs=G25", "/api/words/status"] {
+        assert_eq!(s.get(path, "").0, 401, "{path}");
+    }
+    assert_eq!(s.post("/api/show", "", json!({"definition": "G25"})).0, 401);
+    // the credits need no PIN
+    let (status, about) = s.get("/about", "");
+    assert!(status == 200 && about.contains("STEPBible.github.io/STEPBible-Data"), "{about}");
+
+    s.words.lock().unwrap().running = true;
+    let list = json_of(&s, WORDS, &cookie);
+    assert!(list["note"].as_str().unwrap().contains("still being downloaded"), "{list}");
+    s.words.lock().unwrap().running = false;
+    let list = json_of(&s, WORDS, &cookie);
+    assert!(list["note"].as_str().unwrap().contains("not downloaded yet"), "{list}");
+    let (status, body) = s.get("/api/definition?strongs=G25", &cookie);
+    assert!(status == 404 && body.contains("not downloaded yet"), "{body}");
+
+    s.lib
+        .with(|db| {
+            db.execute_batch(
+                "INSERT INTO words VALUES (43, 3, 16, 1, 'ἠγάπησεν', 'ēgapēsen', 'loved', 'G0025');
+                 INSERT INTO definitions VALUES ('G0025', 'ἀγαπάω', 'agapaō', 'to love', '<i>as is</i>');",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    s.words.lock().unwrap().complete = true;
+    let list = json_of(&s, WORDS, &cookie);
+    assert_eq!(list["note"], "");
+    assert_eq!(list["verses"][0]["n"], 16);
+    assert_eq!(list["verses"][0]["words"][0]["original"], "ἠγάπησεν");
+    // a verse without words is listed, so the page can say so
+    assert_eq!(list["verses"][1], json!({"n": 17, "words": []}));
+
+    let love = json_of(&s, "/api/definition?strongs=G25", &cookie);
+    assert_eq!((love["strongs"].as_str(), love["meaning"].as_str()), (Some("G0025"), Some("<i>as is</i>")));
+    assert_eq!(s.get("/api/definition?strongs=G9999", &cookie).0, 404);
+
+    let (status, screen, _) = s.post("/api/show", &cookie, json!({"definition": "G25"}));
+    assert_eq!((status, screen["title"].as_str()), (200, Some("to love · G0025")), "{screen}");
+    assert_eq!(screen["lines"], json!(["<i>as is</i>"]));
+    assert_eq!(s.post("/api/show", &cookie, json!({"definition": "nope"})).0, 400);
+    assert_eq!(json_of(&s, "/api/words/status", &cookie)["complete"], true);
 }
