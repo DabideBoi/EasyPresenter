@@ -3,9 +3,10 @@
 //! Hebrew meanings: Strong's dictionary (1894), JSON by Open Scriptures, CC BY-SA.
 
 use crate::Result;
+use crate::library::Library;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS words (
@@ -60,7 +61,7 @@ pub struct Word {
     pub strongs: String,
 }
 
-#[derive(Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Definition {
     pub strongs: String,
     pub lemma: String,
@@ -594,54 +595,107 @@ fn strongs_number(text: &str) -> Option<(Option<char>, u32)> {
     Some((language, number?.ok()?))
 }
 
-/// Dictionary entries for an English word, a transliteration, an original word or a Strong's
-/// number: first the exact short meaning or word, then a word within the short meaning, then
-/// one within the definition.
-pub fn search(conn: &Connection, q: &str, limit: usize) -> Result<Vec<Definition>> {
-    let q = q.trim();
-    let (number, words, word) = (strongs_number(q), spaced(q), letters(q));
-    if word.is_empty() {
-        return Ok(Vec::new());
+/// A dictionary entry with its texts already folded for [`search`].
+pub struct Entry {
+    /// Without the definition text: results do not carry it.
+    found: Definition,
+    number: Option<(Option<char>, u32)>,
+    gloss: String,
+    translit: String,
+    lemma: String,
+    meaning: String,
+}
+
+/// The loaded dictionary, kept in `Library` once it is whole.
+pub type Cache = Mutex<Option<Arc<[Entry]>>>;
+
+/// Every entry, ready to search. Once `complete`, it is read once and kept (about 7 MB);
+/// before that it is read again each time, so a half-imported dictionary is never kept.
+/// Folding happens with the database unlocked. Not to be called inside `Library::with`.
+pub fn dictionary(library: &Library, complete: bool) -> Result<Arc<[Entry]>> {
+    let load = || -> Result<Arc<[Entry]>> {
+        let rows = library.with(|db| rows(db))?;
+        Ok(rows.into_iter().map(entry).collect())
+    };
+    if !complete {
+        return load();
     }
-    // shortcut: every entry is read for each search, add an index if it gets slow
+    let mut kept = library
+        .dictionary
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(entries) = &*kept {
+        return Ok(entries.clone());
+    }
+    let entries = load()?;
+    *kept = Some(entries.clone());
+    Ok(entries)
+}
+
+fn rows(conn: &Connection) -> Result<Vec<Definition>> {
     let mut query = conn.prepare_cached(
         "SELECT d.strongs, d.lemma, d.translit, d.gloss,
              CASE WHEN d.meaning <> '' THEN d.meaning ELSE coalesce(s.meaning, '') END
          FROM definitions d
          LEFT JOIN strong_hebrew s ON s.strongs = substr(d.strongs, 1, 5)",
     )?;
-    let mut rows = query.query([])?;
-    let mut found = Vec::new();
-    while let Some(row) = rows.next()? {
-        let d = Definition {
+    let rows = query.query_map([], |row| {
+        Ok(Definition {
             strongs: row.get(0)?,
             lemma: row.get(1)?,
             translit: row.get(2)?,
             gloss: row.get(3)?,
             meaning: row.get(4)?,
-        };
-        let rank = if let Some((language, number)) = number {
-            strongs_number(&d.strongs)
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn entry(mut d: Definition) -> Entry {
+    Entry {
+        number: strongs_number(&d.strongs),
+        gloss: spaced(&d.gloss),
+        translit: letters(&d.translit),
+        lemma: letters(&d.lemma),
+        meaning: spaced(&std::mem::take(&mut d.meaning)),
+        found: d,
+    }
+}
+
+/// Dictionary entries for an English word, a transliteration, an original word or a Strong's
+/// number: first the exact short meaning or word, then a word within the short meaning, then
+/// one within the definition.
+pub fn search(entries: &[Entry], q: &str, limit: usize) -> Vec<Definition> {
+    let q = q.trim();
+    let (number, words, word) = (strongs_number(q), spaced(q), letters(q));
+    if word.is_empty() {
+        return Vec::new();
+    }
+    let rank = |e: &Entry| {
+        if let Some((language, number)) = number {
+            e.number
                 .filter(|(l, n)| *n == number && (language.is_none() || *l == language))
                 .map(|_| 0)
+        } else if e.gloss == words || e.translit == word || e.lemma == word {
+            Some(0)
+        } else if e.gloss.contains(&words) {
+            Some(1)
         } else {
-            let gloss = spaced(&d.gloss);
-            if gloss == words || letters(&d.translit) == word || letters(&d.lemma) == word {
-                Some(0)
-            } else if gloss.contains(&words) {
-                Some(1)
-            } else {
-                spaced(&d.meaning).contains(&words).then_some(2)
-            }
-        };
-        if let Some(rank) = rank {
-            found.push((rank, d));
+            e.meaning.contains(&words).then_some(2)
         }
-    }
+    };
+    let mut found: Vec<(u8, &Definition)> = entries
+        .iter()
+        .filter_map(|e| Some((rank(e)?, &e.found)))
+        .collect();
     // the shorter the short meaning, the closer it is to what was typed; numbers go in order
     let length = |d: &Definition| if number.is_some() { 0 } else { d.gloss.len() };
     found.sort_by(|(a, x), (b, y)| (a, length(x), &x.strongs).cmp(&(b, length(y), &y.strongs)));
-    Ok(found.into_iter().take(limit).map(|(_, d)| d).collect())
+    found
+        .into_iter()
+        .take(limit)
+        .map(|(_, d)| d.clone())
+        .collect()
 }
 
 #[cfg(test)]
@@ -898,13 +952,14 @@ mod tests {
              INSERT INTO strong_hebrew VALUES ('H0430', 'gods; the Lord God');",
         )
         .unwrap();
+        let entries: Vec<Entry> = rows(&conn).unwrap().into_iter().map(entry).collect();
         let found = |q: &str| -> Vec<String> {
-            let found = search(&conn, q, 20).unwrap();
+            let found = search(&entries, q, 20);
             found.into_iter().map(|d| d.strongs).collect()
         };
         // exact short meaning, then a word in it, then the definition; "lovely" is another word
         assert_eq!(found("Love"), ["G0026", "H0160", "G0025", "G0430"]);
-        assert_eq!(search(&conn, "love", 2).unwrap().len(), 2);
+        assert_eq!(search(&entries, "love", 2).len(), 2);
         assert_eq!(found("the lord"), ["H0430G"]);
         for spelled in ["agape", "AGAPĒ", "ἀγάπη", "αγαπη"] {
             assert_eq!(found(spelled), ["G0026"], "{spelled}");

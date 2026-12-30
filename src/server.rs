@@ -477,8 +477,10 @@ fn find_verses(lib: &Library, q: &str) -> Answer<Vec<Found>> {
     Ok(found)
 }
 
-fn find_words(lib: &Library, q: &str, limit: usize) -> Answer<Vec<Found>> {
-    let found = lib.with(|db| words::search(db, q, limit))?;
+fn find_words(shared: &Shared, q: &str, limit: usize) -> Answer<Vec<Found>> {
+    let complete = words_progress(shared).complete;
+    let entries = words::dictionary(&shared.app.lib, complete)?;
+    let found = words::search(&entries, q, limit);
     let found = found.into_iter().map(|d| Found {
         title: format!("{} · {}", d.translit, d.strongs),
         preview: d.gloss,
@@ -501,7 +503,7 @@ async fn find(State(shared): S, query: Result<Query<Find>, QueryRejection>) -> A
             Some(Within::Bible) => return find_verses(lib, &q),
             Some(Within::Hymn) => return hymns(FOUND),
             Some(Within::Dictionary) => {
-                let found = find_words(lib, &q, FOUND)?;
+                let found = find_words(s, &q, FOUND)?;
                 return match words_note(s) {
                     note if found.is_empty() && !note.is_empty() => Err(bad(note)),
                     _ => Ok(found),
@@ -521,7 +523,7 @@ async fn find(State(shared): S, query: Result<Query<Find>, QueryRejection>) -> A
         };
         // lexicon entries quote references, which would only be noise
         if parse(&q).is_none() {
-            found.extend(find_words(lib, &q, FOUND_WORDS)?);
+            found.extend(find_words(s, &q, FOUND_WORDS)?);
         }
         Ok(found)
     })
@@ -1167,6 +1169,70 @@ mod tests {
         let answer = wav(State(shared(dir.path())), from, name, Ok(wanted)).await;
         let status = answer.map_or_else(|f| f.0, |r| r.status());
         assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    /// The dictionary search as the route runs it, past the guards (they read the database).
+    fn words_for_love(shared: Arc<Shared>) -> Vec<serde_json::Value> {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let wanted = Find {
+                q: "love".into(),
+                within: Some(Within::Dictionary),
+            };
+            let answer = find(State(shared), Ok(Query(wanted))).await;
+            let body = answer
+                .unwrap_or_else(|_| panic!("search failed"))
+                .into_body();
+            let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        })
+    }
+
+    fn define(shared: &Shared, strongs: &str) {
+        let add = |db: &mut rusqlite::Connection| {
+            db.execute(
+                "INSERT INTO definitions VALUES (?1, 'ἀγάπη', 'agapē', 'love', '')",
+                [strongs],
+            )?;
+            Ok(())
+        };
+        shared.app.lib.with(add).unwrap();
+    }
+
+    fn words_complete(shared: &Shared) {
+        shared.app.words.lock().unwrap().complete = true;
+    }
+
+    #[test]
+    fn a_warm_dictionary_search_needs_no_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = shared(dir.path());
+        define(&shared, "G0026");
+        words_complete(&shared);
+        assert_eq!(words_for_love(shared.clone()).len(), 1);
+        let (done, wait) = std::sync::mpsc::channel();
+        let other = shared.clone();
+        let found = shared.app.lib.with(move |_| {
+            std::thread::spawn(move || done.send(words_for_love(other)));
+            Ok(wait.recv_timeout(Duration::from_secs(10)))
+        });
+        let found = found.unwrap().expect("the search waited for the database");
+        assert_eq!(found.len(), 1);
+    }
+
+    #[test]
+    fn a_half_imported_dictionary_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = shared(dir.path());
+        shared.app.words.lock().unwrap().running = true;
+        define(&shared, "G0001");
+        assert_eq!(words_for_love(shared.clone()).len(), 1);
+        define(&shared, "G0002");
+        assert_eq!(words_for_love(shared.clone()).len(), 2);
+        // the last of it arrives, then the import ends
+        define(&shared, "G0003");
+        words_complete(&shared);
+        assert_eq!(words_for_love(shared).len(), 3);
     }
 
     #[tokio::test]

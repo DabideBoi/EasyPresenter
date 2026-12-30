@@ -46,6 +46,7 @@ pub struct Verse {
 pub struct Library {
     // shortcut: one connection, so reads wait for an import; add a read connection if that shows
     db: Mutex<Connection>,
+    pub(crate) dictionary: crate::words::Cache,
 }
 
 impl Library {
@@ -61,7 +62,10 @@ impl Library {
         if version != 1 {
             db.pragma_update(None, "user_version", 1)?;
         }
-        Ok(Library { db: Mutex::new(db) })
+        Ok(Library {
+            db: Mutex::new(db),
+            dictionary: Default::default(),
+        })
     }
 
     /// Calling another `Library` method inside `f` deadlocks.
@@ -215,7 +219,10 @@ mod tests {
         let log = std::fs::metadata(dir.path().join("library.db-wal")).map_or(0, |m| m.len());
         assert_eq!(log, 0, "bytes written by opening");
         drop(again);
-        assert!(std::fs::read(&path).unwrap() == before, "library.db changed");
+        assert!(
+            std::fs::read(&path).unwrap() == before,
+            "library.db changed"
+        );
     }
 
     #[test]
