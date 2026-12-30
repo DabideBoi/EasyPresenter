@@ -900,8 +900,8 @@ mod tests {
                 let line = std::fs::read(format!("/proc/{}/cmdline", pids(&log)[launch - 1])).unwrap();
                 let wanted = format!("\0--remote-debugging-port={port}\0");
                 assert!(String::from_utf8_lossy(&line).contains(&wanted));
+                h.close(); // opening an open projector launches nothing
             }
-            h.close();
         }
 
         #[test]
