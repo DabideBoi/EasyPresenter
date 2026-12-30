@@ -241,7 +241,11 @@ fn a_service_without_internet() {
     // killed, as by a power cut
     drop(program);
     let program = Program::start(dir.path(), port);
-    assert_eq!(program.screen(), left);
+    let mut back = program.screen();
+    // the queue's change stamp is new after a start, so that phones read the list again
+    assert_ne!(back["queue"], left["queue"]);
+    back["queue"] = left["queue"].clone();
+    assert_eq!(back, left);
     // the phone is still signed in
     let (screen, _) = program.post("/api/blank", &cookie, json!({}));
     assert_eq!(screen["blank"], false);
