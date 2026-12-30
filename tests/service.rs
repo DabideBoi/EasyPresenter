@@ -3,6 +3,8 @@
 //! Where `unshare -rn` works, the test runs itself and the program in a network of their own.
 //! The projector is the real one, in a headless Chromium: it needs Chromium, ffmpeg and
 //! /usr/share/sounds/sf2/TimGM6mb.sf2 (package timgm6mb-soundfont). Every text is made up.
+// it needs unshare and a stand-in browser script
+#![cfg(unix)]
 
 use easypresenter::auth::Auth;
 use easypresenter::hymns::{self, Hymn};
