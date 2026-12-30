@@ -17,6 +17,8 @@ pub const TRANSLATIONS: [&str; 5] = ["AMP", "ESV", "NASB", "LSB", "MBBTAG"];
 pub const LIMIT: usize = 250;
 /// `Passage::end` of a whole chapter.
 const WHOLE: u16 = 999;
+/// No chapter is longer (Psalm 119 has 176); a larger number is a broken page.
+const MAX_VERSE: u16 = 200;
 
 /// A verse joined to the one before it has empty `text`: the words are all
 /// under the first number of the group.
@@ -64,21 +66,23 @@ fn words(el: ElementRef, out: &mut String) {
 }
 
 /// Verse numbers a span class names: `John-3-16` or `John-3-16-John-3-17`.
-fn numbers<'a>(el: ElementRef<'a>, osis: &str, chapter: u16) -> Option<(u16, u16)> {
+fn numbers(el: ElementRef, osis: &str, chapter: u16) -> Result<Option<(u16, u16)>> {
     let mut range: Option<(u16, u16)> = None;
     for class in el.value().classes() {
         let parts: Vec<&str> = class.split('-').collect();
         for part in parts.chunks_exact(3) {
             if part[0] == osis && part[1].parse() == Ok(chapter) {
-                let Ok(n) = part[2].parse::<u16>() else {
+                if part[2].is_empty() || !part[2].bytes().all(|b| b.is_ascii_digit()) {
                     continue;
-                };
+                }
+                let n = part[2].parse().ok().filter(|&n| n <= MAX_VERSE);
+                let n: u16 = n.ok_or("Bible Gateway sent an impossible verse number")?;
                 let (a, b) = range.unwrap_or((n, n));
                 range = Some((a.min(n), b.max(n)));
             }
         }
     }
-    range
+    Ok(range)
 }
 
 pub fn parse_page(html: &str, translation: &str, p: &Passage) -> Result<Vec<Verse>> {
@@ -102,7 +106,7 @@ pub fn parse_page(html: &str, translation: &str, p: &Passage) -> Result<Vec<Vers
         if skip {
             continue;
         }
-        let Some((first, last)) = numbers(span, book.osis, p.chapter) else {
+        let Some((first, last)) = numbers(span, book.osis, p.chapter)? else {
             continue;
         };
         let group = groups.entry(first).or_insert((last, String::new()));
@@ -153,7 +157,8 @@ pub fn parse_page(html: &str, translation: &str, p: &Passage) -> Result<Vec<Vers
     Ok(verses)
 }
 
-/// Verses of `p` from the store, or `NeedsInternet` if any is absent.
+/// Verses of `p` from the store, widened to whole joined groups, or
+/// `NeedsInternet` if any is absent.
 pub fn stored(c: &Connection, translation: &str, p: &Passage, now: i64) -> Result<Found> {
     // shortcut: a whole chapter is as long as in the KJV; a translation with an
     // extra last verse may show without it once that verse is evicted.
@@ -167,13 +172,29 @@ pub fn stored(c: &Connection, translation: &str, p: &Passage, now: i64) -> Resul
     } else {
         p.end
     };
-    let key = params![translation, p.book, p.chapter, p.start, p.end];
+    let head: Option<u16> = c
+        .query_row(
+            "SELECT head FROM saved_verse WHERE translation=?1 AND book=?2
+             AND chapter=?3 AND verse=?4",
+            params![translation, p.book, p.chapter, p.start],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let start = head.unwrap_or(p.start);
+    let last: Option<u16> = c.query_row(
+        "SELECT max(verse) FROM saved_verse WHERE translation=?1 AND book=?2
+         AND chapter=?3 AND head BETWEEN ?4 AND ?5",
+        params![translation, p.book, p.chapter, start, end],
+        |r| r.get(0),
+    )?;
+    let end = last.map_or(end, |last| last.max(end));
+    let range = params![translation, p.book, p.chapter, start, end];
     let verses = c
         .prepare(
             "SELECT verse, text FROM saved_verse WHERE translation=?1 AND book=?2
              AND chapter=?3 AND verse BETWEEN ?4 AND ?5 ORDER BY verse",
         )?
-        .query_map(key, |r| {
+        .query_map(range, |r| {
             Ok(Verse {
                 n: r.get(0)?,
                 text: r.get(1)?,
@@ -181,14 +202,14 @@ pub fn stored(c: &Connection, translation: &str, p: &Passage, now: i64) -> Resul
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let complete = verses.first().is_some_and(|v| !v.text.is_empty())
-        && (p.start..=end).all(|n| verses.iter().any(|v| v.n == n));
+        && (start..=end).all(|n| verses.iter().any(|v| v.n == n));
     if !complete {
         return Ok(Found::NeedsInternet);
     }
     c.execute(
         "UPDATE saved_verse SET used=?6 WHERE translation=?1 AND book=?2
          AND chapter=?3 AND verse BETWEEN ?4 AND ?5",
-        params![translation, p.book, p.chapter, p.start, p.end, now],
+        params![translation, p.book, p.chapter, start, end, now],
     )?;
     Ok(Found::Ready(verses))
 }
@@ -206,6 +227,22 @@ fn check_translation(translation: &str) -> Result<()> {
     }
 }
 
+/// Deletes the whole stored group that holds `verse`, if any.
+fn delete_group(
+    c: &Connection,
+    translation: &str,
+    book: u8,
+    chapter: u16,
+    verse: u16,
+) -> Result<()> {
+    c.execute(
+        "DELETE FROM saved_verse WHERE translation=?1 AND book=?2 AND chapter=?3 AND head IN
+         (SELECT head FROM saved_verse WHERE translation=?1 AND book=?2 AND chapter=?3 AND verse=?4)",
+        params![translation, book, chapter, verse],
+    )?;
+    Ok(())
+}
+
 const PUT: &str = "INSERT OR REPLACE INTO saved_verse
     (translation, book, chapter, verse, head, text, used) VALUES (?1,?2,?3,?4,?5,?6,?7)";
 
@@ -221,7 +258,7 @@ pub fn save(
 ) -> Result<usize> {
     check_translation(translation)?;
     let permitted = is_permitted(c, translation)?;
-    let tx = c.transaction()?;
+    let mut tx = c.transaction()?;
     // joined verses share one text, so they are saved and evicted together
     let groups: Vec<&[Verse]> = verses.chunk_by(|_, next| next.text.is_empty()).collect();
     let mut saved: Vec<(u8, u16, u16)> = Vec::new(); // this call's groups, never evicted
@@ -231,45 +268,38 @@ pub fn save(
         if group[0].text.is_empty() {
             continue;
         }
+        // dropped without `commit`, it brings back everything deleted for this group
+        let point = tx.savepoint()?;
+        for v in group {
+            delete_group(&point, translation, p.book, p.chapter, v.n)?;
+        }
         if !permitted {
-            let mut new = 0;
-            for v in group {
-                let there = tx
-                    .query_row(
-                        "SELECT 1 FROM saved_verse WHERE translation=?1 AND book=?2
-                         AND chapter=?3 AND verse=?4",
-                        params![translation, p.book, p.chapter, v.n],
-                        |_| Ok(()),
-                    )
-                    .optional()?;
-                new += usize::from(there.is_none());
-            }
             // never a complete book: stay at least one verse short of the KJV's
             // shortcut: a translation that omits verses has a shorter book; only
             // matters for a book under 251 verses with omissions, and none is known
             let book_length = count(
-                &tx,
+                &point,
                 "SELECT count(*) FROM verse WHERE translation='KJV' AND book=?1",
                 [p.book],
             )?;
             let in_book = count(
-                &tx,
+                &point,
                 "SELECT count(*) FROM saved_verse WHERE translation=?1 AND book=?2",
                 params![translation, p.book],
             )?;
-            if in_book + new >= book_length {
-                continue;
-            }
-            if !make_room(&tx, translation, new, p, &saved, head, keep)? {
+            if in_book + group.len() >= book_length
+                || !make_room(&point, translation, group.len(), &saved, keep)?
+            {
                 continue;
             }
         }
         for v in group {
-            tx.execute(
+            point.execute(
                 PUT,
                 params![translation, p.book, p.chapter, v.n, head, v.text, now],
             )?;
         }
+        point.commit()?;
         saved.push((p.book, p.chapter, head));
         stored_now += group.len();
     }
@@ -282,9 +312,7 @@ fn make_room(
     c: &Connection,
     translation: &str,
     new: usize,
-    p: &Passage,
     saved: &[(u8, u16, u16)],
-    head: u16,
     keep: &[(String, Passage)],
 ) -> Result<bool> {
     loop {
@@ -315,7 +343,6 @@ fn make_room(
         };
         let victim = oldest.iter().find(|&&(b, ch, h, _)| {
             !saved.contains(&(b, ch, h))
-                && (b, ch, h) != (p.book, p.chapter, head)
                 && !oldest
                     .iter()
                     .any(|&(b2, ch2, h2, v)| (b2, ch2, h2) == (b, ch, h) && kept(b, ch, v))
@@ -362,6 +389,7 @@ pub fn import_permitted(
         params![translation, permission.trim()],
     )?;
     for r in &rows {
+        delete_group(&tx, translation, r.book, r.chapter, r.verse)?;
         tx.execute(
             PUT,
             params![
@@ -626,7 +654,7 @@ mod tests {
             stored(&c, "ESV", &john(16, 18), 2).unwrap(),
             Found::Ready(joined.to_vec())
         );
-        for passage in [john(15, 18), john(16, 19), john(17, 18), john(1, 999)] {
+        for passage in [john(15, 18), john(16, 19), john(1, 999)] {
             assert_eq!(
                 stored(&c, "ESV", &passage, 2).unwrap(),
                 Found::NeedsInternet,
@@ -671,5 +699,149 @@ mod tests {
             .query_row("SELECT permission FROM saved_permission", [], |r| r.get(0))
             .unwrap();
         assert_eq!(note, "letter of 1 May");
+    }
+
+    #[test]
+    fn stored_never_splits_a_joined_group() {
+        let mut c = db();
+        let ps = |s, e| p(19, 119, s, e);
+        let joined = [v(16, "both"), v(17, ""), v(18, "next")];
+        save(&mut c, "ESV", &ps(16, 18), &joined, &[], 1).unwrap();
+        save(&mut c, "ESV", &ps(101, 347), &verses(101, 347), &[], 2).unwrap();
+        for (s, e, want) in [
+            (16, 16, &joined[..2]),
+            (17, 17, &joined[..2]),
+            (17, 18, &joined[..]),
+        ] {
+            assert_eq!(
+                stored(&c, "ESV", &ps(s, e), 3).unwrap(),
+                Found::Ready(want.to_vec()),
+                "{s}-{e}"
+            );
+        }
+        // a range ending inside the group marks all of it used
+        c.execute("UPDATE saved_verse SET used=1 WHERE verse IN (16, 17)", [])
+            .unwrap();
+        stored(&c, "ESV", &ps(16, 16), 4).unwrap();
+        save(&mut c, "ESV", &ps(1, 1), &verses(1, 1), &[], 5).unwrap();
+        assert_eq!(
+            stored(&c, "ESV", &ps(16, 17), 6).unwrap(),
+            Found::Ready(joined[..2].to_vec())
+        );
+    }
+
+    #[test]
+    fn regrouping_holds_the_limit() {
+        let mut c = db();
+        let ps = |s, e| p(19, 119, s, e);
+        save(&mut c, "ESV", &ps(17, 17), &verses(17, 17), &[], 1).unwrap();
+        save(&mut c, "ESV", &ps(101, 349), &verses(101, 349), &[], 2).unwrap();
+        let joined = [v(16, "both"), v(17, "")];
+        assert_eq!(
+            save(&mut c, "ESV", &ps(16, 17), &joined, &[], 3).unwrap(),
+            2
+        );
+        assert_eq!(held(&c, "ESV"), LIMIT);
+    }
+
+    #[test]
+    fn regrouping_leaves_no_stale_placeholder() {
+        let mut c = db();
+        let ps = |s, e| p(19, 119, s, e);
+        let joined = [v(16, "both"), v(17, "")];
+        save(&mut c, "ESV", &ps(16, 17), &joined, &[], 1).unwrap();
+        save(&mut c, "ESV", &ps(16, 16), &verses(16, 16), &[], 2).unwrap();
+        assert_eq!(held(&c, "ESV"), 1);
+        assert_eq!(
+            stored(&c, "ESV", &ps(16, 17), 3).unwrap(),
+            Found::NeedsInternet
+        );
+        // an imported verse replaces the fetched group it was part of
+        save(&mut c, "ESV", &ps(16, 17), &joined, &[], 4).unwrap();
+        let json = r#"[{"book":19,"chapter":119,"verse":16,"text":"invented"}]"#;
+        import_permitted(&mut c, "ESV", json, "letter").unwrap();
+        assert_eq!(held(&c, "ESV"), 1);
+    }
+
+    #[test]
+    fn a_group_that_does_not_fit_evicts_nothing() {
+        let mut c = db();
+        let ps = |s, e| p(19, 119, s, e);
+        let keep = [("ESV".to_string(), ps(101, 349))];
+        save(&mut c, "ESV", &ps(1, 1), &verses(1, 1), &keep, 1).unwrap();
+        save(&mut c, "ESV", &ps(101, 349), &verses(101, 349), &keep, 2).unwrap();
+        let joined = [v(16, "all three"), v(17, ""), v(18, "")];
+        assert_eq!(
+            save(&mut c, "ESV", &ps(16, 18), &joined, &keep, 3).unwrap(),
+            0
+        );
+        assert_eq!(held(&c, "ESV"), LIMIT);
+        assert!(matches!(
+            stored(&c, "ESV", &ps(1, 1), 4).unwrap(),
+            Found::Ready(_)
+        ));
+    }
+
+    #[test]
+    fn random_regrouped_saves_keep_the_rules() {
+        let mut c = db();
+        let mut seed = 2026_u64;
+        let mut random = move |n: u16| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((seed >> 33) % u64::from(n)) as u16
+        };
+        let mut full = 0;
+        for now in 0..1500 {
+            // Jude and John can be completed; Psalm 119 fills the store
+            let (book, chapter, len) =
+                [(65, 1, 25), (43, 3, 36), (43, 4, 54), (19, 119, 400)][usize::from(random(4))];
+            let start = 1 + random(len);
+            let mut passage = Vec::new();
+            let mut n = start;
+            for _ in 0..1 + random(5) {
+                let size = 1 + if random(4) == 0 {
+                    random(40)
+                } else {
+                    random(3)
+                };
+                for i in 0..size {
+                    if n <= len {
+                        passage.push(v(n, if i == 0 { "words" } else { "" }));
+                        n += 1;
+                    }
+                }
+            }
+            let at = p(book, chapter, start, n - 1);
+            let keep = if random(3) == 0 {
+                vec![("ESV".to_string(), p(19, 119, 1, random(300)))]
+            } else {
+                Vec::new()
+            };
+            save(&mut c, "ESV", &at, &passage, &keep, now).unwrap();
+            stored(&c, "ESV", &p(book, chapter, start, start), now).unwrap();
+
+            let total = held(&c, "ESV");
+            assert!(total <= LIMIT, "step {now}: {total}");
+            full += usize::from(total > LIMIT - 10);
+            for (book, length) in [(65, 25), (43, 90)] {
+                let sql = "SELECT count(*) FROM saved_verse WHERE book=?1";
+                assert!(count(&c, sql, [book]).unwrap() < length, "step {now}");
+            }
+            let orphans = "SELECT count(*) FROM saved_verse s WHERE NOT EXISTS
+                (SELECT 1 FROM saved_verse h WHERE h.translation=s.translation AND h.book=s.book
+                 AND h.chapter=s.chapter AND h.verse=s.head AND h.head=s.head AND h.text<>'')";
+            assert_eq!(count(&c, orphans, []).unwrap(), 0, "step {now}");
+        }
+        assert!(full > 100, "the limit was hardly reached: {full}");
+    }
+
+    #[test]
+    fn refuses_impossible_verse_numbers() {
+        let html = include_str!("../tests/samples/passage/joined.html");
+        for bad in ["201", "65535", "99999999"] {
+            let html = html.replace("John-3-17", &format!("John-3-{bad}"));
+            let e = parse_page(&html, "KJV", &p(43, 3, 16, 16)).unwrap_err();
+            assert!(e.to_string().contains("verse number"), "{bad}: {e}");
+        }
     }
 }
