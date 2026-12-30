@@ -58,10 +58,12 @@ Tasks in one wave touch different files, so run them at the same time in separat
 | Wave | Tasks |
 |---|---|
 | A | 1 |
-| B | 2, 4, 6 |
-| C | 3, 5 |
-| D | 7, 8 |
-| E | 9, then 10 |
+| B | 2, 6 |
+| C | 3, 4 |
+| D | 5 |
+| E | 7 |
+| F | 8, 9 |
+| G | 10 |
 
 Task 1 declares every module in `src/lib.rs` with an empty file, so later tasks do not conflict there.
 
@@ -75,7 +77,7 @@ Task 1 declares every module in `src/lib.rs` with an empty file, so later tasks 
 
 **Interfaces:**
 - Produces:
-  - `books::Book { id: u8, osis: &'static str, name: &'static str, tagalog: &'static str, aliases: &'static [&'static str] }`, `books::BOOKS: [Book; 66]`, `books::by_id(u8) -> Option<&'static Book>`, `books::find(&str) -> Option<u8>`
+  - `books::Book { id: u8, osis: &'static str, name: &'static str, tagalog: &'static str, aliases: &'static [&'static str], chapters: u8 }`, `books::BOOKS: [Book; 66]`, `books::by_id(u8) -> Option<&'static Book>`, `books::find(&str) -> Option<u8>`
   - `reference::Passage { book: u8, chapter: u16, start: u16, end: u16 }` (Serialize, Deserialize, Clone, Copy, PartialEq, Debug), `reference::parse(&str) -> Option<Passage>`, `Passage::display(&self, tagalog: bool) -> String`
 
 A passage stays inside one chapter. A whole chapter is `start: 1, end: 999`; the library returns the verses that exist.
@@ -110,7 +112,7 @@ A passage stays inside one chapter. A whole chapter is `start: 1, end: 999`; the
 ```
 
 - [ ] **Step 3: Run** `cargo test books reference`. Expected: FAIL to compile.
-- [ ] **Step 4: Implement.** `find` lowercases, drops spaces and punctuation, turns a leading `i/ii/iii/first/second/third/1st/2nd/3rd` into a digit when a known book follows, tries exact names and aliases, then a unique prefix of at least 3 letters. Add a `chapters: u8` field to `Book` so `John 99` fails. In one-chapter books a lone number is a verse. Tagalog names, in order:
+- [ ] **Step 4: Implement.** `find` lowercases, drops spaces and punctuation, turns a leading `i/ii/iii/first/second/third/1st/2nd/3rd` into a digit when a known book follows, tries exact names and aliases, then a unique prefix of at least 3 letters. A chapter above `Book::chapters` fails, so `John 99` is `None`. In one-chapter books a lone number is a verse. Tagalog names, in order:
 
 ```
 Genesis, Exodo, Levitico, Mga Bilang, Deuteronomio, Josue, Mga Hukom, Ruth, 1 Samuel, 2 Samuel, 1 Mga Hari,
@@ -220,7 +222,7 @@ Wrap every word in double quotes in the FTS query, with inner quotes removed.
 - Test: inside `src/live.rs`
 
 **Interfaces:**
-- Consumes: `Passage`; `Library::verses`, `setting` and `set_setting` (code against Task 2's signatures; merge after it)
+- Consumes: `Passage`; `Library::verses`, `setting` and `set_setting`
 - Produces:
 
 ```rust
@@ -350,7 +352,7 @@ Load the `modern-web-guidance:modern-web-guidance` skill first.
 
 **Files:**
 - Create: `web/control.html`, `web/control.js`
-- Modify: `web/app.css` (control section only, after Task 7 merges)
+- Modify: `web/app.css` (control section only)
 
 **Interfaces:**
 - Consumes: every `/api` route; `onScreen` and `drawScreen` from `web/common.js`
