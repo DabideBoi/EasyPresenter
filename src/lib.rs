@@ -1,3 +1,8 @@
+pub mod words;
+pub mod saved;
+pub mod music;
+pub mod hymns;
+pub mod media;
 pub mod auth;
 pub mod books;
 pub mod import;
