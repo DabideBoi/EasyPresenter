@@ -1,0 +1,603 @@
+//! Hymns: lyrics parsing, storage, search and the one-time HymnSite import.
+
+use crate::Result;
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use scraper::{Html, Selector};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+pub const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS hymns (
+    id INTEGER PRIMARY KEY,
+    number INTEGER,
+    title TEXT NOT NULL,
+    author TEXT NOT NULL,
+    composer TEXT NOT NULL,
+    tune TEXT NOT NULL,
+    meter TEXT NOT NULL,
+    source TEXT NOT NULL,
+    lyrics TEXT NOT NULL,
+    music BLOB,
+    score BLOB
+);";
+
+const SITEMAP: &str = "https://www.hymnsite.com/sitemap.xml";
+const HYMN_PAGES: &str = "https://www.hymnsite.com/baptist/tbh";
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Line {
+    pub text: String,
+    /// Chord at character position.
+    pub chords: Vec<(usize, String)>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Section {
+    /// "1", "2", "Refrain", or empty for a song without numbers.
+    pub label: String,
+    pub lines: Vec<Line>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Hymn {
+    /// 0 = not saved yet.
+    pub id: i64,
+    pub number: Option<u32>,
+    pub title: String,
+    pub author: String,
+    pub composer: String,
+    pub tune: String,
+    pub meter: String,
+    pub source: String,
+    pub lyrics: String,
+    /// Read only: `save` leaves stored music and score alone.
+    pub has_music: bool,
+    pub has_score: bool,
+}
+
+const REFRAIN: &str = "Refrain";
+
+fn line(raw: &str) -> Line {
+    let mut out = Line::default();
+    let mut rest = raw;
+    while let Some((before, after)) = rest.split_once('[') {
+        let Some((chord, tail)) = after.split_once(']') else {
+            break;
+        };
+        out.text.push_str(before);
+        out.chords.push((out.text.chars().count(), chord.into()));
+        rest = tail;
+    }
+    out.text.push_str(rest);
+    out
+}
+
+/// A label at the start of a section, and the text after it.
+fn label(first: &str) -> (&str, &str) {
+    if let Some((head, tail)) = first.split_once(':')
+        && head.eq_ignore_ascii_case(REFRAIN)
+    {
+        return (REFRAIN, tail.trim());
+    }
+    match first.split_once('.') {
+        Some((n, tail)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
+            (n, tail.trim())
+        }
+        _ => ("", first),
+    }
+}
+
+/// The sections in singing order, refrains repeated.
+pub fn sections(lyrics: &str) -> Vec<Section> {
+    let all: Vec<&str> = lyrics.lines().map(str::trim).collect();
+    let blocks: Vec<(&str, Vec<&str>)> = all
+        .split(|l| l.is_empty())
+        .filter(|block| !block.is_empty())
+        .map(|block| {
+            let (name, first) = label(block[0]);
+            let mut lines = block.to_vec();
+            lines[0] = first;
+            lines.retain(|l| !l.is_empty());
+            (name, lines)
+        })
+        .collect();
+    let marker = |l: &str| l.eq_ignore_ascii_case("(Refrain)");
+    let marked = all.iter().any(|l| marker(l));
+    let refrain = blocks
+        .iter()
+        .find(|(name, _)| *name == REFRAIN)
+        .map(|(name, lines)| Section {
+            label: (*name).into(),
+            lines: lines.iter().map(|l| line(l)).collect(),
+        });
+
+    let mut out: Vec<Section> = Vec::new();
+    for (i, (name, lines)) in blocks.iter().enumerate() {
+        if *name == REFRAIN {
+            // Written where it is sung: before the last block, after a stanza with no marker.
+            let in_place = marked
+                && i + 1 < blocks.len()
+                && (i == 0 || !blocks[i - 1].1.iter().any(|l| marker(l)));
+            let only_refrain = blocks.iter().all(|(name, _)| *name == REFRAIN);
+            if in_place || only_refrain {
+                out.extend(refrain.clone());
+            }
+            continue;
+        }
+        let mut section = Section {
+            label: (*name).into(),
+            lines: Vec::new(),
+        };
+        for l in lines {
+            if !marker(l) {
+                section.lines.push(line(l));
+                continue;
+            }
+            if !section.lines.is_empty() {
+                out.push(section.clone());
+                section.lines.clear();
+            }
+            out.extend(refrain.clone());
+        }
+        if !section.lines.is_empty() {
+            out.push(section);
+        }
+        if !marked {
+            out.extend(refrain.clone());
+        }
+    }
+    out
+}
+
+const SELECT: &str = "SELECT id, number, title, author, composer, tune, meter, source, lyrics,
+    music IS NOT NULL, score IS NOT NULL FROM hymns";
+
+fn from_row(row: &Row) -> rusqlite::Result<Hymn> {
+    Ok(Hymn {
+        id: row.get(0)?,
+        number: row.get(1)?,
+        title: row.get(2)?,
+        author: row.get(3)?,
+        composer: row.get(4)?,
+        tune: row.get(5)?,
+        meter: row.get(6)?,
+        source: row.get(7)?,
+        lyrics: row.get(8)?,
+        has_music: row.get(9)?,
+        has_score: row.get(10)?,
+    })
+}
+
+pub fn get(db: &Connection, id: i64) -> Result<Option<Hymn>> {
+    let sql = format!("{SELECT} WHERE id = ?1");
+    Ok(db.query_row(&sql, [id], from_row).optional()?)
+}
+
+pub fn save(db: &Connection, h: &Hymn) -> Result<i64> {
+    let values = params![
+        h.number, h.title, h.author, h.composer, h.tune, h.meter, h.source, h.lyrics
+    ];
+    if h.id == 0 {
+        db.execute(
+            "INSERT INTO hymns (number, title, author, composer, tune, meter, source, lyrics)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            values,
+        )?;
+        return Ok(db.last_insert_rowid());
+    }
+    let changed = db.execute(
+        &format!(
+            "UPDATE hymns SET number = ?1, title = ?2, author = ?3, composer = ?4, tune = ?5,
+             meter = ?6, source = ?7, lyrics = ?8 WHERE id = {}",
+            h.id
+        ),
+        values,
+    )?;
+    if changed == 0 {
+        return Err("that hymn no longer exists".into());
+    }
+    Ok(h.id)
+}
+
+pub fn delete(db: &Connection, id: i64) -> Result<()> {
+    db.execute("DELETE FROM hymns WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+/// Lowercase words between single spaces: no chords, punctuation or apostrophes.
+fn words(text: &str) -> String {
+    let plain: String = text.lines().map(|l| line(l).text + "\n").collect();
+    let plain = plain.to_lowercase().replace(['\'', '’'], "");
+    let mut out = String::new();
+    for word in plain.split(|c: char| !c.is_alphanumeric()) {
+        if !word.is_empty() {
+            out.push(' ');
+            out.push_str(word);
+        }
+    }
+    out
+}
+
+/// Number first, then title, then lyrics.
+pub fn find(db: &Connection, query: &str, limit: usize) -> Result<Vec<Hymn>> {
+    let wanted = words(query);
+    if wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let number: Option<u32> = query.trim().parse().ok();
+    // shortcut: reads every hymn on each search, use an FTS5 table past a few thousand songs
+    let mut statement = db.prepare(&format!("{SELECT} ORDER BY number, title"))?;
+    let mut hits = Vec::new();
+    for hymn in statement.query_map([], from_row)? {
+        let hymn = hymn?;
+        let rank = if number.is_some() && hymn.number == number {
+            0
+        } else if words(&hymn.title).contains(&wanted) {
+            1
+        } else if number.is_none() && words(&hymn.lyrics).contains(&wanted) {
+            // a number would match every stanza label
+            2
+        } else {
+            continue;
+        };
+        hits.push((rank, hymn));
+    }
+    hits.sort_by_key(|(rank, _)| *rank);
+    Ok(hits.into_iter().take(limit).map(|(_, h)| h).collect())
+}
+
+fn blob(db: &Connection, sql: &str, id: i64) -> Result<Option<Vec<u8>>> {
+    Ok(db.query_row(sql, [id], |r| r.get(0)).optional()?.flatten())
+}
+
+pub fn music(db: &Connection, id: i64) -> Result<Option<Vec<u8>>> {
+    blob(db, "SELECT music FROM hymns WHERE id = ?1", id)
+}
+
+pub fn score(db: &Connection, id: i64) -> Result<Option<Vec<u8>>> {
+    blob(db, "SELECT score FROM hymns WHERE id = ?1", id)
+}
+
+/// UTF-8, else Windows-1252.
+fn decode(bytes: &[u8]) -> String {
+    const HIGH: &str = "€\u{81}‚ƒ„…†‡ˆ‰Š‹Œ\u{8d}Ž\u{8f}\u{90}‘’“”•–—˜™š›œ\u{9d}žŸ";
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => text.into(),
+        Err(_) => bytes
+            .iter()
+            .map(|&b| match b {
+                0x80..=0x9f => HIGH.chars().nth(usize::from(b - 0x80)).unwrap_or('?'),
+                _ => char::from(b),
+            })
+            .collect::<String>(),
+    };
+    text.trim_start_matches('\u{feff}').into()
+}
+
+/// The site's tab-indented text as the lyrics format.
+fn tidy(text: &str) -> String {
+    let lines: Vec<String> = text.lines().map(|l| l.trim().replace('\t', " ")).collect();
+    lines.join("\n").trim().into()
+}
+
+/// A hymn page's details, and its links to the text, music and score.
+fn page(url: &str, html: &str) -> Result<(Hymn, String, Option<String>, Option<String>)> {
+    let document = Html::parse_document(html);
+    let select = |css| Selector::parse(css).expect("valid selector");
+    let title: String = document
+        .select(&select("h1"))
+        .next()
+        .ok_or("no title on the page")?
+        .text()
+        .collect();
+    let field = |name: &str| -> String {
+        document
+            .select(&select("b"))
+            .find(|b| b.text().collect::<String>().trim() == name)
+            .and_then(|b| b.next_sibling()?.value().as_text().map(|t| t.trim().into()))
+            .unwrap_or_default()
+    };
+    let base = &url[..url.rfind('/').map_or(0, |i| i + 1)];
+    // Only links into the site's own folders are followed.
+    let link = |folder: &str, end: &str| -> Option<String> {
+        document
+            .select(&select("a[href]"))
+            .filter_map(|a| a.value().attr("href"))
+            .find(|href| {
+                href.starts_with(folder)
+                    && href.ends_with(end)
+                    && !["-01.mid", "-12.mid", "-20.mid"]
+                        .iter()
+                        .any(|other| href.ends_with(other))
+            })
+            .map(|href| format!("{base}{href}"))
+    };
+    let number = url
+        .strip_prefix(HYMN_PAGES)
+        .and_then(|rest| rest.get(..3)?.parse().ok());
+    let hymn = Hymn {
+        number,
+        title: title.trim().into(),
+        author: field("Text:"),
+        composer: field("Music:"),
+        tune: field("Tune:"),
+        meter: field("Meter:"),
+        source: url.into(),
+        ..Hymn::default()
+    };
+    let text = link("lyrics/", ".txt").ok_or("no text file on the page")?;
+    Ok((hymn, text, link("midi/", ".mid"), link("pdf/", ".pdf")))
+}
+
+fn lock(db: &Mutex<Connection>) -> MutexGuard<'_, Connection> {
+    db.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Fetches one hymn completely, then stores it in a single statement.
+fn import_one(
+    db: &Mutex<Connection>,
+    get: &dyn Fn(&str) -> Result<Vec<u8>>,
+    url: &str,
+) -> Result<()> {
+    let (mut hymn, text, midi, pdf) = page(url, &decode(&get(url)?))?;
+    let text = decode(&get(&text)?);
+    if text.trim_start().starts_with('<') {
+        return Err("the text file is a web page".into());
+    }
+    hymn.lyrics = tidy(&text);
+    if hymn.lyrics.is_empty() {
+        return Err("the text file is empty".into());
+    }
+    let file = |link: Option<String>, magic: &[u8]| -> Result<Option<Vec<u8>>> {
+        let Some(link) = link else { return Ok(None) };
+        let bytes = get(&link)?;
+        if !bytes.starts_with(magic) {
+            return Err(format!("{link} is not the expected kind of file").into());
+        }
+        Ok(Some(bytes))
+    };
+    let music = file(midi, b"MThd")?;
+    let score = file(pdf, b"%PDF")?;
+
+    let mut db = lock(db);
+    let all = db.transaction()?;
+    let id = save(&all, &hymn)?;
+    all.execute(
+        "UPDATE hymns SET music = ?1, score = ?2 WHERE id = ?3",
+        params![music, score, id],
+    )?;
+    all.commit()?;
+    Ok(())
+}
+
+/// Imports the Baptist Hymnal hymns that are not stored yet and returns how many it added.
+/// `progress` gets (tried, missing); the difference between missing and the result failed.
+pub fn import(
+    db: &Mutex<Connection>,
+    fetch: &dyn Fn(&str) -> Result<Vec<u8>>,
+    pause: Duration,
+    progress: &dyn Fn(usize, usize),
+) -> Result<usize> {
+    let sitemap = decode(&fetch(SITEMAP)?);
+    let urls: Vec<&str> = sitemap
+        .split("<loc>")
+        .filter_map(|part| Some(part.split_once("</loc>")?.0.trim()))
+        .filter(|url| {
+            url.strip_prefix(HYMN_PAGES).is_some_and(|rest| {
+                rest.ends_with(".shtml") && rest.starts_with(|c: char| c.is_ascii_digit())
+            })
+        })
+        .collect();
+    if urls.is_empty() {
+        return Err("no hymns found in the HymnSite sitemap".into());
+    }
+    let mut missing = Vec::new();
+    {
+        let db = lock(db);
+        let mut stored = db.prepare("SELECT 1 FROM hymns WHERE source = ?1")?;
+        for url in urls {
+            if !stored.exists([url])? {
+                missing.push(url);
+            }
+        }
+    }
+    let get = |url: &str| {
+        std::thread::sleep(pause);
+        fetch(url)
+    };
+    let mut added = 0;
+    for (tried, url) in missing.iter().enumerate() {
+        match import_one(db, &get, url) {
+            Ok(()) => added += 1,
+            Err(e) => eprintln!("hymn not imported: {url}: {e}"),
+        }
+        progress(tried + 1, missing.len());
+    }
+    Ok(added)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    const RIVER: &[u8] = include_bytes!("../tests/samples/hymns/river.txt");
+    const JOYFUL: &str = include_str!("../tests/samples/hymns/joyful.txt");
+    const PAGE: &str = include_str!("../tests/samples/hymns/page.html");
+
+    fn db() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        db
+    }
+
+    fn hymn(number: u32, title: &str, lyrics: &str) -> Hymn {
+        Hymn {
+            number: Some(number),
+            title: title.into(),
+            lyrics: lyrics.into(),
+            ..Hymn::default()
+        }
+    }
+
+    fn labels(sections: &[Section]) -> Vec<&str> {
+        sections.iter().map(|s| s.label.as_str()).collect()
+    }
+
+    #[test]
+    fn refrain_is_placed_at_each_marker() {
+        let s = sections(&decode(RIVER));
+        assert_eq!(labels(&s), ["1", "Refrain", "2", "Refrain"]);
+        assert_eq!(s[0].lines[0].text, "Shall we gather at the river,");
+        assert_eq!(s[0].lines.len(), 2);
+        assert_eq!(s[1].lines[0].text, "Yes, we’ll gather at the river,");
+        assert_eq!(s[1], s[3]);
+    }
+
+    #[test]
+    fn unmarked_refrain_follows_every_stanza() {
+        let s = sections("1. one\n\nRefrain:\nsing\n\n2. two");
+        assert_eq!(labels(&s), ["1", "Refrain", "2", "Refrain"]);
+    }
+
+    #[test]
+    fn refrain_written_after_the_first_stanza_is_sung_there() {
+        let s = sections("1. one\n\nRefrain:\nsing\n\n2. two\n(Refrain)\n\n3. three");
+        assert_eq!(labels(&s), ["1", "Refrain", "2", "Refrain", "3"]);
+    }
+
+    #[test]
+    fn chords_keep_their_character_position() {
+        let s = sections("[G]Amazing [C]grace, [oh\nñ[D7]o");
+        assert_eq!(s[0].lines[0].text, "Amazing grace, [oh");
+        assert_eq!(s[0].lines[0].chords, [(0, "G".into()), (8, "C".into())]);
+        assert_eq!(s[0].lines[1].chords, [(1, "D7".into())]);
+    }
+
+    #[test]
+    fn song_without_numbers_gives_plain_sections() {
+        let s = sections("\n one\ntwo\n\n\nthree\n");
+        assert_eq!(labels(&s), ["", ""]);
+        assert_eq!(s[0].lines.len(), 2);
+    }
+
+    #[test]
+    fn save_get_and_delete() {
+        let db = db();
+        let mut h = hymn(7, "Old", "la");
+        h.id = save(&db, &h).unwrap();
+        h.title = "New".into();
+        assert_eq!(save(&db, &h).unwrap(), h.id);
+        assert_eq!(get(&db, h.id).unwrap().unwrap(), h);
+        assert_eq!(music(&db, h.id).unwrap(), None);
+        delete(&db, h.id).unwrap();
+        assert_eq!(get(&db, h.id).unwrap(), None);
+        assert!(save(&db, &h).is_err());
+    }
+
+    #[test]
+    fn find_by_number_title_and_lyrics() {
+        let db = db();
+        save(&db, &hymn(518, "Shall We Gather", &decode(RIVER))).unwrap();
+        save(&db, &hymn(7, "Joyful Joyful We Adore Thee", JOYFUL)).unwrap();
+        save(&db, &hymn(9, "Chorded", "A[G]maz[C]ing grace joyful")).unwrap();
+        let numbers = |q: &str| -> Vec<u32> {
+            find(&db, q, 10)
+                .unwrap()
+                .iter()
+                .filter_map(|h| h.number)
+                .collect()
+        };
+        assert_eq!(numbers("7"), [7]);
+        assert_eq!(numbers("1"), [0u32; 0]);
+        assert_eq!(numbers("joyful"), [7, 9]); // title before lyrics
+        assert_eq!(numbers("God of glory Lord of"), [7]);
+        assert_eq!(numbers("heavn reflect"), [7]);
+        assert_eq!(numbers("amazing"), [9]);
+        assert_eq!(numbers("\"*"), [0u32; 0]);
+        assert_eq!(find(&db, "joyful", 1).unwrap().len(), 1);
+    }
+
+    const BASE: &str = "https://www.hymnsite.com/baptist/";
+
+    /// A fake site: hymn 7 has no music links, 518 has both, 600's text fails.
+    fn site(url: &str) -> Result<Vec<u8>> {
+        if url == SITEMAP {
+            let locs: String = ["", "tbh007-a.shtml", "tbh518-river.shtml", "tbh600-b.shtml"]
+                .iter()
+                .map(|p| format!("<url><loc>{BASE}{p}</loc></url>"))
+                .collect();
+            return Ok(locs.into_bytes());
+        }
+        Ok(match url.strip_prefix(BASE).ok_or("off site")? {
+            "tbh518-river.shtml" => PAGE.into(),
+            "lyrics/tbh518-river.txt" => RIVER.into(),
+            "midi/tbh518-river.mid" => b"MThd-plain".to_vec(),
+            "pdf/tbh518-river.pdf" => b"%PDF-score".to_vec(),
+            "tbh007-a.shtml" => b"<h1>Joyful</h1><a href=lyrics/a.txt>t</a>".to_vec(),
+            "lyrics/a.txt" => JOYFUL.into(),
+            "tbh600-b.shtml" => b"<h1>Broken</h1><a href=lyrics/b.txt>t</a>".to_vec(),
+            _ => return Err("404".into()),
+        })
+    }
+
+    #[test]
+    fn import_stores_what_it_can_and_resumes() {
+        let db = Mutex::new(db());
+        let asked = RefCell::new(Vec::new());
+        let seen = RefCell::new(Vec::new());
+        let fetch = |url: &str| {
+            assert!(db.try_lock().is_ok(), "lock held while fetching");
+            asked.borrow_mut().push(url.to_string());
+            site(url)
+        };
+        let progress = |done, total| seen.borrow_mut().push((done, total));
+
+        assert_eq!(import(&db, &fetch, Duration::ZERO, &progress).unwrap(), 2);
+        assert_eq!(*seen.borrow(), [(1, 3), (2, 3), (3, 3)]);
+        {
+            let db = db.lock().unwrap();
+            let river = &find(&db, "518", 1).unwrap()[0];
+            assert_eq!(river.title, "Shall We Gather at the River");
+            assert_eq!(river.author, "Robert Lowry");
+            assert_eq!(river.composer, "Robert Lowry");
+            assert_eq!(river.tune, "HANSON PLACE");
+            assert_eq!(river.meter, "8.7.8.7 with Refrain");
+            assert_eq!(river.source, format!("{BASE}tbh518-river.shtml"));
+            assert!(
+                river
+                    .lyrics
+                    .starts_with("1. Shall we gather at the river,\nWhere")
+            );
+            assert!(river.has_music && river.has_score);
+            assert_eq!(music(&db, river.id).unwrap().unwrap(), b"MThd-plain");
+            assert_eq!(score(&db, river.id).unwrap().unwrap(), b"%PDF-score");
+            let joyful = &find(&db, "7", 1).unwrap()[0];
+            assert!(!joyful.has_music && !joyful.has_score);
+        }
+
+        asked.borrow_mut().clear();
+        assert_eq!(import(&db, &fetch, Duration::ZERO, &progress).unwrap(), 0);
+        assert_eq!(
+            *asked.borrow(),
+            [
+                SITEMAP.to_string(),
+                format!("{BASE}tbh600-b.shtml"),
+                format!("{BASE}lyrics/b.txt")
+            ]
+        );
+    }
+
+    #[test]
+    fn import_rejects_an_error_page_in_place_of_a_file() {
+        let db = Mutex::new(db());
+        let fetch = |url: &str| {
+            if url.ends_with(".mid") {
+                Ok(b"<html>busy</html>".to_vec())
+            } else {
+                site(url)
+            }
+        };
+        assert_eq!(import(&db, &fetch, Duration::ZERO, &|_, _| {}).unwrap(), 1);
+        assert!(find(&db.lock().unwrap(), "518", 1).unwrap().is_empty());
+    }
+}
