@@ -107,7 +107,7 @@ pub fn search(library: &Library, query: &str, limit: usize) -> Result<Vec<Hit>> 
         if all.len() > 1 {
             let mut exact = db.prepare_cached(
                 "SELECT book, chapter, verse FROM verse_fts
-                 WHERE verse_fts MATCH ?1 AND translation IN ('KJV', 'ADB1905') LIMIT 200",
+                 WHERE verse_fts MATCH ?1 AND translation IN ('KJV', 'ADB1905')",
             )?;
             let found = exact
                 .query_map([format!("\"{phrase}\"")], key)?
@@ -181,7 +181,7 @@ pub fn search(library: &Library, query: &str, limit: usize) -> Result<Vec<Hit>> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::import::{ensure_topics, import_topics};
+    use crate::import::import_topics;
 
     fn library(tsv: &str) -> (tempfile::TempDir, Library) {
         let dir = tempfile::tempdir().unwrap();
@@ -263,11 +263,26 @@ mod tests {
     }
 
     #[test]
-    fn topics_are_downloaded_only_when_missing() {
-        let nowhere = "http://127.0.0.1:1";
+    fn every_verse_with_the_phrase_gets_the_bonus() {
         let (_dir, lib) = library("");
-        assert!(ensure_topics(&lib, nowhere, |_| {}).is_err());
-        import_topics(&lib, "Topic\tOSIS\tScore\nlaw\tExod.20.1\t8\n").unwrap();
-        ensure_topics(&lib, nowhere, |m| panic!("{m}")).unwrap();
+        let verses: Vec<String> = (1..=201)
+            .map(|v| format!(r#"{{"verse":{v},"text":"thus saith the lord"}}"#))
+            .collect();
+        let bible = |book: &str, verses: &str| {
+            format!(
+                r#"{{"books":[{{"name":"{book}","chapters":[{{"chapter":1,"verses":[{verses}]}}]}}]}}"#
+            )
+        };
+        crate::import::import_bible(&lib, "KJV", &bible("Genesis", &verses.join(","))).unwrap();
+        crate::import::import_bible(&lib, "ADB1905", &bible("John", &verses[0])).unwrap();
+        let hits = search(&lib, "thus saith the lord", 1000).unwrap();
+        assert_eq!(hits.len(), 202);
+        for place in [(1, 1, 201), (43, 1, 1)] {
+            let hit = hits
+                .iter()
+                .find(|h| (h.book, h.chapter, h.verse) == place)
+                .unwrap();
+            assert!(hit.score >= PHRASE_BONUS, "{hit:?}");
+        }
     }
 }

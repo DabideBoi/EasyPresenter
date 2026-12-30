@@ -113,8 +113,19 @@ pub fn ensure_library(library: &Library, minimum: usize, progress: impl Fn(&str)
     let base = format!(
         "https://raw.githubusercontent.com/scrollmapper/bible_databases/{COMMIT}/formats/json"
     );
-    ensure_from(library, &base, minimum, &progress)?;
-    ensure_topics(library, TOPICS, progress)
+    ensure_all(library, &base, TOPICS, minimum, progress)
+}
+
+fn ensure_all(
+    library: &Library,
+    base: &str,
+    topics: &str,
+    minimum: usize,
+    progress: impl Fn(&str),
+) -> Result<()> {
+    ensure_from(library, base, minimum, &progress)?;
+    ensure_topics(library, topics, progress);
+    Ok(())
 }
 
 fn ensure_from(
@@ -137,22 +148,47 @@ fn ensure_from(
 
 const TOPICS: &str = "https://a.openbible.info/data/topic-scores.zip";
 
-/// Downloads the search topics when there are none.
-pub(crate) fn ensure_topics(library: &Library, url: &str, progress: impl Fn(&str)) -> Result<()> {
+/// Downloads the search topics when there are none. Search works without them, so a failure
+/// is only reported and the next start tries again.
+fn ensure_topics(library: &Library, url: &str, progress: impl Fn(&str)) {
+    if let Err(error) = load_topics(library, url, &progress) {
+        progress(&format!(
+            "The search topics could not be loaded ({error}). Phrase search will work by \
+             wording only, and the download will be tried again at the next start."
+        ));
+    }
+}
+
+fn load_topics(library: &Library, url: &str, progress: impl Fn(&str)) -> Result<()> {
     let present: bool = library
         .with(|db| Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM topic)", [], |r| r.get(0))?))?;
     if present {
         return Ok(());
     }
     progress("Downloading the search topics...");
-    let zipped = fetch(url).map_err(|_| OFFLINE)?;
-    let mut tsv = String::new();
-    zip::ZipArchive::new(Cursor::new(zipped))?
-        .by_index(0)?
-        .take(64 * 1024 * 1024)
-        .read_to_string(&mut tsv)?;
-    import_topics(library, &tsv)?;
+    let zipped = fetch(url).map_err(|_| "the download failed")?;
+    import_topics(library, &unzip(zipped, MAX_TOPICS)?)?;
     Ok(())
+}
+
+const MAX_TOPICS: u64 = 64 * 1024 * 1024;
+
+/// The text of the one file in the zip.
+fn unzip(zipped: Vec<u8>, cap: u64) -> Result<String> {
+    const BAD: &str = "the file is not a usable zip file";
+    let mut archive = zip::ZipArchive::new(Cursor::new(zipped)).map_err(|_| BAD)?;
+    let mut tsv = Vec::new();
+    // one byte past the cap shows that there is more
+    archive
+        .by_index(0)
+        .map_err(|_| BAD)?
+        .take(cap + 1)
+        .read_to_end(&mut tsv)
+        .map_err(|_| BAD)?;
+    if tsv.len() as u64 > cap {
+        return Err("the search topics file is too large".into());
+    }
+    Ok(String::from_utf8(tsv).map_err(|_| BAD)?)
 }
 
 /// Replaces the topics with OpenBible.info's `Topic<TAB>OSIS<TAB>Score` lines; returns how many
@@ -358,5 +394,85 @@ mod tests {
             assert_eq!(error.to_string(), OFFLINE);
             assert_eq!(lib.verse_count("KJV").unwrap(), 0);
         }
+    }
+
+    fn zipped(text: &str) -> Vec<u8> {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file("topic-scores.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(text.as_bytes()).unwrap();
+        zip.finish().unwrap().into_inner()
+    }
+
+    /// Answers one request with this status and body.
+    fn answer_once(status: &'static str, body: Vec<u8>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&body);
+        });
+        url
+    }
+
+    #[test]
+    fn a_failed_topic_download_does_not_stop_the_start() {
+        let (_dir, lib) = library();
+        import_bible(&lib, "KJV", JSON).unwrap();
+        import_bible(&lib, "ADB1905", JSON).unwrap();
+        let messages = std::cell::RefCell::new(Vec::new());
+        let start = |url: &str| {
+            messages.borrow_mut().clear();
+            ensure_all(&lib, "http://127.0.0.1:1", url, 2, |m| {
+                messages.borrow_mut().push(m.to_string())
+            })
+        };
+        for (url, reason) in [
+            (
+                answer_once("500 Internal Server Error", Vec::new()),
+                "the download failed",
+            ),
+            (
+                answer_once("200 OK", b"<html>blocked</html>".to_vec()),
+                "not a usable zip file",
+            ),
+            (
+                answer_once("200 OK", zipped("<html>")),
+                "the search topics are empty",
+            ),
+        ] {
+            start(&url).unwrap();
+            let last = messages.borrow().last().unwrap().clone();
+            assert!(last.contains(reason), "{last}");
+            assert!(last.contains("by wording only"), "{last}");
+            assert!(last.contains("tried again at the next start"), "{last}");
+        }
+        let good = zipped("Topic\tOSIS\tScore\nlaw\tExod.20.1\t8\n");
+        start(&answer_once("200 OK", good)).unwrap();
+        assert_eq!(*messages.borrow(), ["Downloading the search topics..."]);
+        // stored now, so the next start asks for nothing
+        start("http://127.0.0.1:1").unwrap();
+        assert!(messages.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_failed_bible_download_still_stops_the_start() {
+        let (_dir, lib) = library();
+        let nowhere = "http://127.0.0.1:1";
+        let error = ensure_all(&lib, nowhere, nowhere, 2, |_| {}).unwrap_err();
+        assert_eq!(error.to_string(), OFFLINE);
+    }
+
+    #[test]
+    fn an_oversized_topic_file_is_refused_not_cut() {
+        assert_eq!(unzip(zipped("12345678"), 8).unwrap(), "12345678");
+        let error = unzip(zipped("123456789"), 8).unwrap_err();
+        assert_eq!(error.to_string(), "the search topics file is too large");
     }
 }

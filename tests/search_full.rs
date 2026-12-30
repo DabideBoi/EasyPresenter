@@ -78,6 +78,8 @@ fn finds_the_spec_phrases() {
         slowest = slowest.max((time, query));
     }
     let (tagalog, _) = rank(&lib, "pagsinta ng Dios sa sanglibutan", "John 3:16");
+    let (_, common) = rank(&lib, "the lord", "");
+    println!("the lord: {common:.1?}");
     let first = ranks.iter().filter(|&&r| r == 1).count();
     println!("first: {first}/22, Tagalog: {tagalog}, slowest: {slowest:.1?}");
 
