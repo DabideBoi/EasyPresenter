@@ -128,6 +128,7 @@ mod tests {
             ("Jude 3 - 5", p(65, 1, 3, 5)),
             ("1 Mga Taga-Corinto 13:4", p(46, 13, 4, 4)),
             ("Taga Roma 8 28", p(45, 8, 28, 28)),
+            ("Taga Efeso 2:8", p(49, 2, 8, 8)),
             ("i sam 17", p(9, 17, 1, 999)),
         ] {
             assert_eq!(parse(s), want, "{s}");
