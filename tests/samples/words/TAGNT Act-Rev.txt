@@ -1,0 +1,9 @@
+Credit: sample lines from STEPBible-Data (www.STEPBible.org, Tyndale House Cambridge), CC BY 4.0. https://github.com/STEPBible/STEPBible-Data
+Act.2.11[2.10]#01=NKO	Ἰουδαῖοί (Ioudaioi)	Jews	G2453=N-NPM-PG	Ἰουδαῖος=Jewish 	NA28+NA27+Tyn+SBL+WH+Treg+TR+Byz			judíos	Jewish»Jews@2Ki.25.25	#01	G2453	G2449				
+Act.2.11[2.10]#02=NKO	τε (te)	both	G5037=CONJ	τε=and/both	NA28+NA27+Tyn+SBL+WH+Treg+TR+Byz			y	both	#02	G5037					
+Act.2.11[2.10]#03=NKO	καὶ (kai)	and	G2532=CONJ	καί=and	NA28+NA27+Tyn+SBL+WH+Treg+TR+Byz			también	and	#03	G2532_A					
+Act.2.11[2.10]#04=NKO	προσήλυτοι, (prosēlutoi)	converts,	G4339=N-NPM	προσήλυτος=proselyte	NA28+NA27+Tyn+SBL+WH+Treg+TR+Byz			prosélitos	proselyte	#04	G4339					
+Act.2.11#05=NKO	Κρῆτες (Krētes)	[11] Cretans	G2912=N-NPM-LG	Κρής=Cretan	NA28+NA27+Tyn+SBL+WH+Treg+TR+Byz			cretenses	Caphtor»Caphtor|Crete@Deu.2.23	#05	G2912					
+1Jn.5.7#05=NKO	μαρτυροῦντες, (marturountes)	bearing testimony:	G3140=V-PAP-NPM	μαρτυρέω=to testify	NA28+NA27+Tyn+SBL+WH+Treg+TR+Byz			estando dando testimonio	to testify	#05	G3140					
+1Jn.5.7#06=K	ἕν (hen)	in	G1722=PREP	ἐν=in/on/among	TR			en	in	#06	G1722		^ 			
+1Jn.5.7#10=K	πατήρ (patēr)	Father	G3962=N-NSM-T	πατήρ=father	TR			padre	father	#10	G3962		^ 			

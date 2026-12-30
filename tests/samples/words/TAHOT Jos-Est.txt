@@ -1,0 +1,6 @@
+Credit: sample lines from STEPBible-Data (www.STEPBible.org, Tyndale House Cambridge), CC BY 4.0. https://github.com/STEPBible/STEPBible-Data
+Jos.1.1#01=L	וַ/יְהִ֗י	va/y.Hi	and/ it was	H9001/{H1961}	Hc/Vqw3ms			H1961			H9001=ו=&/{H1961=הָיָה=to be}					
+Jos.1.1#02=L	אַחֲרֵ֛י	'a.cha.Rei	after	{H0310A}	HAcmpc			H0310A			{H0310A=אַחַר=after}					
+Jos.1.1#03=L	מ֥וֹת	Mot	[the] death of	{H4194}	HNcmsc			H4194			{H4194=מָ֫וֶת=death}					
+Jos.1.1#04=L	מֹשֶׁ֖ה	mo.Sheh	Moses	{H4872}	HNpm			H4872_A			{H4872=מֹשֶׁה=Moses»Moses@Exo.2.10-Rev}					
+Jos.1.1#05=L	עֶ֣בֶד	'E.ved	[the] servant of	{H5650}	HNcmsc			H5650			{H5650=עֶ֫בֶד=servant;_slave}					
