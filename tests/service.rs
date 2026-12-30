@@ -189,7 +189,7 @@ fn fill(data: &Path) {
 
     let lib = std::sync::Arc::new(lib);
     Auth::new(lib.clone())
-        .setup([127, 0, 0, 1].into(), "1234")
+        .setup([127, 0, 0, 1].into(), "123456")
         .ok()
         .unwrap();
     let hymn = Hymn {
@@ -336,7 +336,7 @@ fn a_service_without_internet() {
         );
     }
 
-    let (_, cookie) = program.post("/api/login", "", json!({"pin": "1234"}));
+    let (_, cookie) = program.post("/api/login", "", json!({"pin": "123456"}));
 
     let found = program.read("/api/search?q=God%20loves%20the%20world", &cookie);
     assert_eq!(found[0]["title"], "John 3:16", "{found}");

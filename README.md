@@ -29,7 +29,7 @@ If the computer sees only one screen (also when several screens are fed by one s
 
 1. A browser opens on the church computer. If it does not, type the address after "First choose the PIN" into a browser there.
 2. The browser may cover the program's window. Press **Alt+Tab** until you see it, copy down the two addresses, then press **Alt+Tab** back to the browser.
-3. Choose a PIN of 4 to 8 digits. This works only on the church computer, not from a phone.
+3. Choose a PIN of 6 to 8 digits (a shorter PIN chosen earlier keeps working). This works only on the church computer, not from a phone. After many wrong tries from any phones, new sign-ins have to wait up to 10 minutes, except on the church computer.
 4. The projector window opens. On your phone, open the Control page address and type the PIN.
 5. Save that page to the phone's home screen or bookmarks.
 6. If the projector is on the wrong screen, pick the right one under **Settings** on the control page. The program remembers it.
@@ -61,12 +61,13 @@ Musicians open the same address with `musicians` added at the end, and see the w
 
 ## Hymns
 
-**Import them once.** Under **Settings** press **Import hymns**. It brings in the Baptist Hymnal hymns from HymnSite, and the sounds for the music (32 MB). This needs internet and takes an hour or more, because HymnSite is asked for one file at a time. You may close the page meanwhile. You can stop it and continue later.
+**Import them once.** Under **Settings** press **Import hymns**. It brings in the Baptist Hymnal hymns from HymnSite, and the sounds for the music (32 MB). This needs internet and takes an hour or more, because HymnSite is asked for one file at a time. You may close the page meanwhile. You can stop it and continue later. Do not start it during a service: **BLANK** may answer late while the library is being copied.
 
 - **Find a hymn:** choose **Hymns** and type words from its title. To search the words of the hymns too, press **Lyrics**. Two hymns with the same title are told apart by the name of their tune.
 - **Show it:** tap it, then **Show on projector**. **NEXT** and **BACK** move through the stanzas and the refrain. You move the words yourself; they do not follow the music.
 - **Music:** hymns that have music get buttons below BACK and NEXT. Choose the number of verses and piano or organ, then **Play**. Nothing plays before that. The sound comes from the church computer, and the line above the buttons says whether it is really playing. **BLANK**, **NEXT** and **BACK** leave it running; showing something else stops it. Try how loud it is before a service.
 - **Your own songs:** **+ New song** (with **Hymns** chosen), or **Edit song** under a preview. Leave a blank line between stanzas, start each with `1.` `2.` `3.`, and start the refrain with `Refrain:`. Chords go in square brackets: `[G]Amazing [C]grace`.
+- **Changed on two phones:** if the song was changed on another phone meanwhile, saving is refused and your words stay in the editor.
 - **Deleting:** an imported hymn that you delete comes back at the next import.
 
 ## Other translations
@@ -75,7 +76,7 @@ AMP, ESV, NASB, LSB and MBBTAG are copyrighted and **are not included**. A passa
 
 **At most 250 verses of each translation are saved, and never a whole book**, because the publishers allow only limited quotation without written permission. When the 250 are full, the verses used longest ago make room. Some modern editions leave out a few verses, such as John 5:4: the rest of the passage is shown, and the control page says which verse is left out.
 
-If a publisher permits your church to keep a full copy, import it under **Settings**, **Saved translations**, and write down who gave the permission. The file is a JSON list like `[{"book": 43, "chapter": 3, "verse": 16, "text": "..."}]`, with books numbered 1 to 66.
+If a publisher permits your church to keep a full copy, import it under **Settings**, **Saved translations**, and write down who gave the permission. The file is a JSON list like `[{"book": 43, "chapter": 3, "verse": 16, "text": "..."}]`, with books numbered 1 to 66. Do not import a copy during a service: **BLANK** may answer late while the library is being copied.
 
 ## Greek and Hebrew
 
@@ -122,6 +123,7 @@ These two need internet. Under **Add media**, press **Canva** or **YouTube**, pa
 Everything is kept in `~/.local/share/easypresenter` (Ubuntu) or `%LOCALAPPDATA%\EasyPresenter` (Windows).
 
 - The `backups` folder inside holds up to seven daily copies of the library (your settings, Bibles and hymns), made when the program starts, and one from before the last hymn import (`library-before-import.db`). Each is about 33 MB, like the library itself.
+- The backups leave out the saved verses of AMP, ESV, NASB, LSB and MBBTAG, unless a permitted copy was imported; they are fetched again when used.
 - **The backups do not contain your pictures and videos.** Those are in the `files` folder; keep your own copies.
 - **To go back to a backup:** stop the program, move `library.db` and any `library.db-wal` and `library.db-shm` out of the folder, copy the backup there and rename it `library.db`.
 - **To move to another computer:** stop the program, then copy the whole folder to the same place on the new computer. Choose the projector screen again, and sign in to Canva again.

@@ -6,7 +6,7 @@ You need: the church computer, two phones on the church Wi-Fi, the internet, and
 
 Get these ready first:
 
-- the hymns imported (**Settings**, **Import hymns**; it takes an hour or more, so do it the day before)
+- the hymns imported (**Settings**, **Import hymns**; it takes an hour or more, so do it the day before, never during a service)
 - a private Canva design of your own, and its link
 - a YouTube link, and a second one longer than an hour
 - one photo and one short MP4 video of your own, on a phone
@@ -16,7 +16,7 @@ Get these ready first:
 - [ ] 1. Connect the computer to the internet and the church Wi-Fi. Open a terminal in the program's folder, type `./easypresenter` and press **Enter**. *You see "Press Ctrl+C to stop." (The very first time it downloads the Bible first.)*
 - [ ] 2. **First time only:** *a browser opens with "Choose a PIN". The full-screen view has not appeared yet.*
 - [ ] 3. The browser may cover the program's window. Press **Alt+Tab** until you see the window with the program's text, and copy down the two addresses: **Control page** and **Follow along**. **First time only:** press **Alt+Tab** back to the browser before you go on.
-- [ ] 4. **First time only:** type a PIN of 4 to 8 digits and press **Set PIN**. *The screen turns black all over: that is the projector window.*
+- [ ] 4. **First time only:** type a PIN of 6 to 8 digits and press **Set PIN**. *The screen turns black all over: that is the projector window.*
 
 ## The screens
 
@@ -114,6 +114,7 @@ Get these ready first:
 
 - Your pictures and videos are **not** part of the backups. Keep your own copies of them.
 - The library and each backup are about 33 MB.
+- Backups do not keep the saved AMP, ESV, NASB, LSB or MBBTAG verses (unless you imported a permitted copy). After going back to a backup, they need the internet once more.
 
 ## Windows
 
