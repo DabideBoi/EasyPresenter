@@ -78,16 +78,6 @@ fn run() -> Result<()> {
     let Options { data, port, projector } = options()?;
     std::fs::create_dir_all(&data)
         .map_err(|e| format!("cannot use the folder {}: {e}", data.display()))?;
-    let lib = Arc::new(Library::open(&data.join("library.db"))?);
-    let today: String =
-        lib.with(|db| Ok(db.query_row("SELECT date('now', 'localtime')", [], |r| r.get(0))?))?;
-    // the church service matters more than today's copy
-    if let Err(e) = lib.backup(&data.join("backups"), &today) {
-        eprintln!("easypresenter: the backup failed: {e}");
-    }
-    ensure_library(&lib, minimum_verses(), |message| println!("{message}"))?;
-    let hub = Arc::new(Hub::load(lib.clone())?);
-
     let listener = TcpListener::bind(("0.0.0.0", port)).map_err(|e| match e.kind() {
         ErrorKind::AddrInUse => format!(
             "Port {port} is already in use. Is the program already running? \
@@ -96,6 +86,31 @@ fn run() -> Result<()> {
         _ => format!("cannot listen on port {port}: {e}"),
     })?;
     listener.set_nonblocking(true)?;
+
+    let file = data.join("library.db");
+    let unusable = |cause| {
+        format!(
+            "Cannot use the library {} ({cause}). Check that the disk is not full. \
+             Daily copies are in the backups folder.",
+            file.display()
+        )
+    };
+    let lib = Arc::new(Library::open(&file).map_err(unusable)?);
+    let today: String =
+        lib.with(|db| Ok(db.query_row("SELECT date('now', 'localtime')", [], |r| r.get(0))?))?;
+    // the church service matters more than today's copy
+    if let Err(e) = lib.backup(&data.join("backups"), &today) {
+        eprintln!("easypresenter: the backup failed: {e}");
+    }
+    ensure_library(&lib, minimum_verses(), |message| println!("{message}")).map_err(|e| {
+        // its other errors, such as no internet, already say what to do
+        if e.is::<rusqlite::Error>() {
+            unusable(e).into()
+        } else {
+            e
+        }
+    })?;
+    let hub = Arc::new(Hub::load(lib.clone()).map_err(unusable)?);
 
     let ip = local_ip();
     let here = format!("http://127.0.0.1:{port}");
@@ -159,6 +174,7 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("easypresenter: {e}");
+            platform::wait_for_enter();
             ExitCode::FAILURE
         }
     }

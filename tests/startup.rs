@@ -25,11 +25,18 @@ impl Running {
             .args(["--no-projector", "--port", &port.to_string(), "--data"])
             .arg(data)
             .env("EP_TEST_MIN_VERSES", "1")
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         Running(child)
+    }
+
+    fn stderr(&mut self) -> String {
+        let mut said = String::new();
+        self.0.stderr.take().unwrap().read_to_string(&mut said).unwrap();
+        said
     }
 
     fn exit_code(&mut self) -> Option<i32> {
@@ -44,6 +51,24 @@ impl Running {
     }
 }
 
+fn free_port() -> u16 {
+    TcpListener::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port()
+}
+
+#[test]
+fn a_damaged_library_is_explained_and_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("library.db");
+    let junk = "this is not a database\n".repeat(100);
+    std::fs::write(&file, &junk).unwrap();
+
+    let mut program = Running::start(dir.path(), free_port());
+    assert_eq!(program.exit_code(), Some(1));
+    let said = program.stderr();
+    assert!(said.contains("Cannot use the library") && said.contains("backups folder"), "{said}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), junk);
+}
+
 #[test]
 fn starts_answers_refuses_a_busy_port_and_stops() {
     let dir = tempfile::tempdir().unwrap();
@@ -55,8 +80,9 @@ fn starts_answers_refuses_a_busy_port_and_stops() {
         import_bible(&lib, "ADB1905", bible).unwrap();
         import_topics(&lib, "Topic\tVerse\tScore\nlove\tJohn.3.16\t5\n").unwrap();
     }
-    let port = TcpListener::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port();
+    let port = free_port();
 
+    #[cfg_attr(not(unix), allow(unused))] // Ctrl+C is only tried on unix
     let mut first = Running::start(dir.path(), port);
     let url = format!("http://127.0.0.1:{port}/");
     let end = Instant::now() + Duration::from_secs(10);
@@ -69,11 +95,13 @@ fn starts_answers_refuses_a_busy_port_and_stops() {
     };
     assert_eq!(status, 200);
 
-    let mut second = Running::start(dir.path(), port);
+    // a folder of its own: it must stop before it makes or fetches anything
+    let other = tempfile::tempdir().unwrap();
+    let mut second = Running::start(other.path(), port);
     assert_eq!(second.exit_code(), Some(1));
-    let mut said = String::new();
-    second.0.stderr.take().unwrap().read_to_string(&mut said).unwrap();
+    let said = second.stderr();
     assert!(said.contains(&port.to_string()), "{said}");
+    assert!(!other.path().join("library.db").exists());
 
     // an open event stream never ends, and must not keep the program alive
     #[cfg(unix)]

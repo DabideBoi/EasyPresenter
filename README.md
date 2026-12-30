@@ -26,26 +26,37 @@ It can:
 2. **Windows only:** if the firewall asks, tick **Private networks** and choose **Allow access**. Without this, phones cannot connect.
 3. Wait until the window shows the addresses. Keep this window open.
 
-## The first time: choose the PIN and the screen
+## The first time
+
+This computer has one screen as far as it knows, so a few seconds after every start the projector covers the program's window. You therefore work from your phone.
 
 1. A browser opens on this computer. If it does not, type the address after "First choose the PIN" into a browser on this computer.
-2. Choose a PIN of 4 to 8 digits. This works only on the church computer itself, not from a phone.
-3. The projector window opens. If it is on the wrong screen, pick the right screen on the control page. The program remembers it.
+2. Before you choose the PIN, copy down the **Control page** address shown in the program's window.
+3. Choose a PIN of 4 to 8 digits. This works only on the church computer itself, not from a phone.
+4. The projector window opens. On your phone, open the Control page address and type the PIN.
+5. Save that page to the phone's home screen or bookmarks.
+6. If the projector is on the wrong screen, pick the right one on the control page. The program remembers it.
 
-If the computer has only one screen, the projector covers it. Carry on from a phone.
+The address can change if the router gives the computer a new one. Reserving the computer's address in the router prevents this.
 
 ## Every week
 
 1. Start the program. The projector window opens by itself.
-2. On your phone, open the **Control page** address shown in the program's window, and type the PIN.
-3. Give others the **Follow along** address. They can read but cannot change anything.
+2. On your phone, open the saved page. If it does not open, press **Alt+Tab** on the computer before the service to see the program's window and the address.
+3. Give others the **Follow along** address, also shown in that window. They can read but cannot change anything.
 
-To stop, go to the program's window and press **Ctrl+C**.
+## To stop
+
+1. Close the projector from the control page's settings.
+2. Press **Ctrl+C** in the program's window.
+
+Do not just close the window. On Windows that can leave the projector open; **Alt+F4** closes it.
 
 ## If something is wrong
 
 - **"The first start needs internet":** connect to the internet and start again.
-- **"Port 7777 is already in use":** the program is probably running already. On Windows its window may close at once; look for the one that is already open.
+- **"Port 7777 is already in use":** the program is probably running already. Look for the window that is already open (**Alt+Tab**).
+- **"Cannot use the library":** check that the disk is not full. Daily copies are in the `backups` folder.
 - **No projector window:** install Chromium (see above), then start the program again.
 - **Phones cannot connect:** check they are on the same Wi-Fi. On Windows, check that the firewall allows the program on private networks.
 - **The address shows 127.0.0.1:** the computer was not on a network. Connect it, then start the program again.

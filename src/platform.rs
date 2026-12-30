@@ -273,6 +273,16 @@ pub fn open_url(url: &str) -> std::io::Result<()> {
     command.stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(drop)
 }
 
+/// Windows closes a double-clicked program's window when it ends, so wait until it is read.
+pub fn wait_for_enter() {
+    #[cfg(target_os = "windows")]
+    {
+        println!("Press Enter to close this window.");
+        // returns at once when stdin is closed or empty
+        let _ = std::io::stdin().read_line(&mut String::new());
+    }
+}
+
 pub fn data_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
