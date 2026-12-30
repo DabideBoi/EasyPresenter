@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-const SCHEMA: &str = "
+pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS verse(translation TEXT, book INT, chapter INT, verse INT, text TEXT NOT NULL,
   PRIMARY KEY(translation, book, chapter, verse)) WITHOUT ROWID;
 CREATE VIRTUAL TABLE IF NOT EXISTS verse_fts USING fts5(translation UNINDEXED, book UNINDEXED,
@@ -31,8 +31,8 @@ const SCHEMAS: &[&str] = &[
     crate::files::SCHEMA,
 ];
 
-/// The setting that is "1" from an import's start until a run leaves nothing to fetch.
-const UNFINISHED_IMPORT: &str = "import-unfinished";
+/// The setting that is "1" from an import's first new hymn until a run finishes it.
+pub(crate) const UNFINISHED_IMPORT: &str = "import-unfinished";
 const BACKUPS_KEPT: usize = 7;
 
 /// `YYYY-MM-DD`: digits and dashes in those places.
@@ -185,10 +185,10 @@ impl Library {
     pub fn backup_before_import(&self, dir: &Path) -> Result<()> {
         let unfinished = self.setting(UNFINISHED_IMPORT)?.as_deref() == Some("1");
         self.copy_to(&dir.join("library-before-import.db"), !unfinished)?;
-        self.set_setting(UNFINISHED_IMPORT, "1")
+        Ok(())
     }
 
-    /// Nothing is left to fetch, so the next import may replace the copy from before this one.
+    /// The import has nothing more to add, so the next import may replace the copy from before this one.
     pub fn import_finished(&self) -> Result<()> {
         self.set_setting(UNFINISHED_IMPORT, "0")
     }
@@ -355,7 +355,8 @@ mod tests {
         }
         let mut want = files(&out);
         lib.backup_before_import(&out).unwrap();
-        // the import was cut off and is started again
+        // the import was cut off after adding a hymn, and is started again
+        lib.set_setting(UNFINISHED_IMPORT, "1").unwrap();
         import_bible(&lib, "ADB1905", JSON).unwrap();
         lib.backup_before_import(&out).unwrap();
         want.push("library-before-import.db".into());

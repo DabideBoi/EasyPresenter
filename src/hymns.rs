@@ -106,7 +106,12 @@ pub fn sections(lyrics: &str) -> Vec<Section> {
     let mut i = 1;
     while i < blocks.len() {
         let (above, below) = (&blocks[i - 1], &blocks[i]);
-        if above.1.is_empty() && below.0.is_empty() && !marker(below.1[0]) {
+        // Only the first refrain is ever shown, so a later one must not take words; nor may one
+        // take a marker, which would leave words that nothing sings.
+        let refrain_would_hide = above.0 == REFRAIN
+            && (blocks[..i - 1].iter().any(|b| b.0 == REFRAIN)
+                || below.1.iter().any(|l| marker(l)));
+        if above.1.is_empty() && below.0.is_empty() && !marker(below.1[0]) && !refrain_would_hide {
             blocks[i - 1].1 = blocks.remove(i).1;
         }
         i += 1;
@@ -418,7 +423,14 @@ fn import_one(
     let all = db.transaction()?;
     let id = match stored {
         Some(partial) => partial.id,
-        None => save(&all, &hymn)?,
+        None => {
+            // from the first new hymn on, the copy from before the import is kept
+            all.execute(
+                "INSERT OR REPLACE INTO setting(key, value) VALUES (?1, '1')",
+                [crate::library::UNFINISHED_IMPORT],
+            )?;
+            save(&all, &hymn)?
+        }
     };
     all.execute(
         "UPDATE hymns SET music = COALESCE(music, ?1), score = COALESCE(score, ?2),
@@ -528,6 +540,7 @@ mod tests {
 
     fn db() -> Connection {
         let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(crate::library::SCHEMA).unwrap();
         db.execute_batch(SCHEMA).unwrap();
         db
     }
@@ -580,6 +593,30 @@ mod tests {
         assert_eq!(labels(&s), ["2"]);
         let s = sections("Refrain:\nsing\n\n1.\n\n(Refrain)\n\n2. two");
         assert_eq!(labels(&s), ["Refrain", "Refrain", "2"]);
+    }
+
+    #[test]
+    fn no_typed_line_disappears() {
+        for song in [
+            "Refrain:\nsing\n\nverse one\n\nRefrain:\n\nverse two",
+            "Refrain:\n\n1. one\n\nRefrain:\n\nsing",
+            "1. one\n\nRefrain:\n\nsing\n(Refrain)",
+            "1. one\n\nRefrain:\n\nsing\nagain\n\n2. two",
+            "1. one\n(Refrain)\n\nRefrain:\n\nsing",
+            "Refrain:\n\nsing",
+        ] {
+            let shown: Vec<String> = sections(song)
+                .into_iter()
+                .flat_map(|s| s.lines)
+                .map(|l| l.text)
+                .collect();
+            for typed in song.lines() {
+                let text = label(typed).1;
+                if !text.is_empty() && text != "(Refrain)" {
+                    assert!(shown.iter().any(|l| l == text), "{text} is gone from {song:?}");
+                }
+            }
+        }
     }
 
     #[test]
