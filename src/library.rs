@@ -29,7 +29,7 @@ const SCHEMAS: &[&str] = &[SCHEMA];
 
 const BACKUPS_KEPT: usize = 7;
 
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Clone, Debug)]
 pub struct Verse {
     pub n: u16,
     pub text: String,

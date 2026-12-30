@@ -29,27 +29,10 @@ pub struct Live {
     pub blank: bool,
 }
 
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Clone, Debug)]
 pub struct Column {
     pub translation: String,
     pub verses: Vec<Verse>,
-}
-
-// by hand: `Verse` is not `Clone`
-impl Clone for Column {
-    fn clone(&self) -> Column {
-        Column {
-            translation: self.translation.clone(),
-            verses: self
-                .verses
-                .iter()
-                .map(|v| Verse {
-                    n: v.n,
-                    text: v.text.clone(),
-                })
-                .collect(),
-        }
-    }
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -104,6 +87,13 @@ fn render_passage(
                 .or_insert_with(|| vec![0; columns.len()])[i] = verse.text.chars().count();
         }
     }
+    // the title stops at the last verse there is; a whole chapter stays "John 3"
+    let mut shown = *passage;
+    if let Some((&last, _)) = lengths.last_key_value()
+        && (shown.start > 1 || shown.end < 999)
+    {
+        shown.end = shown.end.min(last);
+    }
     let mut starts = Vec::new();
     let mut used = vec![0; columns.len()];
     for (n, verse) in lengths {
@@ -126,7 +116,7 @@ fn render_passage(
     }
     Ok(Screen {
         kind: "passage".into(),
-        title: passage.display(translations[0] == "ADB1905"),
+        title: shown.display(translations[0] == "ADB1905"),
         blank,
         page,
         pages: starts.len(),
@@ -155,10 +145,12 @@ impl Hub {
             .setting(SETTING)?
             .and_then(|json| serde_json::from_str(&json).ok())
             .unwrap_or_default();
-        let (live, screen) = match render(&lib, &saved) {
+        let (mut live, screen) = match render(&lib, &saved) {
             Ok(screen) => (saved, screen),
             Err(_) => (Live::default(), render(&lib, &Live::default())?),
         };
+        // the library may have shrunk since the save
+        live.page = screen.page;
         Ok(Hub {
             lib,
             live: Mutex::new(live),
@@ -166,7 +158,7 @@ impl Hub {
         })
     }
 
-    /// On error nothing changes.
+    /// On error nothing changes. A failed save is not an error: the screen still changes.
     pub fn apply(&self, command: Command) -> Result<Screen> {
         // held until the screen is sent, so two phones cannot interleave
         let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
@@ -184,14 +176,22 @@ impl Hub {
         }
         let screen = render(&self.lib, &next)?;
         next.page = screen.page;
-        self.lib
-            .set_setting(SETTING, &serde_json::to_string(&next)?)?;
         *live = next;
         // never waits for listeners: each one reads only the latest screen
         self.screen.send_replace(screen.clone());
+        // after the send, so a locked database does not hold up this change
+        if let Err(e) = self.save(&live) {
+            eprintln!("could not save the screen: {e}");
+        }
         Ok(screen)
     }
 
+    fn save(&self, live: &Live) -> Result<()> {
+        self.lib.set_setting(SETTING, &serde_json::to_string(live)?)
+    }
+
+    /// Clone the screen out of the receiver at once; never hold a borrow across an await,
+    /// because that blocks commands.
     pub fn subscribe(&self) -> watch::Receiver<Screen> {
         self.screen.subscribe()
     }
@@ -367,6 +367,64 @@ mod tests {
         hub.apply(Command::Blank).unwrap();
         let again = Hub::load(lib).unwrap();
         assert_eq!(json(&again.current()), json(&hub.current()));
+    }
+
+    #[test]
+    fn failed_save_still_changes_the_screen() {
+        let (_dir, lib, hub) = two_pages();
+        lib.with(|db| {
+            Ok(db.execute_batch(
+                "CREATE TRIGGER full BEFORE INSERT ON setting
+                 BEGIN SELECT RAISE(FAIL, 'disk full'); END",
+            )?)
+        })
+        .unwrap();
+        let mut listener = hub.subscribe();
+        let mut seen = || {
+            assert!(listener.has_changed().unwrap());
+            listener.borrow_and_update().clone()
+        };
+
+        assert_eq!(hub.apply(Command::Next).unwrap().page, 1);
+        assert_eq!(seen().page, 1);
+        assert!(hub.apply(Command::Blank).unwrap().blank);
+        assert!(seen().blank);
+        hub.apply(show(1, 1, &["KJV"])).unwrap();
+        assert_eq!(seen().title, "John 3:1");
+        assert_eq!(hub.current().title, "John 3:1");
+
+        lib.with(|db| Ok(db.execute_batch("DROP TRIGGER full")?))
+            .unwrap();
+        hub.apply(Command::Blank).unwrap();
+        let again = Hub::load(lib).unwrap();
+        assert_eq!(json(&again.current()), json(&hub.current()));
+    }
+
+    #[test]
+    fn saved_page_past_the_end_loads_as_the_page_shown() {
+        let (_dir, lib, _hub) = two_pages();
+        let saved = lib.setting("live").unwrap().unwrap();
+        lib.set_setting("live", &saved.replace(r#""page":0"#, r#""page":9"#))
+            .unwrap();
+        let hub = Hub::load(lib).unwrap();
+        assert_eq!(hub.current().page, 1);
+        assert_eq!(hub.apply(Command::Back).unwrap().page, 0);
+    }
+
+    #[test]
+    fn title_stops_at_the_last_verse() {
+        let (_dir, lib) = library(&[10, 10, 10]);
+        let hub = Hub::load(lib).unwrap();
+        for (start, end, want) in [
+            (2, 99, "John 3:2-3"),
+            (3, 99, "John 3:3"),
+            (1, 99, "John 3:1-3"),
+            (2, 999, "John 3:2-3"),
+            (1, 999, "John 3"),
+        ] {
+            let screen = hub.apply(show(start, end, &["KJV"])).unwrap();
+            assert_eq!(screen.title, want);
+        }
     }
 
     #[test]
