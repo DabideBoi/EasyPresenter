@@ -59,6 +59,8 @@ fn server_on(pause: Duration, fetch: fn(&str) -> easypresenter::Result<Vec<u8>>)
     let service = router(app).into_make_service_with_connect_info::<SocketAddr>();
     runtime.spawn(async move { axum::serve(listener, service).await.unwrap() });
     let config = ureq::Agent::config_builder()
+        // a refused request may close its connection, so none is used twice
+        .max_idle_connections(0)
         .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(5)));
     Server {
