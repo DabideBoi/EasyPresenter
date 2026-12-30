@@ -181,10 +181,23 @@ impl Library {
             return Ok(stored);
         }
         let mut held = self.unstored.lock().unwrap_or_else(PoisonError::into_inner);
-        let found = held.iter().position(|(t, q, _)| t == translation && *q == p);
+        // left-out verses asked for alone are fetched, and so held, with those before them
+        let listed = |n| crate::saved::may_leave_out(p.book, p.chapter, n);
+        let found = held.iter().position(|(t, q, _)| {
+            t == translation
+                && (*q == p
+                    || (Passage { start: p.start, ..*q } == p
+                        && q.start < p.start
+                        && (q.start + 1..=p.end).all(listed)))
+        });
         Ok(found.map_or_else(Vec::new, |i| {
             let entry = held.remove(i);
-            let verses = entry.2.clone();
+            let verses = &entry.2;
+            // from the head of a joined group, never one of its followers
+            let first = verses
+                .iter()
+                .rposition(|v| v.n <= p.start && !v.text.is_empty());
+            let verses = verses[first.unwrap_or(0)..].to_vec();
             held.push(entry);
             verses
         }))

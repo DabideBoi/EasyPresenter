@@ -344,7 +344,8 @@ impl Gateway {
             Ok(page) => {
                 rest = !saved::has_passage(&String::from_utf8_lossy(&page), translation);
                 self.save(translation, &passage, &page).and_then(|()| {
-                    match self.lib.verses(translation, &passage) {
+                    // what `missing` looks for, so what is not found here is not asked for again
+                    match self.lib.verses(translation, &key.1) {
                         Ok(verses) if !verses.is_empty() => Ok(()),
                         _ => Err(format!("The {translation} passage could not be kept.")),
                     }
@@ -640,5 +641,86 @@ mod tests {
         let copy = r#"[{"book": 43, "chapter": 3, "verse": 1, "text": "permitted"}]"#;
         lib.with(|db| saved::import_permitted(db, "ESV", copy, "a letter")).unwrap();
         assert_eq!(lib.verses("ESV", &john(1)).unwrap()[0].text, "permitted");
+    }
+
+    type Asked = Arc<Mutex<Vec<String>>>;
+
+    /// Asks for John 5:4 alone while 250 less `free` kept verses fill ESV, from an edition that
+    /// `has` it or leaves it out. Returns the gateway, its hub and the addresses asked.
+    fn full_of_kept(
+        dir: &std::path::Path,
+        has: bool,
+        free: u16,
+    ) -> (Arc<Gateway>, Arc<Hub>, Asked, Key) {
+        let lib = library(dir);
+        let kept = lib
+            .with(|db| {
+                for v in 1..=36 {
+                    db.execute("INSERT INTO verse VALUES ('KJV', 43, 5, ?1, 'x')", [v])?;
+                }
+                for v in 1..=250 - free {
+                    db.execute("INSERT INTO saved_verse VALUES ('ESV', 19, 119, ?1, ?1, 'old', ?1)", [v])?;
+                }
+                Ok(Passage { book: 19, chapter: 119, start: 1, end: 250 - free })
+            })
+            .unwrap();
+        let calls = Asked::default();
+        let seen = calls.clone();
+        let fetch: Fetch = Arc::new(move |url: &str| {
+            seen.lock().unwrap().push(url.to_string());
+            let place = url.split("John+").nth(1).unwrap().split('&').next().unwrap();
+            let (chapter, range) = place.split_once("%3A").unwrap();
+            let (a, b) = range.split_once('-').unwrap_or((range, range));
+            let spans: String = (a.parse::<u16>().unwrap()..=b.parse().unwrap())
+                .filter(|&v| has || (chapter, v) != ("5", 4))
+                .map(|v| format!("<span class=\"text John-{chapter}-{v}\">made up {v}</span>"))
+                .collect();
+            Ok(format!("<div class=\"version-ESV\">{spans}</div>").into_bytes())
+        });
+        let hub = Arc::new(Hub::load(lib.clone()).unwrap());
+        let gateway = Gateway::new(lib, hub.clone(), fetch, Duration::from_millis(20));
+        gateway.start(&Stage::new(hub.clone(), None, Duration::ZERO));
+        let kept = ("ESV".to_string(), kept);
+        gateway.save_ahead(std::slice::from_ref(&kept)).unwrap();
+        (gateway, hub, calls, kept)
+    }
+
+    const FIVE_FOUR: Passage = Passage { book: 43, chapter: 5, start: 4, end: 4 };
+
+    #[tokio::test]
+    async fn a_listed_verse_that_cannot_be_stored_is_fetched_once() {
+        for (has, free) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (gateway, hub, calls, _) = full_of_kept(dir.path(), has, free);
+            let ticket = gateway.show(FIVE_FOUR, vec!["ESV".into()]);
+            until(|| !matches!(gateway.status(ticket), Status::Waiting { .. })).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(calls.lock().unwrap().len(), 1, "{has} {free}");
+            let screen = hub.current();
+            if has {
+                assert_eq!(gateway.status(ticket), Status::Shown(true));
+                let verses: Vec<_> = screen.columns[0].verses.iter().map(|v| (v.n, v.text.as_str())).collect();
+                assert_eq!(verses, [(4, "made up 4")]);
+            } else {
+                let why = Status::Dropped("The ESV leaves out John 5:4.".into());
+                assert_eq!(gateway.status(ticket), why);
+                assert_eq!(screen.kind, "empty");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn saving_ahead_takes_a_listed_verse_once_and_goes_on() {
+        for (has, free) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (gateway, _, calls, kept) = full_of_kept(dir.path(), has, free);
+            let esv = |p| ("ESV".to_string(), p);
+            gateway.save_ahead(&[kept, esv(FIVE_FOUR), esv(john(1))]).unwrap();
+            until(|| calls.lock().unwrap().len() >= 2).await;
+            tokio::time::sleep(Duration::from_millis(1300)).await;
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls.len(), 2, "{has} {free}: {calls:?}");
+            assert!(calls[1].contains("John+3%3A1&"), "{calls:?}");
+        }
     }
 }
