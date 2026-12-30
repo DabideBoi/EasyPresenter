@@ -17,7 +17,8 @@ pub const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS hymns (
     source TEXT NOT NULL,
     lyrics TEXT NOT NULL,
     music BLOB,
-    score BLOB
+    score BLOB,
+    incomplete INTEGER NOT NULL DEFAULT 0
 );";
 
 const SITEMAP: &str = "https://www.hymnsite.com/sitemap.xml";
@@ -185,12 +186,11 @@ pub fn save(db: &Connection, h: &Hymn) -> Result<i64> {
         return Ok(db.last_insert_rowid());
     }
     let changed = db.execute(
-        &format!(
-            "UPDATE hymns SET number = ?1, title = ?2, author = ?3, composer = ?4, tune = ?5,
-             meter = ?6, source = ?7, lyrics = ?8 WHERE id = {}",
-            h.id
-        ),
-        values,
+        "UPDATE hymns SET number = ?1, title = ?2, author = ?3, composer = ?4, tune = ?5,
+         meter = ?6, source = ?7, lyrics = ?8 WHERE id = ?9",
+        params![
+            h.number, h.title, h.author, h.composer, h.tune, h.meter, h.source, h.lyrics, h.id
+        ],
     )?;
     if changed == 0 {
         return Err("that hymn no longer exists".into());
@@ -332,45 +332,65 @@ fn lock(db: &Mutex<Connection>) -> MutexGuard<'_, Connection> {
     db.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Fetches one hymn completely, then stores it in a single statement.
+/// A stored hymn that still lacks a file.
+struct Partial {
+    id: i64,
+    has_music: bool,
+    has_score: bool,
+}
+
+/// Stores the hymn on this page, or fills in the files a stored one lacks. True if it was new.
 fn import_one(
     db: &Mutex<Connection>,
     get: &dyn Fn(&str) -> Result<Vec<u8>>,
     url: &str,
-) -> Result<()> {
-    let (mut hymn, text, midi, pdf) = page(url, &decode(&get(url)?))?;
-    let text = decode(&get(&text)?);
-    if text.trim_start().starts_with('<') {
-        return Err("the text file is a web page".into());
-    }
-    hymn.lyrics = tidy(&text);
-    if hymn.lyrics.is_empty() {
-        return Err("the text file is empty".into());
-    }
-    let file = |link: Option<String>, magic: &[u8]| -> Result<Option<Vec<u8>>> {
-        let Some(link) = link else { return Ok(None) };
-        let bytes = get(&link)?;
-        if !bytes.starts_with(magic) {
-            return Err(format!("{link} is not the expected kind of file").into());
+    html: &[u8],
+    stored: Option<&Partial>,
+) -> Result<bool> {
+    let (mut hymn, text, midi, pdf) = page(url, &decode(html))?;
+    if stored.is_none() {
+        let text = decode(&get(&text)?);
+        if text.trim_start().starts_with('<') {
+            return Err("the text file is a web page".into());
         }
-        Ok(Some(bytes))
+        hymn.lyrics = tidy(&text);
+        if hymn.lyrics.is_empty() {
+            return Err("the text file is empty".into());
+        }
+    }
+    let mut incomplete = false;
+    let mut file = |link: Option<String>, magic: &[u8], have: bool| -> Option<Vec<u8>> {
+        let link = link.filter(|_| !have)?;
+        match get(&link) {
+            Ok(bytes) if bytes.starts_with(magic) => return Some(bytes),
+            Ok(_) => eprintln!("not the expected kind of file: {link}"),
+            Err(e) => eprintln!("file not fetched: {link}: {e}"),
+        }
+        incomplete = true;
+        None
     };
-    let music = file(midi, b"MThd")?;
-    let score = file(pdf, b"%PDF")?;
+    let music = file(midi, b"MThd", stored.is_some_and(|s| s.has_music));
+    let score = file(pdf, b"%PDF", stored.is_some_and(|s| s.has_score));
 
     let mut db = lock(db);
     let all = db.transaction()?;
-    let id = save(&all, &hymn)?;
+    let id = match stored {
+        Some(partial) => partial.id,
+        None => save(&all, &hymn)?,
+    };
     all.execute(
-        "UPDATE hymns SET music = ?1, score = ?2 WHERE id = ?3",
-        params![music, score, id],
+        "UPDATE hymns SET music = COALESCE(music, ?1), score = COALESCE(score, ?2),
+         incomplete = ?3 WHERE id = ?4",
+        params![music, score, incomplete, id],
     )?;
     all.commit()?;
-    Ok(())
+    Ok(stored.is_none())
 }
 
 /// Imports the Baptist Hymnal hymns that are not stored yet and returns how many it added.
-/// `progress` gets (tried, missing); the difference between missing and the result failed.
+/// A hymn whose music or score fails is stored without it, and a later run fills it in.
+/// `progress` gets (tried, to do), where "to do" counts missing and incomplete hymns.
+/// The caller must run only one import at a time.
 pub fn import(
     db: &Mutex<Connection>,
     fetch: &dyn Fn(&str) -> Result<Vec<u8>>,
@@ -390,13 +410,28 @@ pub fn import(
     if urls.is_empty() {
         return Err("no hymns found in the HymnSite sitemap".into());
     }
-    let mut missing = Vec::new();
+    let mut todo = Vec::new();
     {
         let db = lock(db);
-        let mut stored = db.prepare("SELECT 1 FROM hymns WHERE source = ?1")?;
+        let mut stored = db.prepare(
+            "SELECT id, music IS NOT NULL, score IS NOT NULL, incomplete FROM hymns
+             WHERE source = ?1 ORDER BY incomplete DESC LIMIT 1",
+        )?;
         for url in urls {
-            if !stored.exists([url])? {
-                missing.push(url);
+            let row = stored
+                .query_row([url], |r| {
+                    let partial = Partial {
+                        id: r.get(0)?,
+                        has_music: r.get(1)?,
+                        has_score: r.get(2)?,
+                    };
+                    Ok((partial, r.get::<_, bool>(3)?))
+                })
+                .optional()?;
+            match row {
+                None => todo.push((url, None)),
+                Some((partial, true)) => todo.push((url, Some(partial))),
+                Some(_) => {}
             }
         }
     }
@@ -405,12 +440,29 @@ pub fn import(
         fetch(url)
     };
     let mut added = 0;
-    for (tried, url) in missing.iter().enumerate() {
-        match import_one(db, &get, url) {
-            Ok(()) => added += 1,
-            Err(e) => eprintln!("hymn not imported: {url}: {e}"),
+    let mut refused = 0;
+    for (tried, (url, stored)) in todo.iter().enumerate() {
+        match get(url) {
+            Ok(html) => {
+                refused = 0;
+                match import_one(db, &get, url, &html, stored.as_ref()) {
+                    Ok(new) => added += usize::from(new),
+                    Err(e) => eprintln!("hymn not imported: {url}: {e}"),
+                }
+            }
+            Err(e) => {
+                eprintln!("page not fetched: {url}: {e}");
+                refused += 1;
+                if refused == 5 {
+                    return Err(format!(
+                        "HymnSite is not answering. Hymns added: {added}. \
+                         Run the import again to continue."
+                    )
+                    .into());
+                }
+            }
         }
-        progress(tried + 1, missing.len());
+        progress(tried + 1, todo.len());
     }
     Ok(added)
 }
@@ -588,16 +640,93 @@ mod tests {
     }
 
     #[test]
-    fn import_rejects_an_error_page_in_place_of_a_file() {
+    fn broken_files_are_filled_in_later_without_touching_the_text() {
         let db = Mutex::new(db());
-        let fetch = |url: &str| {
-            if url.ends_with(".mid") {
-                Ok(b"<html>busy</html>".to_vec())
-            } else {
-                site(url)
-            }
+        let fetch = |url: &str| match url {
+            u if u.ends_with(".mid") => Err("500".into()),
+            u if u.ends_with(".pdf") => Ok(b"<html>busy</html>".to_vec()),
+            u => site(u),
         };
-        assert_eq!(import(&db, &fetch, Duration::ZERO, &|_, _| {}).unwrap(), 1);
-        assert!(find(&db.lock().unwrap(), "518", 1).unwrap().is_empty());
+        assert_eq!(import(&db, &fetch, Duration::ZERO, &|_, _| {}).unwrap(), 2);
+        let mut river = find(&db.lock().unwrap(), "518", 1).unwrap().remove(0);
+        assert!(!river.has_music && !river.has_score);
+        river.title = "Gather".into();
+        river.lyrics = "my words".into();
+        save(&db.lock().unwrap(), &river).unwrap();
+
+        let asked = RefCell::new(Vec::new());
+        let fetch = |url: &str| {
+            asked.borrow_mut().push(url.to_string());
+            site(url)
+        };
+        assert_eq!(import(&db, &fetch, Duration::ZERO, &|_, _| {}).unwrap(), 0);
+        assert!(!asked.borrow().iter().any(|u| u.ends_with("518-river.txt")));
+        {
+            let db = db.lock().unwrap();
+            let after = get(&db, river.id).unwrap().unwrap();
+            assert!(after.has_music && after.has_score);
+            assert_eq!(
+                (after.title.as_str(), after.lyrics.as_str()),
+                ("Gather", "my words")
+            );
+            assert_eq!(music(&db, river.id).unwrap().unwrap(), b"MThd-plain");
+        }
+
+        asked.borrow_mut().clear();
+        import(&db, &fetch, Duration::ZERO, &|_, _| {}).unwrap();
+        assert!(!asked.borrow().iter().any(|u| u.contains("518")));
+    }
+
+    #[test]
+    fn an_edited_title_is_not_imported_twice() {
+        let db = Mutex::new(db());
+        import(&db, &site, Duration::ZERO, &|_, _| {}).unwrap();
+        let mut river = find(&db.lock().unwrap(), "518", 1).unwrap().remove(0);
+        river.title = "New title".into();
+        save(&db.lock().unwrap(), &river).unwrap();
+        import(&db, &site, Duration::ZERO, &|_, _| {}).unwrap();
+        let rows = find(&db.lock().unwrap(), "518", 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title, "New title");
+    }
+
+    /// A sitemap of `hymns` hymns, with only the pages numbered in `up` answering.
+    fn refusing(hymns: u32, up: &'static [u32]) -> impl Fn(&str) -> Result<Vec<u8>> {
+        move |url| {
+            if url == SITEMAP {
+                let locs: String = (1..=hymns)
+                    .map(|n| format!("<loc>{BASE}tbh{n:03}-x.shtml</loc>"))
+                    .collect();
+                return Ok(locs.into_bytes());
+            }
+            if url.ends_with("lyrics/a.txt") {
+                return Ok(JOYFUL.into());
+            }
+            if up
+                .iter()
+                .any(|n| url.ends_with(&format!("tbh{n:03}-x.shtml")))
+            {
+                return Ok(b"<h1>Up</h1><a href=lyrics/a.txt>t</a>".to_vec());
+            }
+            Err("refused".into())
+        }
+    }
+
+    #[test]
+    fn import_gives_up_after_five_refused_pages_in_a_row() {
+        let db = Mutex::new(db());
+        let asked = RefCell::new(0);
+        let site = refusing(20, &[]);
+        let fetch = |url: &str| {
+            *asked.borrow_mut() += 1;
+            site(url)
+        };
+        let error = import(&db, &fetch, Duration::ZERO, &|_, _| {}).unwrap_err();
+        assert_eq!(*asked.borrow(), 1 + 5);
+        assert!(error.to_string().contains("Hymns added: 0."));
+
+        // A page that answers starts the count again: 1-4 fail, 5 works, 6-10 fail.
+        let error = import(&db, &refusing(20, &[5]), Duration::ZERO, &|_, _| {}).unwrap_err();
+        assert!(error.to_string().contains("Hymns added: 1."));
     }
 }
