@@ -20,8 +20,10 @@ pub type Key = (String, Passage);
 
 /// A preview its phone has not asked about for this long is not fetched.
 const ABANDONED: Duration = Duration::from_secs(4);
-/// After a failed request, how long saving ahead rests.
-const RETRY: Duration = Duration::from_secs(300);
+/// How long saving ahead rests when Bible Gateway could not be reached.
+const RETRY: Duration = Duration::from_secs(60);
+/// And after a refusal or a check page.
+const REFUSED: Duration = Duration::from_secs(300);
 /// Outcomes remembered for phones still to ask.
 const REMEMBERED: usize = 32;
 
@@ -63,6 +65,10 @@ struct State {
     /// Fetched and still not stored: over the limit, or a page that could not be read.
     tried: Vec<Key>,
     ahead_after: Option<Instant>,
+    /// The rest is for a refusal or a check page.
+    refused: bool,
+    /// The queue was looked through and nothing is left to save: not again before a change.
+    looked: bool,
 }
 
 impl State {
@@ -144,15 +150,29 @@ impl Gateway {
         Ok(None)
     }
 
-    fn ask(&self, passage: Passage, translations: Vec<String>, show: bool, queued: i64) -> u64 {
-        // a Show counts as doing something, so an older one is not shown after it
-        let mark = if show { self.hub.act() } else { 0 };
+    /// Whether the queue entry a Show was pressed on has been removed.
+    fn removed(&self, queued: i64) -> bool {
+        queued != 0
+            && self
+                .lib
+                .with(|db| plan::list(db))
+                .is_ok_and(|list| list.iter().all(|e| e.id != queued))
+    }
+
+    /// `mark`: of a Show, what [`Hub::act`] gave when its button was pressed; None for a preview.
+    fn ask(&self, passage: Passage, translations: Vec<String>, mark: Option<u64>, queued: i64) -> u64 {
         let mut state = self.lock();
         state.tickets += 1;
         let ticket = state.tickets;
-        let wish = Wish { ticket, passage, translations, mark, queued, asked: Instant::now() };
+        let show = mark.is_some();
+        let wish = Wish { ticket, passage, translations, mark: mark.unwrap_or(0), queued, asked: Instant::now() };
         if !show {
             state.previews.push(wish);
+        } else if wish.mark != self.hub.mark() {
+            // a later press got here first
+            state.finish(ticket, something_else());
+        } else if self.removed(queued) {
+            state.finish(ticket, taken_off());
         } else if let Some(old) = state.show.replace(wish) {
             state.finish(old.ticket, something_else());
         }
@@ -162,13 +182,13 @@ impl Gateway {
     }
 
     /// Fetches what is missing, then shows the passage unless something else was done meanwhile.
-    pub fn show(&self, passage: Passage, translations: Vec<String>, queued: i64) -> u64 {
-        self.ask(passage, translations, true, queued)
+    pub fn show(&self, passage: Passage, translations: Vec<String>, queued: i64, mark: u64) -> u64 {
+        self.ask(passage, translations, Some(mark), queued)
     }
 
     /// Fetches what is missing for as long as [`Gateway::status`] is asked for it.
     pub fn preview(&self, passage: Passage, translations: Vec<String>) -> u64 {
-        self.ask(passage, translations, false, 0)
+        self.ask(passage, translations, None, 0)
     }
 
     pub fn status(&self, ticket: u64) -> Status {
@@ -231,16 +251,37 @@ impl Gateway {
         Ok(true)
     }
 
-    /// Passages were added to the queue, moved in it, or `removed` from it.
-    pub fn queue_changed(&self, added_or_removed: bool) {
+    /// The queue's list changed; `removed`: something was taken off it.
+    pub fn queue_changed(&self, removed: bool) {
         let mut state = self.lock();
-        // what did not fit may fit now
-        if added_or_removed {
+        if removed {
+            // what did not fit may fit now
             state.tried.clear();
+            if let Some(wish) = state.show.take_if(|w| self.removed(w.queued)) {
+                state.finish(wish.ticket, taken_off());
+            }
         }
         state.ahead_after = None;
+        state.looked = false;
         drop(state);
         self.wake.notify_one();
+    }
+
+    /// Saved verses changed other than by a fetch.
+    pub fn verses_changed(&self) {
+        self.lock().looked = false;
+        self.wake.notify_one();
+    }
+
+    /// Why nothing is being saved ahead just now, as a line for the queue.
+    pub fn resting(&self) -> Option<&'static str> {
+        let state = self.lock();
+        state.ahead_after.filter(|at| *at > Instant::now())?;
+        Some(if state.refused {
+            "Bible Gateway would not send the passage. Trying again in a few minutes."
+        } else {
+            "Could not reach Bible Gateway. Trying again soon."
+        })
     }
 
     // ── The worker ──
@@ -316,7 +357,12 @@ impl Gateway {
                 }
             }
         }
-        if next.is_none() && state.ahead_after.is_none_or(|at| at <= Instant::now()) {
+        if state.ahead_after.is_some_and(|at| at <= Instant::now()) {
+            state.ahead_after = None;
+            state.looked = false;
+            self.hub.queue_changed();
+        }
+        if next.is_none() && state.ahead_after.is_none() && !state.looked {
             for key in self.list()? {
                 if is_saved(&key.0)
                     && !state.tried.contains(&key)
@@ -326,6 +372,7 @@ impl Gateway {
                     break;
                 }
             }
+            state.looked = next.is_none();
         }
         let Some(key) = next else {
             return Ok(Step::Sleep(Duration::from_secs(1)));
@@ -353,6 +400,7 @@ impl Gateway {
         self.lock().last = Some(Instant::now());
         // no network, a refusal or a check page: saving ahead rests
         let rest;
+        let mut refused = true;
         let done = match page {
             // still not there afterwards would mean asking for ever
             Ok(page) => {
@@ -367,6 +415,7 @@ impl Gateway {
             }
             Err(e) => {
                 rest = true;
+                refused = matches!(e.downcast_ref(), Some(ureq::Error::StatusCode(_)));
                 eprintln!("Bible Gateway: {e}");
                 let status = match e.downcast_ref::<ureq::Error>() {
                     Some(ureq::Error::StatusCode(code)) => {
@@ -377,11 +426,13 @@ impl Gateway {
                 Err(format!("{status}This passage isn't saved in {translation}."))
             }
         };
-        // the queue's rows may be ready now
-        self.hub.queue_changed();
         let stored = self.lib.ready(translation, &key.1).unwrap_or(false);
         let mut state = self.lock();
-        state.ahead_after = rest.then(|| Instant::now() + RETRY);
+        state.refused = refused;
+        state.ahead_after = rest.then(|| Instant::now() + if refused { REFUSED } else { RETRY });
+        state.looked = false;
+        // the queue's rows may be ready now, or it has a rest to tell of
+        self.hub.queue_changed();
         // saved ahead: a page that cannot be read or kept is not asked for again and again
         if !rest && !stored {
             state.tried.push(key.clone());
@@ -432,6 +483,10 @@ fn sentence(e: Box<dyn std::error::Error + Send + Sync>) -> String {
     let mut rest = text.chars();
     let first = rest.next().map(|c| c.to_ascii_uppercase());
     format!("{}{}.", first.unwrap_or_default(), rest.as_str())
+}
+
+fn taken_off() -> Status {
+    Status::Dropped("Not shown: it was removed from the queue.".into())
 }
 
 fn something_else() -> Status {
@@ -637,7 +692,7 @@ mod tests {
         let lib = library(dir.path());
         let (gateway, _) = gateway(&lib, Duration::ZERO, false);
         let nowhere = Passage { chapter: 4, ..john(1) };
-        let ticket = gateway.show(nowhere, vec!["ESV".into()], 0);
+        let ticket = gateway.show(nowhere, vec!["ESV".into()], 0, gateway.hub.act());
         let why = Status::Dropped("There are no verses in that passage.".into());
         until(|| gateway.status(ticket) == why).await;
     }
@@ -654,7 +709,7 @@ mod tests {
         let older = gateway.preview(john(1), vec!["ESV".into()]);
         let newer = gateway.preview(john(2), vec!["ESV".into()]);
         assert_eq!((seconds(newer), seconds(older)), (10, 20));
-        let show = gateway.show(john(3), vec!["ESV".into()], 0);
+        let show = gateway.show(john(3), vec!["ESV".into()], 0, gateway.hub.act());
         assert_eq!((seconds(show), seconds(newer), seconds(older)), (10, 20, 30));
     }
 
@@ -726,7 +781,7 @@ mod tests {
         for (has, free) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
             let dir = tempfile::tempdir().unwrap();
             let (gateway, hub, calls, _) = full_of_kept(dir.path(), has, free);
-            let ticket = gateway.show(FIVE_FOUR, vec!["ESV".into()], 0);
+            let ticket = gateway.show(FIVE_FOUR, vec!["ESV".into()], 0, gateway.hub.act());
             until(|| !matches!(gateway.status(ticket), Status::Waiting { .. })).await;
             tokio::time::sleep(Duration::from_millis(200)).await;
             assert_eq!(calls.lock().unwrap().len(), 1, "{has} {free}");
@@ -757,4 +812,46 @@ mod tests {
             assert!(calls[1].contains("John+3%3A1&"), "{calls:?}");
         }
     }
+
+    #[tokio::test]
+    async fn an_idle_worker_looks_again_only_after_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = library(dir.path());
+        let (gateway, calls) = gateway(&lib, Duration::ZERO, false);
+        save_ahead(&gateway, &[("ESV".to_string(), john(1))]);
+        until(|| ready(&gateway) == [true]).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // behind its back: nothing says so, so it does not look
+        lib.with(|db| Ok(db.execute("DELETE FROM saved_verse", [])?)).unwrap();
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        gateway.verses_changed();
+        until(|| calls.lock().unwrap().len() == 2).await;
+    }
+
+    #[tokio::test]
+    async fn rests_a_minute_without_network_and_five_after_a_refusal_or_check_page() {
+        for (failure, seconds) in [("network", 60), ("403", 300), ("check page", 300)] {
+            let dir = tempfile::tempdir().unwrap();
+            let lib = library(dir.path());
+            let fetch: Fetch = Arc::new(move |_: &str| match failure {
+                "network" => Err("no network".into()),
+                "403" => Err(ureq::Error::StatusCode(403).into()),
+                _ => Ok(b"<p>Are you a person?</p>".to_vec()),
+            });
+            let hub = Arc::new(Hub::load(lib.clone()).unwrap());
+            let gateway = Gateway::new(lib.clone(), hub.clone(), fetch, Duration::ZERO);
+            gateway.start(&Stage::new(hub.clone(), None, Duration::ZERO));
+            save_ahead(&gateway, &[("ESV".to_string(), john(1))]);
+            until(|| gateway.lock().ahead_after.is_some()).await;
+            let rest = gateway.lock().ahead_after.unwrap().saturating_duration_since(Instant::now());
+            assert!(rest <= Duration::from_secs(seconds) && rest > Duration::from_secs(seconds - 5), "{failure}: {rest:?}");
+            assert!(gateway.resting().is_some());
+            // over: pages are told, without anyone asking for anything
+            let told = hub.queue_number();
+            gateway.lock().ahead_after = Some(Instant::now());
+            until(|| hub.queue_number() > told).await;
+        }
+    }
+
 }

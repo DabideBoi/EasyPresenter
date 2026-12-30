@@ -139,7 +139,7 @@ function signedIn() {
   loadInfo().catch((error) => { $('error').textContent = error.message; });
   // the search text survives a sign-out, so its results come back
   if ($('q').value.trim()) searchSoon(0);
-  if (!$('preview').hidden && !ready) openPreview(picked);
+  if (!$('preview').hidden && !toShow) openPreview(picked);
   checkImport();
   checkWords();
   loadQueue();
@@ -276,20 +276,23 @@ for (const id of ['translation', 'second']) {
 // ── Preview and show ──
 
 let picked; // the {passage} or {hymn} tapped last
-let ready; // what Show sends: exactly what the preview displays
+let toShow; // what Show sends: exactly what the preview displays
+let toQueue; // what Add to queue sends: known before the preview is
 let previews = 0;
 let showing = false; // a Show is on its way
 
 function closePreview() {
   previews++;
-  ready = undefined;
+  toShow = undefined;
+  toQueue = undefined;
   $('preview').hidden = true;
 }
 
 async function openPreview(wanted) {
   const mine = ++previews;
   picked = wanted;
-  ready = undefined;
+  toShow = undefined;
+  toQueue = undefined;
   $('preview').hidden = false;
   $('preview-title').textContent = NOT_SENT;
   $('show').disabled = true;
@@ -319,14 +322,15 @@ async function openPreview(wanted) {
         + `&translations=${encodeURIComponent(translations.join(','))}`;
       sends = { passage, translations };
       // queuing needs no text, so it does not wait for the preview, or for internet
-      ready = sends;
+      toQueue = sends;
       $('queue-add').disabled = false;
     }
     let shown = await call('GET', `/api/preview?${query}`);
     // a saved translation that has to be fetched first; Show need not wait for the preview
     if (shown.waiting && mine === previews) {
-      ready = sends;
+      toShow = sends;
       $('show').disabled = showing;
+      offer($('preview-choice'), sends, sends.translations.filter(isFetched), openPreview);
     }
     while (shown.waiting && mine === previews) {
       $('preview-note').textContent = fetchingText(shown.waiting.seconds);
@@ -335,10 +339,11 @@ async function openPreview(wanted) {
       if (mine === previews) shown = await call('GET', `/api/preview?${query}&ticket=${shown.waiting.ticket}`);
     }
     if (mine !== previews) return;
+    $('preview-choice').hidden = true;
     if (shown.unsaved || shown.dropped) {
       $('show').disabled = true;
       $('preview-note').textContent = shown.dropped || shown.unsaved.sentence;
-      if (shown.unsaved) offer($('preview-choice'), shown.unsaved, sends, openPreview);
+      if (shown.unsaved) offer($('preview-choice'), sends, [shown.unsaved.translation], openPreview);
       return;
     }
     let note = '';
@@ -353,7 +358,8 @@ async function openPreview(wanted) {
       if (shown.pages > 1) note = `Too long for one screen: this is 1 of ${shown.pages}. After Show, NEXT moves on.`;
     }
     $('preview-note').textContent = [shown.warning, note].filter(Boolean).join(' ');
-    ready = sends;
+    toShow = sends;
+    toQueue = sends;
     $('show').disabled = showing;
     $('queue-add').disabled = false;
   } catch (error) {
@@ -362,14 +368,14 @@ async function openPreview(wanted) {
 }
 
 $('show').onclick = async () => {
-  if (!ready || showing) return;
+  if (!toShow || showing) return;
   const mine = previews;
-  const sends = ready;
+  const sends = toShow;
   showing = true;
   const sent = await command($('show'), '/api/show', sends);
   showing = false;
   // another result may have been tapped while this one was on its way
-  $('show').disabled = !ready;
+  $('show').disabled = !toShow;
   if (!sent) return;
   followShow(sent, sends);
   if (!sent.waiting && mine === previews) $('preview-title').textContent = 'Sent to the projector';
@@ -382,14 +388,17 @@ const fetchingText = (seconds) => (seconds
   ? `Getting it from Bible Gateway in ${seconds} seconds…`
   : 'Getting it from Bible Gateway…');
 
-// "Show it in KJV or ADB1905?": the operator chooses, nothing is switched by itself
-function offer(box, unsaved, sends, chose) {
+let fetched = []; // the translations that are fetched as they are used
+const isFetched = (name) => fetched.indexOf(name) !== -1;
+
+// KJV or ADB1905 in place of `unwanted`: the operator chooses, nothing is switched by itself
+function offer(box, sends, unwanted, chose) {
   setChildren(box, ...['KJV', 'ADB1905'].map((name) => {
-    const button = make('button', name);
+    const button = make('button', name === 'KJV' ? 'Show it in KJV' : name);
     button.type = 'button';
     button.onclick = () => {
       const translations = sends.translations
-        .map((t) => (t === unsaved.translation ? name : t))
+        .map((t) => (unwanted.indexOf(t) === -1 ? t : name))
         .filter((t, i, all) => all.indexOf(t) === i);
       box.hidden = true;
       chose({ passage: sends.passage, translations }, button);
@@ -412,27 +421,39 @@ async function followShow(answer, sends, queueId) {
   fetching = answer.waiting ? queueId : 0;
   markQueue();
   if (!answer.waiting) return;
+  const choose = async (next, button) => {
+    // the queue row stays the one on screen, whatever it is shown in
+    const sent = await command(button, '/api/show', Object.assign({ queued: queueId || 0 }, next));
+    if (sent) followShow(sent, next, queueId);
+    else if (mine === shows) $('fetch-choice').hidden = false;
+  };
+  offer($('fetch-choice'), sends, sends.translations.filter(isFetched), choose);
   while (answer.waiting && mine === shows) {
     $('fetch-note').textContent = fetchingText(answer.waiting.seconds);
     await oneSecond();
     try {
       if (mine === shows) answer = await call('GET', `/api/saved/wait?ticket=${answer.waiting.ticket}`);
     } catch (error) {
+      if (mine !== shows) return;
       // the server still has the Show: keep asking
       $('fetch-note').textContent = error.message;
-      if ($('app').hidden) return;
+      if ($('app').hidden) {
+        // signed out: this is followed no longer
+        fetching = 0;
+        $('fetch').hidden = true;
+        markQueue();
+        return;
+      }
     }
   }
   if (mine !== shows) return;
   fetching = 0;
   markQueue();
+  $('fetch-choice').hidden = true;
   if (answer.unsaved) {
     $('fetch-note').textContent = answer.unsaved.sentence;
     // the choice was made after pressing Show, so it shows; Show itself may be disabled by now
-    offer($('fetch-choice'), answer.unsaved, sends, async (next, button) => {
-      const sent = await command(button, '/api/show', next);
-      if (sent) followShow(sent, next);
-    });
+    offer($('fetch-choice'), sends, [answer.unsaved.translation], choose);
     return;
   }
   // a verse the edition leaves out is said here too
@@ -899,10 +920,12 @@ async function fetchQueue() {
 }
 
 $('queue-add').onclick = async () => {
-  if (!ready) return;
+  if (!toQueue) return;
   const mine = previews;
-  if (!await command($('queue-add'), '/api/queue/add', ready)) return;
-  if (mine !== previews) return;
+  const added = await command($('queue-add'), '/api/queue/add', toQueue);
+  // another result may have been tapped meanwhile
+  $('queue-add').disabled = !toQueue;
+  if (!added || mine !== previews) return;
   // emptied first, or a screen reader says nothing the second time
   $('preview-title').textContent = '';
   setTimeout(() => {
@@ -985,6 +1008,8 @@ function drawQueue() {
     const row = Array.from(rows).find((r) => r.dataset.id === id) || rows[Math.min(from, rows.length - 1)];
     row.children[which].focus({ preventScroll: true });
   }
+  $('queue-resting').textContent = queued.resting || '';
+  $('queue-resting').hidden = !queued.resting;
   $('queue-empty').hidden = items.length > 0;
   $('queue-clear').hidden = !items.length;
   $('queue-jump').textContent = `Queue (${items.length})`;
@@ -1112,6 +1137,7 @@ onScreen((shown) => {
 // ── Settings ──
 
 function drawInfo(info) {
+  fetched = info.saved;
   const names = info.translations.concat(info.saved).map((name) => [name, name]);
   fillSelect($('copy-translation'), info.saved.map((name) => [name, name]), $('copy-translation').value);
   // the picker's own value first: storage may be blocked. An empty "second" is a chosen None.

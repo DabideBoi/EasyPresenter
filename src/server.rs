@@ -660,18 +660,22 @@ struct Show {
     translations: Vec<String>,
     /// A Strong's number.
     definition: Option<String>,
+    /// The queue entry this is still the passage of, when another translation was chosen for it.
+    #[serde(default)]
+    queued: i64,
 }
 
 async fn show(State(shared): S, body: Body<Show>) -> Answer<Response> {
     let Json(wanted) = body?;
     let shared_after = shared.clone();
+    let queued = wanted.queued;
     let item = blocking(shared, move |s| wanted_item(s, wanted)).await?;
-    put_up(shared_after, item, 0).await
+    put_up(shared_after, item, queued).await
 }
 
 /// Shows an item.
 async fn put_up(shared: Arc<Shared>, item: Item, queued: i64) -> Answer<Response> {
-    if let Some(status) = fetch_first(&shared, &item, queued).await? {
+    if let Some(status) = fetch_first(&shared, &item, queued, None).await? {
         return Ok(Json(status).into_response());
     }
     Ok(changed(shared, Command::Show(item), queued).await?.into_response())
@@ -679,7 +683,8 @@ async fn put_up(shared: Arc<Shared>, item: Item, queued: i64) -> Answer<Response
 
 /// A passage not saved yet is fetched first, and shown unless the operator does something else
 /// meanwhile. None: there is nothing to fetch.
-async fn fetch_first(shared: &Arc<Shared>, item: &Item, queued: i64) -> Answer<Option<Status>> {
+/// `mark`: what [`crate::live::Hub::act`] gave for this press, if it has been called.
+async fn fetch_first(shared: &Arc<Shared>, item: &Item, queued: i64, mark: Option<u64>) -> Answer<Option<Status>> {
     let Item::Passage {
         passage,
         translations,
@@ -693,7 +698,9 @@ async fn fetch_first(shared: &Arc<Shared>, item: &Item, queued: i64) -> Answer<O
         if s.gateway.missing(&passage, &translations)?.is_none() {
             return Ok(None);
         }
-        let ticket = s.gateway.show(passage, translations, queued);
+        // a Show counts as doing something, so an older one is not shown after it
+        let mark = mark.unwrap_or_else(|| s.app.hub.act());
+        let ticket = s.gateway.show(passage, translations, queued, mark);
         Ok(Some(s.gateway.status(ticket)))
     })
     .await
@@ -706,6 +713,7 @@ fn wanted_item(s: &Shared, wanted: Show) -> Answer<Item> {
         passage,
         translations,
         definition,
+        queued: _,
     } = wanted;
     if let Some(wanted) = definition {
         let strongs = stored_definition(s, &wanted)?.strongs;
@@ -866,9 +874,9 @@ struct Remove {
 }
 
 /// The queue's list changed: pages fetch it again, and what is saved ahead follows it.
-fn listed(s: &Shared, added_or_removed: bool) {
+fn listed(s: &Shared, removed: bool) {
     s.gateway.start(&s.stage);
-    s.gateway.queue_changed(added_or_removed);
+    s.gateway.queue_changed(removed);
     s.app.hub.queue_changed();
 }
 
@@ -902,6 +910,7 @@ async fn queue(State(shared): S) -> Answer<Json<serde_json::Value>> {
             _ => e.name.clone(),
         };
         let mut items = Vec::new();
+        let mut unsaved = false;
         for e in &entries {
             let saved = match &e.item {
                 Some(Item::Passage {
@@ -910,17 +919,24 @@ async fn queue(State(shared): S) -> Answer<Json<serde_json::Value>> {
                 }) => s.gateway.ready_offline(passage, translations)?,
                 _ => true,
             };
+            unsaved |= !saved;
             let about = plan::about(e.item.as_ref(), saved);
             items.push(json!({"id": e.id, "name": name(e), "about": about, "note": e.gone}));
         }
         let last = entries.iter().position(|e| e.id == at);
+        // in whichever translation: KJV may have been chosen for it
+        let same = |item: &Item| match (item, &live) {
+            (Item::Passage { passage: a, .. }, Item::Passage { passage: b, .. }) => a == b,
+            _ => *item == live,
+        };
         let on = entries
             .iter()
-            .find(|e| e.id == queued && e.gone.is_empty() && e.item.as_ref() == Some(&live));
+            .find(|e| e.id == queued && e.gone.is_empty() && e.item.as_ref().is_some_and(same));
         let next = entries.get(last.map_or(0, |i| i + 1));
         let next = next.map(|e| json!({"id": e.id, "name": name(e)}));
         let on = on.map(|e| e.id);
-        Ok(Json(json!({"items": items, "at": at, "on": on, "next": next})))
+        let resting = unsaved.then(|| s.gateway.resting()).flatten();
+        Ok(Json(json!({"items": items, "at": at, "on": on, "next": next, "resting": resting})))
     })
     .await
 }
@@ -937,7 +953,7 @@ async fn queue_add(State(shared): S, body: Body<Add>) -> Answer<Json<serde_json:
         };
         let name = plan::name_of(&s.app.lib, &item)?;
         s.app.lib.with(|db| plan::add(db, &item, &name))?;
-        listed(s, true);
+        listed(s, false);
         Ok(Json(json!({})))
     })
     .await
@@ -947,7 +963,7 @@ async fn queue_add(State(shared): S, body: Body<Add>) -> Answer<Json<serde_json:
 async fn queue_show(State(shared): S, body: Body<Entry>) -> Answer<Json<serde_json::Value>> {
     let Json(Entry { id }) = body?;
     // a press, even one that ends in an error: a passage still being fetched must not replace it
-    shared.app.hub.act();
+    let mark = shared.app.hub.act();
     let entry = blocking(shared.clone(), move |s| {
         let entry = s.app.lib.with(|db| {
             let entry = plan::list(db)?.into_iter().find(|e| e.id == id);
@@ -982,7 +998,7 @@ async fn queue_show(State(shared): S, body: Body<Entry>) -> Answer<Json<serde_js
             let item = blocking(shared.clone(), move |s| file_item(&s.app, file)).await?;
             json!(changed(shared.clone(), Command::Show(item), id).await?.0)
         }
-        Some(item) => match fetch_first(&shared, &item, id).await? {
+        Some(item) => match fetch_first(&shared, &item, id, Some(mark)).await? {
             Some(status) => {
                 let mut answer = json!(status);
                 // what the page needs to offer KJV or ADB1905 instead
@@ -1390,6 +1406,7 @@ async fn import_copy(State(shared): S, body: Body<Copy>) -> Answer<impl IntoResp
             }
         })?;
         s.app.hub.refresh();
+        s.gateway.verses_changed();
         s.app.hub.queue_changed();
         Ok(Json(json!({"verses": verses})))
     })
