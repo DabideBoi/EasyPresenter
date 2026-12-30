@@ -19,6 +19,8 @@ struct Fake {
     hang: Mutex<()>,
     running: AtomicUsize,
     most: AtomicUsize,
+    /// "layout" or "403": how Bible Gateway fails.
+    broken: Mutex<&'static str>,
 }
 
 impl Fake {
@@ -33,11 +35,16 @@ impl Fake {
         if self.offline.load(Ordering::SeqCst) {
             return Err("no network".into());
         }
+        match *self.broken.lock().unwrap() {
+            "403" => return Err(ureq::Error::StatusCode(403).into()),
+            "layout" => return Ok(b"<div class=\"passage-new\">invented</div>".to_vec()),
+            _ => {}
+        }
         let (search, version) = url.split_once("?search=").unwrap().1.split_once("&version=").unwrap();
         let (book, place) = search.rsplit_once('+').unwrap();
         let (chapter, range) = place.split_once("%3A").map_or((place, None), |(c, r)| (c, Some(r)));
         let chapter: u16 = chapter.parse().unwrap();
-        let osis = match book { "John" => "John", "Psalms" => "Ps", "Jude" => "Jude", other => panic!("{other}") };
+        let osis = match book { "John" => "John", "Mark" => "Mark", "Psalms" => "Ps", "Jude" => "Jude", other => panic!("{other}") };
         let mut length = length(osis, chapter);
         // a translation whose chapter is one verse shorter
         if version == "LSB" {
@@ -52,6 +59,10 @@ impl Fake {
         };
         let mut page = format!("<div class=\"version-{version}\">");
         for n in start..=end {
+            // verses the editions leave out; AMP's is one that no edition should
+            if matches!((version, osis, chapter, n), ("ESV", "John", 5, 4) | ("ESV", "Mark", 9, 44 | 46) | ("AMP", "John", 5, 7)) {
+                continue;
+            }
             // NASB joins John 3:16 and 17
             if version == "NASB" && osis == "John" && n == 17 {
                 continue;
@@ -75,6 +86,8 @@ impl Fake {
 fn length(osis: &str, chapter: u16) -> u16 {
     match (osis, chapter) {
         ("John", 3) => 36,
+        ("John", 5) => 47,
+        ("Mark", 9) => 50,
         ("Jude", 1) => 25,
         ("Ps", 119) => 176,
         ("Ps", 78) => 72,
@@ -91,7 +104,8 @@ fn bible() -> String {
         json!({"chapter": n, "verses": verses})
     };
     json!({"books": [
-        {"name": "John", "chapters": [chapter("John", 3)]},
+        {"name": "John", "chapters": [chapter("John", 3), chapter("John", 5)]},
+        {"name": "Mark", "chapters": [chapter("Mark", 9)]},
         {"name": "Jude", "chapters": [chapter("Jude", 1)]},
         {"name": "Psalms", "chapters": [chapter("Ps", 78), chapter("Ps", 89), chapter("Ps", 119)]},
     ]})
@@ -193,7 +207,7 @@ impl Server {
     fn preview(&self, p: Value, translations: &str) -> Value {
         let mut body = self.look(&p, translations, None);
         let ticket = body["waiting"]["ticket"].as_u64();
-        for _ in 0..500 {
+        for _ in 0..1000 {
             if body["waiting"].is_null() {
                 return body;
             }
@@ -446,7 +460,7 @@ fn an_older_library_gains_the_saved_tables() {
     {
         let s = server(dir.path(), Duration::ZERO);
         assert_eq!(s.lib.setting("monitor").unwrap().as_deref(), Some("kept"));
-        assert_eq!(s.lib.verse_count("KJV").unwrap(), 361);
+        assert_eq!(s.lib.verse_count("KJV").unwrap(), 458);
         assert_eq!(texts(&s.preview(john(16, 16), "ESV"), 0), ["ESV invented 16"]);
     }
     let _again = Library::open(&path).unwrap();
@@ -496,4 +510,130 @@ fn the_new_routes_need_the_pin_and_info_lists_the_translations() {
     assert_eq!(s.post("/api/show", json!({"passage": john(1, 1), "translations": ["ESV"]})).0, 401);
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(s.fake.calls(), 0);
+}
+
+fn live(s: &Server) -> Value {
+    serde_json::to_value(s.hub.current()).unwrap()
+}
+
+fn numbers(screen: &Value, column: usize) -> Vec<u64> {
+    let verses = screen["columns"][column]["verses"].as_array().unwrap();
+    verses.iter().map(|v| v["n"].as_u64().unwrap()).collect()
+}
+
+#[test]
+fn blank_next_and_back_do_not_need_the_library_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = server(dir.path(), Duration::ZERO);
+    // a whole book: shown, but held only in memory
+    let shown = s.show(passage(65, 1, 1, 999), &["ESV"]);
+    assert_eq!(s.wait(&shown)["shown"], true);
+    let first = numbers(&live(&s), 0);
+    // four more of the kind push it out
+    for start in 21..=24 {
+        s.preview(passage(65, 1, start, 25), "ESV");
+    }
+    let (status, body) = s.post("/api/blank", json!({}));
+    assert_eq!((status, body["blank"].as_bool()), (200, Some(true)), "{body}");
+    s.post("/api/blank", json!({}));
+    let (status, next) = s.post("/api/next", json!({}));
+    assert_eq!((status, next["page"].as_u64()), (200, Some(1)), "{next}");
+    assert_eq!(numbers(&next, 0).last(), Some(&25));
+    let (_, back) = s.post("/api/back", json!({}));
+    assert_eq!(numbers(&back, 0), first);
+    // nor after the store has lost it
+    s.lib.with(|db| Ok(db.execute("DELETE FROM saved_verse", [])?)).unwrap();
+    s.hub.refresh();
+    assert_eq!(numbers(&live(&s), 0), first);
+    assert_eq!(s.post("/api/blank", json!({})).0, 200);
+}
+
+const LEFT_OUT: &str = "The ESV leaves out John 5:4.";
+
+#[test]
+fn a_verse_the_edition_leaves_out_is_said_and_the_rest_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let without = [1, 2, 3, 5, 6, 7, 8, 9];
+    {
+        let s = server(dir.path(), Duration::ZERO);
+        let body = s.show(passage(43, 5, 1, 9), &["ESV"]);
+        assert_eq!(s.wait(&body)["shown"], true);
+        let now = live(&s);
+        assert_eq!((numbers(&now, 0), now["warning"].as_str()), (without.to_vec(), Some(LEFT_OUT)), "{now}");
+        assert!(texts(&now, 0).iter().all(|t| t.starts_with("ESV invented")), "{now}");
+        assert_eq!(s.preview(passage(43, 5, 1, 9), "ESV")["warning"], LEFT_OUT);
+        // ending at it, the title still says what was asked
+        assert_eq!(s.preview(passage(43, 5, 3, 4), "ESV")["title"], "John 5:3-4");
+    }
+    let s = server(dir.path(), Duration::ZERO);
+    s.fake.offline.store(true, Ordering::SeqCst);
+    let preview = s.preview(passage(43, 5, 1, 9), "ESV");
+    assert_eq!((numbers(&preview, 0), preview["warning"].as_str()), (without.to_vec(), Some(LEFT_OUT)), "{preview}");
+    // beside an edition that has it, which shows it
+    let both = s.show(passage(43, 5, 1, 9), &["KJV", "ESV"]);
+    assert_eq!((numbers(&both, 0), numbers(&both, 1)), ((1..=9).collect(), without.to_vec()), "{both}");
+    assert_eq!(both["warning"], LEFT_OUT);
+    // alone it is only said, and nothing changes
+    let before = live(&s);
+    for (status, body) in [
+        s.post("/api/show", json!({"passage": passage(43, 5, 4, 4), "translations": ["ESV"]})),
+        s.get("/api/preview?book=43&chapter=5&start=4&end=4&translations=ESV"),
+    ] {
+        assert_eq!((status, body["error"].as_str()), (400, Some(LEFT_OUT)));
+    }
+    assert_eq!(live(&s), before);
+    assert_eq!(s.fake.calls(), 0);
+}
+
+#[test]
+fn a_left_out_verse_asked_alone_before_it_is_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = server(dir.path(), Duration::ZERO);
+    s.show(john(1, 1), &["KJV"]);
+    let body = s.show(passage(43, 5, 4, 4), &["ESV"]);
+    let end = s.wait(&body);
+    assert_eq!(end["dropped"], LEFT_OUT, "{end}");
+    assert_eq!(s.hub.current().title, "John 3:1");
+    let two = s.preview(passage(41, 9, 43, 48), "ESV");
+    assert_eq!(two["warning"], "The ESV leaves out Mark 9:44 and Mark 9:46.", "{two}");
+}
+
+#[test]
+fn any_other_absent_verse_or_a_failing_site_saves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = server(dir.path(), Duration::ZERO);
+    for (broken, translation, says) in [
+        ("", "AMP", "John 5:7 is missing from the AMP page. Show it"),
+        ("layout", "ESV", "did not return a ESV passage; the page may have changed. Show it"),
+        ("403", "LSB", "Bible Gateway answered with error 403. This passage isn't saved in LSB."),
+    ] {
+        *s.fake.broken.lock().unwrap() = broken;
+        let body = s.show(passage(43, 5, 1, 9), &[translation]);
+        let end = s.wait(&body);
+        let sentence = end["unsaved"]["sentence"].as_str().unwrap_or_default();
+        assert!(sentence.contains(says), "{end}");
+        assert_eq!(s.held(translation), 0);
+        assert_eq!(s.hub.current().kind, "empty");
+    }
+}
+
+#[test]
+fn play_cancels_a_pending_show() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = server(dir.path(), Duration::ZERO);
+    s.lib.with(|db| Ok(db.execute(
+        "INSERT INTO hymns(id, title, author, composer, tune, meter, source, lyrics, music)
+         VALUES (1, 'made up', '', '', '', '', '', 'la la', x'00')", [])?)).unwrap();
+    assert_eq!(s.post("/api/show", json!({"hymn": 1})).0, 200);
+    let play = json!({"hymn": 1, "verses": 1, "instrument": "piano"});
+    for (verse, path, body) in [(1, "/api/music", play), (2, "/api/media/play", json!({"serial": 0}))] {
+        let held = s.fake.hang.lock().unwrap();
+        let waiting = s.show(john(verse, verse), &["ESV"]);
+        until(|| s.fake.calls() == verse as usize);
+        s.post(path, body);
+        drop(held);
+        let end = s.wait(&waiting);
+        assert!(end["dropped"].is_string(), "{path}: {end}");
+        assert_eq!(s.hub.current().kind, "hymn", "{path}");
+    }
 }

@@ -155,21 +155,42 @@ impl Library {
         }
     }
 
+    /// Whether `p` can be had offline, after a restart too. Changes nothing.
+    pub fn ready(&self, translation: &str, p: &Passage) -> Result<bool> {
+        if !crate::saved::TRANSLATIONS.contains(&translation) {
+            return Ok(!self.verses(translation, p)?.is_empty());
+        }
+        let p = self.clamped(p)?;
+        self.with(|db| {
+            let permitted = crate::saved::is_permitted(db, translation)?
+                && db.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM saved_verse WHERE translation = ?1
+                     AND book = ?2 AND chapter = ?3 AND verse BETWEEN ?4 AND ?5)",
+                    params![translation, p.book, p.chapter, p.start, p.end],
+                    |r| r.get(0),
+                )?;
+            Ok(permitted || crate::saved::has(db, translation, &p)?)
+        })
+    }
+
+    /// The store first, so a permitted copy imported later wins over what is in memory.
     fn saved_verses(&self, translation: &str, p: &Passage) -> Result<Vec<Verse>> {
         let p = self.clamped(p)?;
-        let held = {
-            let mut held = self.unstored.lock().unwrap_or_else(PoisonError::into_inner);
-            let found = held.iter().position(|(t, q, _)| t == translation && *q == p);
-            found.map(|i| {
-                let entry = held.remove(i);
-                let verses = entry.2.clone();
-                held.push(entry);
-                verses
-            })
-        };
-        if let Some(verses) = held {
-            return Ok(verses);
+        let stored = self.stored_verses(translation, &p)?;
+        if !stored.is_empty() {
+            return Ok(stored);
         }
+        let mut held = self.unstored.lock().unwrap_or_else(PoisonError::into_inner);
+        let found = held.iter().position(|(t, q, _)| t == translation && *q == p);
+        Ok(found.map_or_else(Vec::new, |i| {
+            let entry = held.remove(i);
+            let verses = entry.2.clone();
+            held.push(entry);
+            verses
+        }))
+    }
+
+    fn stored_verses(&self, translation: &str, p: &Passage) -> Result<Vec<Verse>> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as i64);
@@ -195,7 +216,7 @@ impl Library {
                     return Ok(verses);
                 }
             }
-            Ok(match crate::saved::stored(db, translation, &p, now)? {
+            Ok(match crate::saved::stored(db, translation, p, now)? {
                 crate::saved::Found::Ready(verses) => {
                     let verses = verses.into_iter();
                     verses.map(|v| Verse { n: v.n, text: v.text }).collect()
@@ -228,7 +249,7 @@ impl Library {
                 crate::saved::Found::Ready(_)
             ))
         })?;
-        let stored = whole && !self.saved_verses(translation, p)?.is_empty();
+        let stored = whole && self.ready(translation, p)?;
         if !stored {
             let verses = verses.iter().map(|v| Verse { n: v.n, text: v.text.clone() });
             let mut held = self.unstored.lock().unwrap_or_else(PoisonError::into_inner);

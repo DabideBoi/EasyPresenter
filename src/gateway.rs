@@ -101,7 +101,11 @@ impl Gateway {
             hub,
             fetch,
             pause,
-            state: Mutex::default(),
+            // as if one had just ended: they stay apart over a restart too
+            state: Mutex::new(State {
+                last: Some(Instant::now()),
+                ..State::default()
+            }),
             wake: Notify::new(),
             started: AtomicBool::new(false),
         })
@@ -173,7 +177,9 @@ impl Gateway {
             return status.clone();
         }
         let left = state.last.map_or(Duration::ZERO, |l| self.pause.saturating_sub(l.elapsed()));
-        let seconds = left.as_secs() + u64::from(left.subsec_nanos() > 0);
+        let whole = |time: Duration| time.as_secs() + u64::from(time.subsec_nanos() > 0);
+        // one pause more for every request that goes before this one
+        let after = |requests: usize| whole(left + self.pause * requests as u32);
         if state.show.as_ref().is_some_and(|w| w.ticket == ticket) {
             // said at once, though the worker may be busy with a request
             if state.show.as_ref().is_some_and(|w| w.mark != mark) {
@@ -181,11 +187,15 @@ impl Gateway {
                 state.finish(ticket, something_else());
                 return something_else();
             }
-            return Status::Waiting { ticket, seconds };
+            return Status::Waiting { ticket, seconds: after(0) };
         }
-        if let Some(wish) = state.previews.iter_mut().find(|w| w.ticket == ticket) {
+        let show = usize::from(state.show.is_some());
+        let newer = state.previews.iter().rev().position(|w| w.ticket == ticket);
+        if let Some(newer) = newer
+            && let Some(wish) = state.previews.iter_mut().find(|w| w.ticket == ticket)
+        {
             wish.asked = Instant::now();
-            return Status::Waiting { ticket, seconds };
+            return Status::Waiting { ticket, seconds: after(show + newer) };
         }
         Status::Dropped("Not fetched. Tap the passage again.".into())
     }
@@ -213,7 +223,7 @@ impl Gateway {
     pub fn ahead(&self) -> Result<Vec<(Key, bool)>> {
         let mut list = Vec::new();
         for (translation, passage) in self.list()? {
-            let ready = !self.lib.verses(&translation, &passage)?.is_empty();
+            let ready = self.lib.ready(&translation, &passage)?;
             list.push(((translation, passage), ready));
         }
         Ok(list)
@@ -254,36 +264,49 @@ impl Gateway {
         if let Some(wish) = state.show.take() {
             if wish.mark != mark {
                 state.finish(wish.ticket, something_else());
-            } else if let Some(key) = self.missing(&wish.passage, &wish.translations)? {
-                next = Some(key);
-                state.show = Some(wish);
             } else {
-                let item = Item::Passage {
-                    passage: wish.passage,
-                    translations: wish.translations,
-                };
-                let shown = self.hub.apply_if(wish.mark, Command::Show(item))?.is_some();
-                let status = if shown { Status::Shown(true) } else { something_else() };
-                state.finish(wish.ticket, status);
-                return Ok(Step::Follow);
+                match self.missing(&wish.passage, &wish.translations) {
+                    Ok(Some(key)) => {
+                        next = Some(key);
+                        state.show = Some(wish);
+                    }
+                    Ok(None) => {
+                        let item = Item::Passage {
+                            passage: wish.passage,
+                            translations: wish.translations,
+                        };
+                        let status = match self.hub.apply_if(wish.mark, Command::Show(item)) {
+                            Ok(Some(_)) => Status::Shown(true),
+                            Ok(None) => something_else(),
+                            Err(e) => Status::Dropped(sentence(e)),
+                        };
+                        state.finish(wish.ticket, status);
+                        return Ok(Step::Follow);
+                    }
+                    Err(e) => state.finish(wish.ticket, Status::Dropped(sentence(e))),
+                }
             }
         }
         for wish in std::mem::take(&mut state.previews).into_iter().rev() {
             if wish.asked.elapsed() > ABANDONED {
                 let why = "Not fetched. Tap the passage again.";
                 state.finish(wish.ticket, Status::Dropped(why.into()));
-            } else if let Some(key) = self.missing(&wish.passage, &wish.translations)? {
-                next = next.or(Some(key));
-                state.previews.insert(0, wish);
             } else {
-                state.finish(wish.ticket, Status::Ready(true));
+                match self.missing(&wish.passage, &wish.translations) {
+                    Ok(Some(key)) => {
+                        next = next.or(Some(key));
+                        state.previews.insert(0, wish);
+                    }
+                    Ok(None) => state.finish(wish.ticket, Status::Ready(true)),
+                    Err(e) => state.finish(wish.ticket, Status::Dropped(sentence(e))),
+                }
             }
         }
         if next.is_none() && state.ahead_after.is_none_or(|at| at <= Instant::now()) {
             for key in self.list()? {
                 if is_saved(&key.0)
                     && !state.tried.contains(&key)
-                    && self.lib.verses(&key.0, &key.1)?.is_empty()
+                    && !self.lib.ready(&key.0, &key.1)?
                 {
                     next = Some(key);
                     break;
@@ -304,20 +327,31 @@ impl Gateway {
     /// One request, saved as far as the limits allow.
     fn get(&self, key: Key) {
         let (translation, passage) = &key;
-        let passage = self.lib.clamped(passage).unwrap_or(*passage);
+        let mut passage = self.lib.clamped(passage).unwrap_or(*passage);
+        // the verse before is asked for too: a page with nothing on it proves nothing
+        while passage.start > 1
+            && (passage.start..=passage.end)
+                .all(|n| saved::may_leave_out(passage.book, passage.chapter, n))
+        {
+            passage.start -= 1;
+        }
         let page = (self.fetch)(&saved::url(translation, &passage));
         self.lock().last = Some(Instant::now());
-        let mut offline = false;
+        // no network, a refusal or a check page: saving ahead rests
+        let rest;
         let done = match page {
             // still not there afterwards would mean asking for ever
-            Ok(page) => self.save(translation, &passage, &page).and_then(|()| {
-                match self.lib.verses(translation, &passage) {
-                    Ok(verses) if !verses.is_empty() => Ok(()),
-                    _ => Err(format!("The {translation} passage could not be kept.")),
-                }
-            }),
+            Ok(page) => {
+                rest = !saved::has_passage(&String::from_utf8_lossy(&page), translation);
+                self.save(translation, &passage, &page).and_then(|()| {
+                    match self.lib.verses(translation, &passage) {
+                        Ok(verses) if !verses.is_empty() => Ok(()),
+                        _ => Err(format!("The {translation} passage could not be kept.")),
+                    }
+                })
+            }
             Err(e) => {
-                offline = true;
+                rest = true;
                 eprintln!("Bible Gateway: {e}");
                 let status = match e.downcast_ref::<ureq::Error>() {
                     Some(ureq::Error::StatusCode(code)) => {
@@ -329,9 +363,9 @@ impl Gateway {
             }
         };
         let mut state = self.lock();
-        state.ahead_after = offline.then(|| Instant::now() + RETRY);
+        state.ahead_after = rest.then(|| Instant::now() + RETRY);
         // saved ahead: a page that cannot be read or kept is not asked for again and again
-        if !offline {
+        if !rest {
             state.tried.push(key.clone());
         }
         let Err(why) = done else {
@@ -357,13 +391,6 @@ impl Gateway {
 
     /// The error is a sentence for the control page.
     fn save(&self, translation: &str, passage: &Passage, page: &[u8]) -> std::result::Result<(), String> {
-        let sentence = |e: Box<dyn std::error::Error + Send + Sync>| {
-            eprintln!("Bible Gateway: {e}");
-            let text = e.to_string();
-            let mut rest = text.chars();
-            let first = rest.next().map(|c| c.to_ascii_uppercase());
-            format!("{}{}.", first.unwrap_or_default(), rest.as_str())
-        };
         let verses = saved::parse_page(&String::from_utf8_lossy(page), translation, passage)
             .map_err(sentence)?;
         let mut keep = self.list().map_err(sentence)?;
@@ -378,6 +405,15 @@ impl Gateway {
             .keep_fetched(translation, passage, &verses, &keep)
             .map_err(sentence)
     }
+}
+
+/// An error as a sentence for the control page.
+fn sentence(e: Box<dyn std::error::Error + Send + Sync>) -> String {
+    eprintln!("saved translations: {e}");
+    let text = e.to_string();
+    let mut rest = text.chars();
+    let first = rest.next().map(|c| c.to_ascii_uppercase());
+    format!("{}{}.", first.unwrap_or_default(), rest.as_str())
 }
 
 fn something_else() -> Status {
@@ -485,5 +521,124 @@ mod tests {
         gateway.save_ahead(&[kept.clone(), ("ESV".to_string(), john(1))]).unwrap();
         until(|| ready(&gateway) == [true, true]).await;
         assert!(lib.verses("ESV", &Passage { start: 2, end: 2, ..kept.1 }).unwrap().is_empty());
+    }
+
+    /// Fills ESV's 250 with verses that are listed, so nothing else can be stored.
+    fn full(lib: &Library) -> Key {
+        lib.with(|db| {
+            for v in 1..=250 {
+                db.execute("INSERT INTO saved_verse VALUES ('ESV', 19, 119, ?1, ?1, 'old', ?1)", [v])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        ("ESV".to_string(), Passage { book: 19, chapter: 119, start: 1, end: 250 })
+    }
+
+    #[test]
+    fn ready_offline_means_in_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = library(dir.path());
+        let kept = full(&lib);
+        let verse = saved::Verse { n: 1, text: "made up".into() };
+        lib.keep_fetched("ESV", &john(1), &[verse], std::slice::from_ref(&kept)).unwrap();
+        assert!(!lib.verses("ESV", &john(1)).unwrap().is_empty(), "held in memory");
+        let list = [("ESV".to_string(), john(1)), kept];
+        let (first, _) = gateway_stopped(&lib, Duration::ZERO);
+        first.save_ahead(&list).unwrap();
+        assert_eq!(ready(&first), [false, true]);
+        drop((first, lib));
+        let (again, _) = gateway_stopped(&library(dir.path()), Duration::ZERO);
+        assert_eq!(ready(&again), [false, true]);
+    }
+
+    #[tokio::test]
+    async fn looking_through_what_is_saved_ahead_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = library(dir.path());
+        let kept = full(&lib);
+        let (gateway, _) = gateway(&lib, Duration::ZERO, false);
+        gateway.save_ahead(&[kept]).unwrap();
+        let changes = || lib.with(|db| Ok(db.total_changes())).unwrap();
+        let before = changes();
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert_eq!(ready(&gateway), [true]);
+        assert_eq!(changes(), before);
+    }
+
+    #[tokio::test]
+    async fn the_first_request_after_a_start_waits_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = library(dir.path());
+        let pause = Duration::from_millis(500);
+        let started = Instant::now();
+        let (gateway, calls) = gateway(&lib, pause, false);
+        gateway.save_ahead(&[("ESV".to_string(), john(1))]).unwrap();
+        until(|| !calls.lock().unwrap().is_empty()).await;
+        assert!(calls.lock().unwrap()[0] - started >= pause);
+    }
+
+    #[tokio::test]
+    async fn a_page_without_a_passage_rests_saving_ahead() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = library(dir.path());
+        let count = Arc::new(Mutex::new(0));
+        let seen = count.clone();
+        let fetch: Fetch = Arc::new(move |_: &str| {
+            *seen.lock().unwrap() += 1;
+            Ok(b"<html>Are you a person?</html>".to_vec())
+        });
+        let hub = Arc::new(Hub::load(lib.clone()).unwrap());
+        let gateway = Gateway::new(lib.clone(), hub.clone(), fetch, Duration::from_millis(50));
+        gateway.start(&Stage::new(hub, None, Duration::ZERO));
+        gateway.save_ahead(&wanted()).unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(*count.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_error_while_settling_a_show_reaches_its_phone() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = library(dir.path());
+        let (gateway, _) = gateway(&lib, Duration::ZERO, false);
+        let nowhere = Passage { chapter: 4, ..john(1) };
+        let ticket = gateway.show(nowhere, vec!["ESV".into()]);
+        let why = Status::Dropped("There are no verses in that passage.".into());
+        until(|| gateway.status(ticket) == why).await;
+    }
+
+    #[test]
+    fn the_wait_told_counts_the_requests_in_front() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = library(dir.path());
+        let (gateway, _) = gateway_stopped(&lib, Duration::from_secs(10));
+        let seconds = |ticket| match gateway.status(ticket) {
+            Status::Waiting { seconds, .. } => seconds,
+            other => panic!("{other:?}"),
+        };
+        let older = gateway.preview(john(1), vec!["ESV".into()]);
+        let newer = gateway.preview(john(2), vec!["ESV".into()]);
+        assert_eq!((seconds(newer), seconds(older)), (10, 20));
+        let show = gateway.show(john(3), vec!["ESV".into()]);
+        assert_eq!((seconds(show), seconds(newer), seconds(older)), (10, 20, 30));
+    }
+
+    /// Without a worker.
+    fn gateway_stopped(lib: &Arc<Library>, pause: Duration) -> (Arc<Gateway>, Arc<Hub>) {
+        let hub = Arc::new(Hub::load(lib.clone()).unwrap());
+        let fetch: Fetch = Arc::new(|_: &str| Err("no network".into()));
+        (Gateway::new(lib.clone(), hub.clone(), fetch, pause), hub)
+    }
+
+    #[test]
+    fn a_permitted_copy_wins_over_what_is_held_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = library(dir.path());
+        let kept = full(&lib);
+        let verse = saved::Verse { n: 1, text: "fetched".into() };
+        lib.keep_fetched("ESV", &john(1), &[verse], &[kept]).unwrap();
+        let copy = r#"[{"book": 43, "chapter": 3, "verse": 1, "text": "permitted"}]"#;
+        lib.with(|db| saved::import_permitted(db, "ESV", copy, "a letter")).unwrap();
+        assert_eq!(lib.verses("ESV", &john(1)).unwrap()[0].text, "permitted");
     }
 }

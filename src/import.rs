@@ -109,7 +109,7 @@ fn fetch_within(url: &str, limit: Duration) -> Result<Vec<u8>> {
         .timeout_connect(Some(Duration::from_secs(30)))
         .timeout_global(Some(limit))
         .build()
-        .header("User-Agent", "easypresenter")
+        .header("User-Agent", "http-client/1.0")
         .call()?;
     // the Bibles are near ureq's 10 MB default limit
     Ok(response

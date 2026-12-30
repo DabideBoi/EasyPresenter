@@ -152,6 +152,40 @@ pub enum Report {
 
 /// The screen for `live`; a page past the end shows the last one.
 pub fn render(lib: &Library, live: &Live) -> Result<Screen> {
+    Ok(draw(lib, None, live)?.0)
+}
+
+/// A passage as read from the library, all its screens. That of the live item is held, so
+/// BLANK, NEXT and BACK do not depend on the library still having it.
+struct Gathered {
+    /// Widened to whole joined groups.
+    passage: Passage,
+    columns: Vec<Column>,
+    warning: String,
+    /// The verses editions leave out, as sentences.
+    left_out: String,
+}
+
+type Held = Option<(Item, Gathered)>;
+
+/// Draws from `held` if it is the same item, else reads the library and returns what to hold.
+fn draw(lib: &Library, held: Option<&(Item, Gathered)>, live: &Live) -> Result<(Screen, Held)> {
+    if let Item::Passage {
+        passage,
+        translations,
+    } = &live.item
+    {
+        if let Some((_, gathered)) = held.filter(|h| h.0 == live.item) {
+            return Ok((paginate(gathered, translations, live.page, live.blank)?, None));
+        }
+        let gathered = gather(lib, passage, translations)?;
+        let screen = paginate(&gathered, translations, live.page, live.blank)?;
+        return Ok((screen, Some((live.item.clone(), gathered))));
+    }
+    Ok((draw_other(lib, live)?, None))
+}
+
+fn draw_other(lib: &Library, live: &Live) -> Result<Screen> {
     match &live.item {
         Item::Empty => Ok(Screen {
             kind: "empty".into(),
@@ -189,20 +223,11 @@ pub fn render(lib: &Library, live: &Live) -> Result<Screen> {
             render_hymn(&hymn, live.page, live.blank)
         }
         Item::Definition { strongs } => render_definition(lib, strongs, live.page, live.blank),
-        Item::Passage {
-            passage,
-            translations,
-        } => render_passage(lib, passage, translations, live.page, live.blank),
+        Item::Passage { .. } => Err("a passage is drawn by `draw`".into()),
     }
 }
 
-fn render_passage(
-    lib: &Library,
-    passage: &Passage,
-    translations: &[String],
-    page: usize,
-    blank: bool,
-) -> Result<Screen> {
+fn gather(lib: &Library, passage: &Passage, translations: &[String]) -> Result<Gathered> {
     let passage = &lib.widened(passage, translations)?;
     let mut columns = Vec::new();
     for translation in translations {
@@ -216,7 +241,52 @@ fn render_passage(
             verses,
         });
     }
-    let warning = verse_count_warning(lib, passage, &columns)?;
+    let count = verse_count_warning(lib, passage, &columns)?;
+    let left_out: Vec<String> = columns.iter().filter_map(|c| leaves_out(passage, c)).collect();
+    let left_out = left_out.join(" ");
+    let warning = [count.as_str(), &left_out].join(" ").trim().to_string();
+    Ok(Gathered {
+        passage: *passage,
+        columns,
+        warning,
+        left_out,
+    })
+}
+
+/// "The ESV leaves out John 5:4.", if it does.
+fn leaves_out(passage: &Passage, column: &Column) -> Option<String> {
+    let names: Vec<String> = column
+        .verses
+        .iter()
+        .filter(|v| v.text == saved::LEFT_OUT_TEXT)
+        .map(|v| Passage { start: v.n, end: v.n, ..*passage }.display(false))
+        .collect();
+    let (last, rest) = names.split_last()?;
+    let names = match rest {
+        [] => last.clone(),
+        _ => format!("{} and {last}", rest.join(", ")),
+    };
+    Some(format!("The {} leaves out {names}.", column.translation))
+}
+
+fn paginate(
+    gathered: &Gathered,
+    translations: &[String],
+    page: usize,
+    blank: bool,
+) -> Result<Screen> {
+    let Gathered {
+        passage,
+        columns,
+        warning,
+        left_out,
+    } = gathered;
+    let mut columns = columns.clone();
+    let last = columns.iter().flat_map(|c| &c.verses).map(|v| v.n).max();
+    // never drawn, and the numbers around it stay as they are
+    for column in &mut columns {
+        column.verses.retain(|v| v.text != saved::LEFT_OUT_TEXT);
+    }
     // a joined verse has no text of its own: no screen may start at one
     let joined: BTreeSet<u16> = columns
         .iter()
@@ -236,7 +306,7 @@ fn render_passage(
     }
     // the title stops at the last verse there is; a whole chapter stays "John 3"
     let mut shown = *passage;
-    if let Some((&last, _)) = lengths.last_key_value()
+    if let Some(last) = last
         && (shown.start > 1 || shown.end < 999)
     {
         shown.end = shown.end.min(last);
@@ -253,7 +323,11 @@ fn render_passage(
         }
     }
     if starts.is_empty() {
-        return Err("there are no verses in that passage".into());
+        // the period is added again where errors are sent
+        return Err(match left_out.strip_suffix('.') {
+            Some(why) => why.into(),
+            None => "there are no verses in that passage".into(),
+        });
     }
 
     let page = page.min(starts.len() - 1);
@@ -271,7 +345,7 @@ fn render_passage(
         lines: Vec::new(),
         note: String::new(),
         word: None,
-        warning,
+        warning: warning.clone(),
         song: None,
         music: None,
         media: None,
@@ -539,6 +613,7 @@ pub enum Command {
 
 struct Inner {
     live: Live,
+    held: Held,
     music: Option<Music>,
     serial: u64,
     staged: Staged,
@@ -564,9 +639,9 @@ impl Hub {
             .setting(SETTING)?
             .and_then(|json| serde_json::from_str(&json).ok())
             .unwrap_or_default();
-        let (mut live, screen) = match render(&lib, &saved) {
-            Ok(screen) => (saved, screen),
-            Err(_) => (Live::default(), render(&lib, &Live::default())?),
+        let (mut live, (screen, held)) = match draw(&lib, None, &saved) {
+            Ok(drawn) => (saved, drawn),
+            Err(_) => (Live::default(), draw(&lib, None, &Live::default())?),
         };
         // the library may have shrunk since the save
         live.page = screen.page;
@@ -584,6 +659,7 @@ impl Hub {
             lib,
             live: Mutex::new(Inner {
                 live,
+                held,
                 music: None,
                 serial,
                 staged,
@@ -628,6 +704,7 @@ impl Hub {
         inner.acted += 1;
         let mut next = inner.live.clone();
         let interrupts = matches!(command, Command::Show(_) | Command::Blank);
+        let fresh = matches!(command, Command::Show(_));
         match command {
             Command::Show(item) => {
                 next = Live {
@@ -639,7 +716,12 @@ impl Hub {
             Command::Back => next.page = next.page.saturating_sub(1),
             Command::Blank => next.blank = !next.blank,
         }
-        let mut screen = render(&self.lib, &next)?;
+        // a Show reads the library anew; the rest keep to what is on screen
+        let held = inner.held.as_ref().filter(|_| !fresh);
+        let (mut screen, drawn) = draw(&self.lib, held, &next)?;
+        if drawn.is_some() {
+            inner.held = drawn;
+        }
         next.page = screen.page;
         let other_item = next.item != inner.live.item;
         if other_item {
@@ -663,8 +745,16 @@ impl Hub {
     /// Draws the screen again after a hymn was edited or deleted.
     pub fn refresh(&self) {
         let mut inner = self.lock();
-        let mut screen = match render(&self.lib, &inner.live) {
-            Ok(screen) => screen,
+        // anew, so an edit or an imported copy shows; else what is held
+        let drawn = draw(&self.lib, None, &inner.live)
+            .or_else(|_| draw(&self.lib, inner.held.as_ref(), &inner.live));
+        let mut screen = match drawn {
+            Ok((screen, held)) => {
+                if held.is_some() {
+                    inner.held = held;
+                }
+                screen
+            }
             Err(_) => {
                 inner.live = Live {
                     blank: inner.live.blank,
