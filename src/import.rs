@@ -489,7 +489,7 @@ mod tests {
         let (_dir, lib) = library();
         let nowhere = "http://127.0.0.1:1";
         let error = ensure_all(&lib, nowhere, nowhere, 2, |_| {}).unwrap_err();
-        assert_eq!(error.to_string(), OFFLINE);
+        assert_needs_internet(&lib, &*error);
     }
 
     #[test]
