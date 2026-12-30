@@ -348,10 +348,22 @@ fn is_snap_browser(browser: &Path) -> bool {
 
 // ── Launch args ──────────────────────────────────────────────────────────────
 
+/// In the profile folder: the DevTools port of the browser started last.
+pub const PORT_FILE: &str = "devtools-port";
+
+/// We choose the port: with `--remote-debugging-port=0` Chromium says it is automated
+/// (`navigator.webdriver`) and YouTube stops every video after about a minute.
+// shortcut: another program can take the port before Chromium does, leaving it without DevTools
+// until the next launch picks another; retry here if that is ever seen.
+fn free_port() -> std::io::Result<u16> {
+    Ok(std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
+}
+
 pub fn launch_args(
     desktop: Desktop,
     monitor: Option<&Monitor>,
     profile: &Path,
+    port: u16,
     url: &str,
 ) -> Vec<String> {
     let mut args = vec![
@@ -361,7 +373,7 @@ pub fn launch_args(
         "--no-first-run".to_string(),
         "--no-default-browser-check".to_string(),
         "--autoplay-policy=no-user-gesture-required".to_string(),
-        "--remote-debugging-port=0".to_string(),
+        format!("--remote-debugging-port={port}"),
         "--hide-crash-restore-bubble".to_string(),
     ];
 
@@ -439,6 +451,11 @@ impl ProjectorHandle {
     pub fn open(&self, monitor: Option<Monitor>) -> Result<()> {
         let generation = {
             let mut inner = self.inner.lock().unwrap();
+            // restarting a running browser would show the desktop on every screen
+            let running = inner.child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+            if running && inner.monitor == monitor {
+                return Ok(());
+            }
             inner.stop();
             inner.monitor = monitor;
             inner.generation
@@ -480,7 +497,11 @@ impl ProjectorHandle {
             add_hyprland_rules(name.as_deref());
             self.inner.lock().unwrap().ruled = Some(name);
         }
-        let args = launch_args(desktop, monitor.as_ref(), &profile, &url);
+        let port = free_port()?;
+        std::fs::create_dir_all(&profile)
+            .and_then(|()| std::fs::write(profile.join(PORT_FILE), port.to_string()))
+            .map_err(|e| format!("cannot write in {}: {e}", profile.display()))?;
+        let args = launch_args(desktop, monitor.as_ref(), &profile, port, &url);
 
         let mut inner = self.inner.lock().unwrap();
         if inner.generation != generation {
@@ -656,22 +677,28 @@ mod tests {
         };
         let url = "http://localhost:8080/projector";
 
-        let hypr_args = launch_args(Desktop::Hyprland, Some(&monitor), &profile, url);
+        let hypr_args = launch_args(Desktop::Hyprland, Some(&monitor), &profile, 40000, url);
         assert!(!hypr_args.iter().any(|a| a.contains("ozone-platform")));
         assert!(!hypr_args.iter().any(|a| a.contains("window-position")));
         assert_eq!(hypr_args.last().unwrap().as_str(), url);
 
-        let linux_args = launch_args(Desktop::Linux, Some(&monitor), &profile, url);
+        let linux_args = launch_args(Desktop::Linux, Some(&monitor), &profile, 40000, url);
         assert!(linux_args.iter().any(|a| a == "--ozone-platform=x11"));
         assert!(linux_args.iter().any(|a| a == "--window-position=1920,0"));
         assert_eq!(linux_args.last().unwrap().as_str(), url);
 
         assert!(linux_args.iter().any(|a| a == "--hide-crash-restore-bubble"));
 
-        let win_args = launch_args(Desktop::Windows, Some(&monitor), &profile, url);
+        let win_args = launch_args(Desktop::Windows, Some(&monitor), &profile, 40000, url);
         assert!(!win_args.iter().any(|a| a.contains("ozone-platform")));
         assert!(win_args.iter().any(|a| a == "--window-position=1920,0"));
         assert_eq!(win_args.last().unwrap().as_str(), url);
+
+        // port 0 makes Chromium say it is automated, and YouTube then stops the video
+        for args in [hypr_args, linux_args, win_args] {
+            assert!(args.iter().any(|a| a == "--remote-debugging-port=40000"), "{args:?}");
+            assert!(!args.iter().any(|a| a == "--remote-debugging-port=0"), "{args:?}");
+        }
     }
 
     #[test]
@@ -779,13 +806,21 @@ mod tests {
             std::thread::sleep(Duration::from_millis(3000));
         }
 
+        fn monitor(name: &str) -> Option<Monitor> {
+            Some(Monitor { name: name.into(), x: 0, y: 0, width: 1920, height: 1080, primary: true })
+        }
+
         #[test]
-        fn open_twice_leaves_one_child() {
+        fn open_again_keeps_the_browser_unless_the_monitor_differs() {
             let dir = tempfile::tempdir().unwrap();
             let (h, log) = stand_in(dir.path(), "exec sleep 30");
-            h.open(None).unwrap();
+            h.open(monitor("one")).unwrap();
             wait_for_launches(&log, 1);
-            h.open(None).unwrap();
+            let first = h.inner.lock().unwrap().child.as_ref().map(Child::id);
+            h.open(monitor("one")).unwrap();
+            assert_eq!(h.inner.lock().unwrap().child.as_ref().map(Child::id), first);
+            h.open(monitor("two")).unwrap();
+            assert_ne!(h.inner.lock().unwrap().child.as_ref().map(Child::id), first);
             wait_for_launches(&log, 2);
             settle();
             assert_eq!((pids(&log).len(), alive(&log)), (2, 1));
@@ -793,6 +828,21 @@ mod tests {
             h.close();
             assert_eq!(alive(&log), 0);
             assert!(!h.is_open());
+        }
+
+        #[test]
+        fn open_during_the_restart_wait_starts_the_browser_at_once() {
+            let dir = tempfile::tempdir().unwrap();
+            let (h, log) = stand_in(dir.path(), &format!("[ $(wc -l < \"$LOG\") -gt 1 ] || exit 1\n{STAY}"));
+            h.open(None).unwrap();
+            wait_for_launches(&log, 1);
+            std::thread::sleep(Duration::from_millis(600));
+            h.open(None).unwrap();
+            assert!(h.is_open());
+            wait_for_launches(&log, 2);
+            settle();
+            assert_eq!((pids(&log).len(), alive(&log)), (2, 1));
+            h.close();
         }
 
         #[test]
@@ -833,6 +883,25 @@ mod tests {
             settle();
             assert_eq!(pids(&log).len(), 5);
             assert!(!h.is_open());
+        }
+
+        #[test]
+        fn every_launch_writes_the_port_it_passes() {
+            let dir = tempfile::tempdir().unwrap();
+            let (h, log) = stand_in(dir.path(), STAY);
+            let file = dir.path().join("data/browser").join(PORT_FILE);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            for launch in 1..=2 {
+                std::fs::write(&file, "old").unwrap();
+                h.open(None).unwrap();
+                wait_for_launches(&log, launch);
+                let port: u16 = std::fs::read_to_string(&file).unwrap().parse().unwrap();
+                assert_ne!(port, 0);
+                let line = std::fs::read(format!("/proc/{}/cmdline", pids(&log)[launch - 1])).unwrap();
+                let wanted = format!("\0--remote-debugging-port={port}\0");
+                assert!(String::from_utf8_lossy(&line).contains(&wanted));
+                h.close(); // opening an open projector launches nothing
+            }
         }
 
         #[test]

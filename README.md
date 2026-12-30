@@ -33,7 +33,7 @@ It can:
 This computer has one screen as far as it knows, so a few seconds after every start the projector covers the program's window. You therefore work from your phone.
 
 1. A browser opens on this computer. If it does not, type the address after "First choose the PIN" into a browser on this computer.
-2. Before you choose the PIN, copy down the **Control page** address shown in the program's window.
+2. The browser may cover the program's window. Press **Alt+Tab** until you see it, copy down the **Control page** and **Follow along** addresses, then press **Alt+Tab** back to the browser before you choose the PIN.
 3. Choose a PIN of 4 to 8 digits. This works only on the church computer itself, not from a phone.
 4. The projector window opens. On your phone, open the Control page address and type the PIN.
 5. Save that page to the phone's home screen or bookmarks.
