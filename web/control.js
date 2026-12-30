@@ -342,7 +342,7 @@ async function openPreview(wanted) {
     $('preview-choice').hidden = true;
     if (shown.unsaved || shown.dropped) {
       $('show').disabled = true;
-      $('preview-note').textContent = shown.dropped || shown.unsaved.sentence;
+      $('preview-note').textContent = shown.dropped || shown.unsaved.sentence.replace('Show it in', 'Preview it in');
       if (shown.unsaved) offer($('preview-choice'), sends, [shown.unsaved.translation], openPreview);
       return;
     }
@@ -388,13 +388,15 @@ const fetchingText = (seconds) => (seconds
   ? `Getting it from Bible Gateway in ${seconds} seconds…`
   : 'Getting it from Bible Gateway…');
 
-let fetched = []; // the translations that are fetched as they are used
-const isFetched = (name) => fetched.indexOf(name) !== -1;
+// every other translation is fetched as it is used; known even when /api/info failed
+const isFetched = (name) => name !== 'KJV' && name !== 'ADB1905';
 
 // KJV or ADB1905 in place of `unwanted`: the operator chooses, nothing is switched by itself
 function offer(box, sends, unwanted, chose) {
   setChildren(box, ...['KJV', 'ADB1905'].map((name) => {
-    const button = make('button', name === 'KJV' ? 'Show it in KJV' : name);
+    // the preview's buttons only change the preview, and say so
+    const label = box.id === 'preview-choice' ? `Preview in ${name}` : name === 'KJV' ? 'Show it in KJV' : name;
+    const button = make('button', label);
     button.type = 'button';
     button.onclick = () => {
       const translations = sends.translations
@@ -1137,7 +1139,6 @@ onScreen((shown) => {
 // ── Settings ──
 
 function drawInfo(info) {
-  fetched = info.saved;
   const names = info.translations.concat(info.saved).map((name) => [name, name]);
   fillSelect($('copy-translation'), info.saved.map((name) => [name, name]), $('copy-translation').value);
   // the picker's own value first: storage may be blocked. An empty "second" is a chosen None.

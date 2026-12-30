@@ -261,7 +261,10 @@ impl Gateway {
                 state.finish(wish.ticket, taken_off());
             }
         }
-        state.ahead_after = None;
+        // a site that refused is left alone for the whole rest
+        if !state.refused {
+            state.ahead_after = None;
+        }
         state.looked = false;
         drop(state);
         self.wake.notify_one();
@@ -428,8 +431,12 @@ impl Gateway {
         };
         let stored = self.lib.ready(translation, &key.1).unwrap_or(false);
         let mut state = self.lock();
-        state.refused = refused;
-        state.ahead_after = rest.then(|| Instant::now() + if refused { REFUSED } else { RETRY });
+        // nor does a lost network, after the operator's own try, shorten that
+        let held = rest && !refused && state.refused && state.ahead_after.is_some_and(|at| at > Instant::now());
+        if !held {
+            state.refused = refused;
+            state.ahead_after = rest.then(|| Instant::now() + if refused { REFUSED } else { RETRY });
+        }
         state.looked = false;
         // the queue's rows may be ready now, or it has a rest to tell of
         self.hub.queue_changed();

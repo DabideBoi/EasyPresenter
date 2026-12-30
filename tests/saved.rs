@@ -878,23 +878,42 @@ fn adding_to_the_queue_does_not_ask_again_for_what_did_not_fit() {
 
 #[test]
 fn the_queue_says_that_saving_ahead_rests() {
-    for (broken, says) in [
-        ("", "Could not reach Bible Gateway. Trying again soon."),
-        ("403", "Bible Gateway would not send the passage. Trying again in a few minutes."),
-    ] {
+    let dir = tempfile::tempdir().unwrap();
+    let s = server(dir.path(), Duration::ZERO);
+    s.fake.offline.store(true, Ordering::SeqCst);
+    assert!(queue(&s)["resting"].is_null());
+    let told = s.hub.queue_number();
+    add(&s, john(16, 16), &["ESV"]);
+    until(|| queue(&s)["resting"] == "Could not reach Bible Gateway. Trying again soon.");
+    assert!(s.hub.queue_number() > told + 1, "pages are told after the request too");
+    // a change in the queue ends this rest
+    s.fake.offline.store(false, Ordering::SeqCst);
+    add(&s, john(17, 17), &["ESV"]);
+    until(|| rows(&s).iter().all(|r| r.ends_with("ready offline")));
+    assert!(queue(&s)["resting"].is_null());
+}
+
+#[test]
+fn a_refusal_rests_whatever_happens_to_the_queue() {
+    for broken in ["403", "layout"] {
         let dir = tempfile::tempdir().unwrap();
         let s = server(dir.path(), Duration::ZERO);
-        s.fake.offline.store(broken.is_empty(), Ordering::SeqCst);
         *s.fake.broken.lock().unwrap() = broken;
-        assert!(queue(&s)["resting"].is_null());
-        let told = s.hub.queue_number();
+        let says = "Bible Gateway would not send the passage. Trying again in a few minutes.";
         add(&s, john(16, 16), &["ESV"]);
         until(|| queue(&s)["resting"] == says);
-        assert!(s.hub.queue_number() > told + 1, "pages are told after the request too");
-        s.fake.offline.store(false, Ordering::SeqCst);
-        *s.fake.broken.lock().unwrap() = "";
         add(&s, john(17, 17), &["ESV"]);
-        until(|| rows(&s).iter().all(|r| r.ends_with("ready offline")));
-        assert!(queue(&s)["resting"].is_null());
+        let second = id(&s, 1);
+        assert_eq!(s.post("/api/queue/move", json!({"id": second, "up": true})).0, 200);
+        assert_eq!(s.post("/api/queue/remove", json!({"ids": [second]})).0, 200);
+        add(&s, john(18, 18), &["ESV"]);
+        std::thread::sleep(Duration::from_millis(1300));
+        assert_eq!((s.fake.calls(), queue(&s)["resting"].as_str()), (1, Some(says)), "{broken}");
+        // the operator may still try, and a lost network then does not shorten the rest
+        s.fake.offline.store(true, Ordering::SeqCst);
+        s.preview(john(1, 1), "ESV");
+        add(&s, john(19, 19), &["ESV"]);
+        std::thread::sleep(Duration::from_millis(1300));
+        assert_eq!((s.fake.calls(), queue(&s)["resting"].as_str()), (2, Some(says)), "{broken}");
     }
 }
