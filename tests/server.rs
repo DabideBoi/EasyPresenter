@@ -44,7 +44,7 @@ fn server_on(pause: Duration, fetch: fn(&str) -> easypresenter::Result<Vec<u8>>)
         words: Arc::clone(&words),
         hub: hub.clone(),
         projector: None,
-        follow_url: "http://192.168.1.2:8080/".into(),
+        follow_url: Arc::new(|| "http://192.168.1.2:8080/".into()),
         data: dir.path().into(),
         fetch: Arc::new(fetch),
         pause,

@@ -134,7 +134,7 @@ fn server(dir: &Path, pause: Duration) -> Server {
         lib: lib.clone(),
         hub: hub.clone(),
         projector: None,
-        follow_url: String::new(),
+        follow_url: Arc::new(String::new),
         data: dir.into(),
         fetch: Arc::new(|_| Err("no network".into())),
         pause: Duration::ZERO,

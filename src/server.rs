@@ -54,7 +54,8 @@ pub struct App {
     pub lib: Arc<Library>,
     pub hub: Arc<Hub>,
     pub projector: Option<ProjectorHandle>,
-    pub follow_url: String,
+    /// Where phones reach this computer, asked each time: a restarted router may give a new one.
+    pub follow_url: Arc<dyn Fn() -> String + Send + Sync>,
     /// Where the sound bank and rendered music are kept.
     pub data: PathBuf,
     pub fetch: Fetch,
@@ -1080,7 +1081,7 @@ struct Info {
 
 fn read_info(app: &App) -> Answer<Json<Info>> {
     Ok(Json(Info {
-        follow_url: app.follow_url.clone(),
+        follow_url: (app.follow_url)(),
         translations: stored(&app.lib)?,
         monitors: platform::monitors(),
         monitor: app.lib.setting(MONITOR)?,
@@ -1135,7 +1136,7 @@ async fn projector(State(shared): S, body: Body<Projector>) -> Answer<Json<Info>
 }
 
 async fn qr(State(shared): S) -> Answer<impl IntoResponse> {
-    let code = qrcode::QrCode::new(&shared.app.follow_url).map_err(broken)?;
+    let code = qrcode::QrCode::new((shared.app.follow_url)()).map_err(broken)?;
     let svg = code.render::<qrcode::render::svg::Color>().build();
     Ok(([(header::CONTENT_TYPE, "image/svg+xml")], svg))
 }
@@ -1948,7 +1949,7 @@ mod tests {
             lib: lib.clone(),
             hub: Arc::new(Hub::load(lib.clone()).unwrap()),
             projector: None,
-            follow_url: String::new(),
+            follow_url: Arc::new(String::new),
             data: dir.into(),
             fetch: Arc::new(|_| Err("no network".into())),
             pause: Duration::ZERO,
@@ -2136,6 +2137,20 @@ mod tests {
             panic!("believed");
         };
         assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn the_address_for_phones_is_looked_up_each_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Arc::new(Mutex::new("http://10.0.0.1:7777/".to_string()));
+        let mut app = shared(dir.path()).app.clone();
+        let asked = now.clone();
+        app.follow_url = Arc::new(move || asked.lock().unwrap().clone());
+        let code = |app: &App| read_info(app).map(|info| info.0.follow_url).ok();
+        assert_eq!(code(&app).as_deref(), Some("http://10.0.0.1:7777/"));
+        // the router restarted
+        *now.lock().unwrap() = "http://10.0.0.2:7777/".into();
+        assert_eq!(code(&app).as_deref(), Some("http://10.0.0.2:7777/"));
     }
 
     #[test]
