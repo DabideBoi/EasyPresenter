@@ -1,4 +1,6 @@
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -117,20 +119,34 @@ pub fn parse_windows(text: &str) -> Vec<Monitor> {
     monitors
 }
 
+/// Run a helper program and return its output, or None if it fails to start or takes too long.
+// shortcut: output is read after exit, so it must fit the pipe buffer (64 KB).
+fn output_within(command: &mut Command, limit: Duration) -> Option<String> {
+    let mut child = command.stdout(Stdio::piped()).spawn().ok()?;
+    let end = Instant::now() + limit;
+    while matches!(child.try_wait(), Ok(None)) {
+        if Instant::now() >= end {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut out = Vec::new();
+    child.stdout.take()?.read_to_end(&mut out).ok()?;
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
+const HELPER_LIMIT: Duration = Duration::from_secs(3);
+
 /// Query the OS for connected monitors.
 pub fn monitors() -> Vec<Monitor> {
     match desktop() {
         Desktop::Hyprland => {
-            let out = std::process::Command::new("hyprctl")
-                .args(["monitors", "-j"])
-                .output();
-            if let Ok(o) = out {
-                let v = parse_hyprctl(&String::from_utf8_lossy(&o.stdout));
-                if !v.is_empty() {
-                    return v;
-                }
-            }
-            xrandr_monitors()
+            let mut hyprctl = Command::new("hyprctl");
+            let out = output_within(hyprctl.args(["monitors", "-j"]), HELPER_LIMIT);
+            let v = out.map(|o| parse_hyprctl(&o)).unwrap_or_default();
+            if v.is_empty() { xrandr_monitors() } else { v }
         }
         Desktop::Linux => xrandr_monitors(),
         Desktop::Windows => win_monitors(),
@@ -139,14 +155,10 @@ pub fn monitors() -> Vec<Monitor> {
 
 #[cfg(target_os = "linux")]
 fn xrandr_monitors() -> Vec<Monitor> {
-    let out = std::process::Command::new("xrandr")
-        .arg("--listmonitors")
-        .output();
-    if let Ok(o) = out {
-        let text = String::from_utf8_lossy(&o.stdout);
-        return parse_xrandr(&text);
-    }
-    Vec::new()
+    let mut xrandr = Command::new("xrandr");
+    output_within(xrandr.arg("--listmonitors"), HELPER_LIMIT)
+        .map(|o| parse_xrandr(&o))
+        .unwrap_or_default()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -157,14 +169,10 @@ fn xrandr_monitors() -> Vec<Monitor> {
 #[cfg(target_os = "windows")]
 fn win_monitors() -> Vec<Monitor> {
     let script = r#"Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Screen]::AllScreens | ForEach-Object { "$($_.DeviceName)|$($_.Bounds.X)|$($_.Bounds.Y)|$($_.Bounds.Width)|$($_.Bounds.Height)|$($_.Primary)" }"#;
-    let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", script])
-        .output();
-    if let Ok(o) = out {
-        let text = String::from_utf8_lossy(&o.stdout);
-        return parse_windows(&text);
-    }
-    Vec::new()
+    let mut powershell = Command::new("powershell");
+    output_within(powershell.args(["-NoProfile", "-Command", script]), HELPER_LIMIT)
+        .map(|o| parse_windows(&o))
+        .unwrap_or_default()
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -205,7 +213,7 @@ pub fn find_browser() -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
     {
         for name in &["chromium", "chromium-browser"] {
-            if let Ok(out) = std::process::Command::new("which").arg(name).output()
+            if let Ok(out) = Command::new("which").arg(name).output()
                 && out.status.success()
             {
                 let path = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim().to_string());
@@ -254,11 +262,15 @@ pub fn data_dir() -> PathBuf {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-            PathBuf::from(xdg).join("easypresenter")
-        } else {
-            dirs_home().join(".local/share/easypresenter")
-        }
+        linux_data_dir(std::env::var("XDG_DATA_HOME").ok(), dirs_home())
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn linux_data_dir(xdg: Option<String>, home: PathBuf) -> PathBuf {
+    match xdg.filter(|x| !x.is_empty()) {
+        Some(x) => PathBuf::from(x).join("easypresenter"),
+        None => home.join(".local/share/easypresenter"),
     }
 }
 
@@ -272,7 +284,7 @@ fn dirs_home() -> PathBuf {
 }
 
 /// Returns the browser profile directory, using the snap path if the browser is snap-based.
-pub fn profile_dir(browser: &std::path::Path, data: &std::path::Path) -> PathBuf {
+pub fn profile_dir(browser: &Path, data: &Path) -> PathBuf {
     if is_snap_browser(browser) {
         #[cfg(not(target_os = "windows"))]
         {
@@ -287,24 +299,22 @@ pub fn profile_dir(browser: &std::path::Path, data: &std::path::Path) -> PathBuf
     }
 }
 
-fn is_snap_browser(browser: &std::path::Path) -> bool {
-    // Check if the path itself is under /snap/
-    if browser.starts_with("/snap/") {
-        return true;
+fn is_snap_browser(browser: &Path) -> bool {
+    // One link at a time: /snap/bin/chromium itself links on to /usr/bin/snap.
+    let mut path = browser.to_path_buf();
+    for _ in 0..40 {
+        if path.starts_with("/snap/") {
+            return true;
+        }
+        let Ok(target) = std::fs::read_link(&path) else { break };
+        path = path.parent().map(|dir| dir.join(&target)).unwrap_or(target);
     }
-    // Resolve symlink
-    if let Ok(resolved) = std::fs::canonicalize(browser)
-        && resolved.starts_with("/snap/")
-    {
-        return true;
+    // Ubuntu's chromium-browser is a script that starts the snap.
+    let mut head = Vec::new();
+    if let Ok(file) = std::fs::File::open(&path) {
+        let _ = file.take(4096).read_to_end(&mut head);
     }
-    // Check if it's a script mentioning /snap/bin/chromium (Ubuntu's chromium-browser wrapper)
-    if let Ok(contents) = std::fs::read_to_string(browser)
-        && contents.contains("/snap/bin/chromium")
-    {
-        return true;
-    }
-    false
+    head.starts_with(b"#!") && String::from_utf8_lossy(&head).contains("/snap/bin/chromium")
 }
 
 // ── Launch args ──────────────────────────────────────────────────────────────
@@ -312,7 +322,7 @@ fn is_snap_browser(browser: &std::path::Path) -> bool {
 pub fn launch_args(
     desktop: Desktop,
     monitor: Option<&Monitor>,
-    profile: &std::path::Path,
+    profile: &Path,
     url: &str,
 ) -> Vec<String> {
     let mut args = vec![
@@ -323,6 +333,7 @@ pub fn launch_args(
         "--no-default-browser-check".to_string(),
         "--autoplay-policy=no-user-gesture-required".to_string(),
         "--remote-debugging-port=0".to_string(),
+        "--hide-crash-restore-bubble".to_string(),
     ];
 
     match desktop {
@@ -351,14 +362,32 @@ pub fn launch_args(
 #[derive(Clone)]
 pub struct ProjectorHandle {
     inner: Arc<Mutex<ProjectorInner>>,
+    /// One launch at a time, so a stale one cannot end a newer browser. close never takes it.
+    launching: Arc<Mutex<()>>,
 }
 
 struct ProjectorInner {
     url: String,
     data: PathBuf,
-    child: Option<std::process::Child>,
+    child: Option<Child>,
     monitor: Option<Monitor>,
-    closed: bool,
+    /// Bumped by open and close. A watcher or launch holding an older number stops.
+    generation: u64,
+    /// Monitor name the Hyprland rules were last added for.
+    ruled: Option<Option<String>>,
+    /// None: search for one. Tests set a stand-in program.
+    browser: Option<PathBuf>,
+    desktop: Desktop,
+}
+
+impl ProjectorInner {
+    fn stop(&mut self) {
+        self.generation += 1;
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 impl ProjectorHandle {
@@ -369,138 +398,146 @@ impl ProjectorHandle {
                 data,
                 child: None,
                 monitor: None,
-                closed: false,
+                generation: 0,
+                ruled: None,
+                browser: None,
+                desktop: desktop(),
             })),
+            launching: Arc::default(),
         }
     }
 
     pub fn open(&self, monitor: Option<Monitor>) -> Result<()> {
-        let mut inner = self.inner.lock().unwrap();
-        inner.closed = false;
-        inner.monitor = monitor;
-        // Kill any existing child
-        if let Some(child) = inner.child.as_mut() {
-            let _ = child.kill();
-            let _ = child.wait();
+        let generation = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.stop();
+            inner.monitor = monitor;
+            inner.generation
+        };
+        if self.launch(generation)? {
+            let handle = self.clone();
+            std::thread::spawn(move || handle.watch(generation));
         }
-        inner.child = None;
-        drop(inner);
-
-        // Launch and start watcher
-        let handle = self.clone();
-        launch_and_watch(handle);
         Ok(())
     }
 
     pub fn close(&self) {
-        let mut inner = self.inner.lock().unwrap();
-        inner.closed = true;
-        if let Some(child) = inner.child.as_mut() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        inner.child = None;
+        self.inner.lock().unwrap().stop();
     }
 
     pub fn is_open(&self) -> bool {
         let mut inner = self.inner.lock().unwrap();
-        if inner.closed {
-            return false;
-        }
-        if let Some(child) = inner.child.as_mut() {
-            match child.try_wait() {
-                Ok(None) => return true,   // still running
-                Ok(Some(_)) => {}          // exited
-                Err(_) => {}
+        inner.child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)))
+    }
+
+    /// Start the browser. Ok(false): a later open or close took over, so nothing was started.
+    fn launch(&self, generation: u64) -> Result<bool> {
+        let _one = self.launching.lock().unwrap();
+        // Everything slow happens before taking the state lock for the spawn.
+        let (browser, data, url, monitor, desktop, ruled) = {
+            let i = self.inner.lock().unwrap();
+            if i.generation != generation {
+                return Ok(false);
             }
+            (i.browser.clone(), i.data.clone(), i.url.clone(), i.monitor.clone(), i.desktop, i.ruled.clone())
+        };
+        let browser = browser.or_else(find_browser).ok_or("no browser found")?;
+        let profile = profile_dir(&browser, &data);
+        let pid_file = data.join("browser.pid");
+        end_left_over(&pid_file, &profile);
+        let _ = std::fs::remove_file(profile.join("DevToolsActivePort"));
+        let name = monitor.as_ref().map(|m| m.name.clone());
+        if desktop == Desktop::Hyprland && ruled.as_ref() != Some(&name) {
+            add_hyprland_rules(name.as_deref());
+            self.inner.lock().unwrap().ruled = Some(name);
         }
-        false
-    }
-}
+        let args = launch_args(desktop, monitor.as_ref(), &profile, &url);
 
-fn spawn_browser(inner: &mut ProjectorInner) -> std::result::Result<std::process::Child, std::io::Error> {
-    let browser = find_browser().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::NotFound, "no browser found")
-    })?;
-    let profile = profile_dir(&browser, &inner.data);
-    let desktop = desktop();
-
-    // Hyprland: set windowrules before launch
-    #[cfg(target_os = "linux")]
-    if desktop == Desktop::Hyprland {
-        if let Some(m) = &inner.monitor {
-            let _ = std::process::Command::new("hyprctl")
-                .args(["keyword", "windowrule", &format!("monitor {}, class:^(ep-proj)$", m.name)])
-                .status();
+        let mut inner = self.inner.lock().unwrap();
+        if inner.generation != generation {
+            return Ok(false);
         }
-        let _ = std::process::Command::new("hyprctl")
-            .args(["keyword", "windowrule", "fullscreen, class:^(ep-proj)$"])
-            .status();
+        let child = Command::new(&browser)
+            .args(&args)
+            .spawn()
+            .map_err(|e| format!("cannot start {}: {e}", browser.display()))?;
+        let saved = std::fs::create_dir_all(&data)
+            .and_then(|()| std::fs::write(&pid_file, child.id().to_string()));
+        if let Err(e) = saved {
+            eprintln!("easypresenter: cannot save the browser's process id: {e}");
+        }
+        inner.child = Some(child);
+        Ok(true)
     }
 
-    let args = launch_args(desktop, inner.monitor.as_ref(), &profile, &inner.url);
-    std::process::Command::new(&browser).args(&args).spawn()
-}
-
-fn launch_and_watch(handle: ProjectorHandle) {
-    std::thread::spawn(move || {
-        let mut exit_times: Vec<Instant> = Vec::new();
-
+    /// Restart the browser when it exits by itself, until open or close is called.
+    fn watch(&self, generation: u64) {
+        let mut exits: Vec<Instant> = Vec::new();
         loop {
-            // Launch
-            {
-                let mut inner = handle.inner.lock().unwrap();
-                if inner.closed {
-                    break;
-                }
-                match spawn_browser(&mut inner) {
-                    Ok(child) => inner.child = Some(child),
-                    Err(e) => {
-                        eprintln!("easypresenter: browser launch failed: {e}");
-                        break;
-                    }
-                }
-            }
-
-            // Wait for exit
-            loop {
-                std::thread::sleep(Duration::from_millis(200));
-                let mut inner = handle.inner.lock().unwrap();
-                if inner.closed {
+            std::thread::sleep(Duration::from_millis(200));
+            let status = {
+                let mut inner = self.inner.lock().unwrap();
+                if inner.generation != generation {
                     return;
                 }
-                if let Some(child) = inner.child.as_mut() {
-                    match child.try_wait() {
-                        Ok(None) => continue,
-                        _ => break,
-                    }
-                } else {
-                    break;
+                match inner.child.as_mut().map(Child::try_wait) {
+                    Some(Ok(Some(status))) => status,
+                    _ => continue,
                 }
+            };
+            exits.push(Instant::now());
+            exits.retain(|t| t.elapsed() < Duration::from_secs(60));
+            if exits.len() >= 5 {
+                eprintln!("easypresenter: browser exited 5 times in one minute ({status}); giving up");
+                return;
             }
-
-            {
-                let inner = handle.inner.lock().unwrap();
-                if inner.closed {
-                    return;
-                }
-            }
-
-            let now = Instant::now();
-            exit_times.push(now);
-            // Keep only exits within the last minute
-            exit_times.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
-
-            if exit_times.len() >= 5 {
-                eprintln!(
-                    "easypresenter: browser exited 5 times in one minute; giving up"
-                );
-                break;
-            }
-
             std::thread::sleep(Duration::from_secs(2));
+            // A failed restart leaves the exited child, so it counts as another exit.
+            if let Err(e) = self.launch(generation) {
+                eprintln!("easypresenter: browser restart failed: {e}");
+            }
         }
-    });
+    }
+}
+
+/// A browser left running by a killed program would swallow the next launch, so end it.
+#[cfg(target_os = "linux")]
+fn end_left_over(pid_file: &Path, profile: &Path) {
+    let Some(pid) = std::fs::read_to_string(pid_file).ok().and_then(|s| s.trim().parse::<u32>().ok())
+    else {
+        return;
+    };
+    // The id may belong to another program by now; only our profile folder proves it is ours.
+    let ours = || {
+        let marker = format!("--user-data-dir={}", profile.display());
+        std::fs::read(format!("/proc/{pid}/cmdline"))
+            .is_ok_and(|c| String::from_utf8_lossy(&c).contains(&marker))
+    };
+    if !ours() {
+        return;
+    }
+    let _ = Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+    let end = Instant::now() + HELPER_LIMIT;
+    while ours() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+// shortcut: a browser left by a killed program is not ended here, so close it by hand;
+// check the saved id and its command line when Windows becomes a real target.
+#[cfg(not(target_os = "linux"))]
+fn end_left_over(_pid_file: &Path, _profile: &Path) {}
+
+/// These rules last until Hyprland reloads.
+fn add_hyprland_rules(monitor: Option<&str>) {
+    let rule = |rule: String| {
+        let mut hyprctl = Command::new("hyprctl");
+        output_within(hyprctl.args(["keyword", "windowrule", &rule]), HELPER_LIMIT);
+    };
+    if let Some(name) = monitor {
+        rule(format!("monitor {name}, class:^(ep-proj)$"));
+    }
+    rule("fullscreen, class:^(ep-proj)$".to_string());
 }
 
 // ── Keep awake ───────────────────────────────────────────────────────────────
@@ -600,6 +637,8 @@ mod tests {
         assert!(linux_args.iter().any(|a| a == "--window-position=1920,0"));
         assert_eq!(linux_args.last().unwrap().as_str(), url);
 
+        assert!(linux_args.iter().any(|a| a == "--hide-crash-restore-bubble"));
+
         let win_args = launch_args(Desktop::Windows, Some(&monitor), &profile, url);
         assert!(!win_args.iter().any(|a| a.contains("ozone-platform")));
         assert!(win_args.iter().any(|a| a == "--window-position=1920,0"));
@@ -619,5 +658,198 @@ mod tests {
         let normal_browser = PathBuf::from("/usr/bin/chromium");
         let p2 = profile_dir(&normal_browser, &data);
         assert_eq!(p2, data.join("browser"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snap_through_links_and_scripts() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        symlink("/snap/bin/chromium", path("direct")).unwrap();
+        symlink("direct", path("chain")).unwrap();
+        std::fs::write(path("script"), "#!/bin/sh\nexec /snap/bin/chromium \"$@\"\n").unwrap();
+        std::fs::write(path("binary"), "ELF /snap/bin/chromium").unwrap();
+        let late = format!("#!/bin/sh\n{}/snap/bin/chromium", " ".repeat(5000));
+        std::fs::write(path("late"), late).unwrap();
+        symlink("script", path("to-script")).unwrap();
+        for name in ["direct", "chain", "script", "to-script"] {
+            assert!(is_snap_browser(&path(name)), "{name}");
+        }
+        for name in ["binary", "late", "missing"] {
+            assert!(!is_snap_browser(&path(name)), "{name}");
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn empty_xdg_data_home_is_ignored() {
+        let home = PathBuf::from("/home/u");
+        let fallback = home.join(".local/share/easypresenter");
+        assert_eq!(linux_data_dir(Some(String::new()), home.clone()), fallback);
+        assert_eq!(linux_data_dir(None, home.clone()), fallback);
+        assert_eq!(linux_data_dir(Some("/d".into()), home), PathBuf::from("/d/easypresenter"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slow_helper_is_given_up() {
+        let start = Instant::now();
+        let out = output_within(Command::new("sleep").arg("10"), Duration::from_millis(100));
+        assert!(out.is_none() && start.elapsed() < Duration::from_secs(2));
+        let out = output_within(Command::new("echo").arg("hi"), HELPER_LIMIT);
+        assert_eq!(out.as_deref(), Some("hi\n"));
+    }
+
+    #[cfg(target_os = "linux")]
+    mod lifecycle {
+        use super::*;
+        use std::os::unix::process::CommandExt;
+
+        /// Stays up with its arguments still on its command line, as a browser does.
+        const STAY: &str = "while :; do sleep 0.2; done";
+
+        /// A shell script standing in for the browser: logs its pid, then runs `body`.
+        fn stand_in(dir: &Path, body: &str) -> (ProjectorHandle, PathBuf) {
+            let (script, log) = (dir.join("fake"), dir.join("log"));
+            let text = format!("#!/bin/sh\nLOG='{}'\necho $$ >> \"$LOG\"\n{body}\n", log.display());
+            // Written by another process, so no write handle of ours can cause "text file busy".
+            let ok = Command::new("sh")
+                .args(["-c", "printf %s \"$1\" > \"$2\" && chmod +x \"$2\"", "sh", &text])
+                .arg(&script)
+                .status()
+                .unwrap();
+            assert!(ok.success());
+            let h = ProjectorHandle::new("http://127.0.0.1:1/".into(), dir.join("data"));
+            let mut inner = h.inner.lock().unwrap();
+            inner.browser = Some(script);
+            inner.desktop = Desktop::Linux; // never touches hyprctl
+            drop(inner);
+            (h, log)
+        }
+
+        fn pids(log: &Path) -> Vec<u32> {
+            let text = std::fs::read_to_string(log).unwrap_or_default();
+            text.lines().filter_map(|l| l.parse().ok()).collect()
+        }
+
+        fn alive(log: &Path) -> usize {
+            pids(log).iter().filter(|p| Path::new(&format!("/proc/{p}")).exists()).count()
+        }
+
+        fn wait_for_launches(log: &Path, n: usize) {
+            let end = Instant::now() + Duration::from_secs(20);
+            while pids(log).len() < n {
+                assert!(Instant::now() < end, "only {} launches", pids(log).len());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        /// Longer than the restart wait.
+        fn settle() {
+            std::thread::sleep(Duration::from_millis(3000));
+        }
+
+        #[test]
+        fn open_twice_leaves_one_child() {
+            let dir = tempfile::tempdir().unwrap();
+            let (h, log) = stand_in(dir.path(), "exec sleep 30");
+            h.open(None).unwrap();
+            wait_for_launches(&log, 1);
+            h.open(None).unwrap();
+            wait_for_launches(&log, 2);
+            settle();
+            assert_eq!((pids(&log).len(), alive(&log)), (2, 1));
+            assert!(h.is_open());
+            h.close();
+            assert_eq!(alive(&log), 0);
+            assert!(!h.is_open());
+        }
+
+        #[test]
+        fn close_then_open_during_restart_wait_leaves_one_child() {
+            let dir = tempfile::tempdir().unwrap();
+            let (h, log) = stand_in(dir.path(), &format!("[ $(wc -l < \"$LOG\") -gt 1 ] || exit 1\n{STAY}"));
+            h.open(None).unwrap();
+            wait_for_launches(&log, 1);
+            std::thread::sleep(Duration::from_millis(600));
+            h.close();
+            h.open(None).unwrap();
+            settle();
+            assert_eq!((pids(&log).len(), alive(&log)), (2, 1));
+            h.close();
+            assert_eq!(alive(&log), 0);
+        }
+
+        #[test]
+        fn close_stops_restarts() {
+            let dir = tempfile::tempdir().unwrap();
+            let (h, log) = stand_in(dir.path(), "exit 1");
+            h.open(None).unwrap();
+            wait_for_launches(&log, 1);
+            std::thread::sleep(Duration::from_millis(600));
+            let start = Instant::now();
+            h.close();
+            assert!(start.elapsed() < Duration::from_millis(500));
+            settle();
+            assert_eq!(pids(&log).len(), 1);
+        }
+
+        #[test]
+        fn five_quick_exits_give_up() {
+            let dir = tempfile::tempdir().unwrap();
+            let (h, log) = stand_in(dir.path(), "exit 3");
+            h.open(None).unwrap();
+            wait_for_launches(&log, 5);
+            settle();
+            assert_eq!(pids(&log).len(), 5);
+            assert!(!h.is_open());
+        }
+
+        #[test]
+        fn missing_program_is_an_error() {
+            let dir = tempfile::tempdir().unwrap();
+            let (h, _) = stand_in(dir.path(), "");
+            h.inner.lock().unwrap().browser = Some(dir.path().join("nope"));
+            assert!(h.open(None).is_err());
+            assert!(!h.is_open());
+        }
+
+        /// A `sleep` whose command line is `first_arg 30`.
+        fn sleeper(first_arg: &str) -> std::process::Child {
+            Command::new("sleep").arg0(first_arg).arg("30").spawn().unwrap()
+        }
+
+        #[test]
+        fn saved_pid_is_ended_only_when_it_is_our_browser() {
+            let dir = tempfile::tempdir().unwrap();
+            let (h, log) = stand_in(dir.path(), "exec sleep 30");
+            let data = dir.path().join("data");
+            std::fs::create_dir_all(data.join("browser")).unwrap();
+            std::fs::write(data.join("browser/DevToolsActivePort"), "old").unwrap();
+
+            let mut unrelated = sleeper("unrelated");
+            std::fs::write(data.join("browser.pid"), unrelated.id().to_string()).unwrap();
+            h.open(None).unwrap();
+            wait_for_launches(&log, 1);
+            assert!(unrelated.try_wait().unwrap().is_none());
+            assert!(!data.join("browser/DevToolsActivePort").exists());
+            let saved = std::fs::read_to_string(data.join("browser.pid")).unwrap();
+            assert_eq!(saved, pids(&log)[0].to_string());
+            h.close();
+            let _ = unrelated.kill();
+            let _ = unrelated.wait();
+
+            let mut left_over = sleeper(&format!("--user-data-dir={}", data.join("browser").display()));
+            std::fs::write(data.join("browser.pid"), left_over.id().to_string()).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            h.open(None).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            let ended = left_over.try_wait().unwrap().is_some();
+            let _ = left_over.kill();
+            let _ = left_over.wait();
+            h.close();
+            assert!(ended);
+        }
     }
 }
