@@ -488,6 +488,7 @@ impl Hub {
 
     pub fn clip_report(&self, heard: &ClipHeard) {
         let mut inner = self.lock();
+        let inner = &mut *inner;
         let Some(clip) = &mut inner.clip else {
             return;
         };
@@ -536,12 +537,18 @@ impl Hub {
             ClipReport::Paused if clip.state == ClipState::Playing => clip.state = ClipState::Paused,
             ClipReport::Ended => clip.state = ClipState::Ended,
             _ if !trouble.is_empty() => {
+                // another page may still be playing it: a new order stops them all. Only while it
+                // moves, or a page that cannot play it would be answered for ever
+                if moving {
+                    inner.serial += 1;
+                    clip.order = inner.serial;
+                }
                 (clip.state, clip.note) = (ClipState::Paused, trouble.into());
             }
             _ => {}
         }
         if told(clip) != before {
-            self.send_clip(&inner);
+            self.send_clip(inner);
         }
     }
 
@@ -733,6 +740,7 @@ impl Hub {
         let mut inner = self.lock();
         let mut next = inner.live.clone();
         let interrupts = matches!(command, Command::Show(_) | Command::Blank);
+        let shows = matches!(command, Command::Show(_));
         match command {
             Command::Show(item) => {
                 next = Live {
@@ -754,7 +762,9 @@ impl Hub {
             inner.staged.interrupt(other_item);
         }
         inner.live = next;
-        if other_item {
+        // Show on a video that has ended starts it over, or the screen would stay black
+        let ended = inner.clip.as_ref().is_some_and(|c| c.state == ClipState::Ended);
+        if other_item || (shows && ended) {
             inner.new_clip();
         } else if interrupts && inner.live.blank {
             inner.pause_clip();
@@ -1500,6 +1510,32 @@ mod tests {
         (quiet.order, quiet.silent) = (clip(&hub).order, true);
         hub.clip_report(&quiet);
         assert!(clip(&hub).note.contains("No sound"));
+    }
+
+    #[test]
+    fn trouble_during_play_stops_every_page() {
+        let (_dir, _lib, hub) = playing();
+        let before = clip(&hub).order;
+        hub.clip_report(&heard(&hub, ClipReport::Reloaded, 0.0));
+        let c = clip(&hub);
+        assert_eq!((c.state, c.at), (ClipState::Paused, 4.0));
+        assert!(c.order > before && c.note.contains("opened again"), "the playing page must be told");
+        // said again for the new order, it changes nothing: no loop
+        for _ in 0..2 {
+            hub.clip_report(&heard(&hub, ClipReport::Unplayable, 0.0));
+            assert_eq!(clip(&hub).order, c.order);
+        }
+    }
+
+    #[test]
+    fn show_again_after_the_end_starts_over() {
+        let (_dir, _lib, hub) = playing();
+        hub.clip_report(&heard(&hub, ClipReport::Ended, 9.0));
+        let before = clip(&hub).serial;
+        hub.apply(file("v.mp4")).unwrap();
+        let c = clip(&hub);
+        assert_eq!((c.state, c.at), (ClipState::Paused, 0.0));
+        assert!(c.serial > before);
     }
 
     #[test]

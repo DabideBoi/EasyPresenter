@@ -601,8 +601,6 @@ pub fn keep_awake() -> Option<keepawake::KeepAwake> {
         .ok()
 }
 
-// ── Tests ────────────────────────────────────────────────────────────────────
-
 // ── Free disk space ──
 
 /// Bytes this user may still write where `path` is; `None` when the system will not say.
@@ -630,6 +628,8 @@ pub fn free_space(path: &Path) -> Option<u64> {
     };
     (done != 0).then_some(free)
 }
+
+// ── Tests ────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {

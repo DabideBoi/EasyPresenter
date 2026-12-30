@@ -589,7 +589,7 @@ $('local-form').onsubmit = async (event) => {
   } catch (error) {
     $('local-error').textContent = mine.cancelled ? '' : error.message;
   }
-  if (mine.cancelled) $('local-error').textContent = 'Cancelled. Nothing was added.';
+  if (mine.cancelled) $('local-error').textContent = 'Cancelled.';
   upload = undefined;
   form.querySelector('.send').disabled = false;
   $('upload').hidden = true;

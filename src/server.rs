@@ -1123,8 +1123,7 @@ fn file_name(typed: &str, video: bool) -> Answer<String> {
     if name.chars().count() > NAME_CHARS {
         return Err(bad("That name is too long."));
     }
-    let usual = if video { "Video" } else { "Picture" };
-    Ok(if name.is_empty() { usual } else { name }.into())
+    Ok(if name.is_empty() { files::usual_name(video) } else { name }.into())
 }
 
 async fn list_files(State(shared): S) -> Answer<Json<Vec<files::Stored>>> {
@@ -1174,14 +1173,10 @@ async fn upload(
     let name = if name.is_empty() { String::new() } else { file_name(name, false)? };
     let app = shared.app.clone();
     let free = || files_free(&app.data);
-    let file = files::receive(&app.lib, &app.data, &name, length, body.into_data_stream(), files::MAX, free)
+    let body = body.into_data_stream();
+    let file = files::receive(&app.lib, &app.data, &name, length, body, files::MAX, files::IDLE, free)
         .await
         .map_err(|why| bad(&why))?;
-    if name.is_empty() {
-        // the kind is known only now
-        let usual = file_name("", files::is_video(&file))?;
-        rename(&app.lib, &file, &usual)?;
-    }
     Ok(Json(json!({"file": file})))
 }
 
@@ -1215,8 +1210,15 @@ struct Unwanted {
 async fn delete_file(State(shared): S, body: Body<Unwanted>) -> Answer<impl IntoResponse> {
     let Json(Unwanted { file }) = body?;
     blocking(shared, move |s| {
-        let remove = |file: &str| files::delete(&s.app.lib, &s.app.data, file);
-        s.app.hub.remove_file(&file, remove)?;
+        let mut rest = None;
+        s.app.hub.remove_file(&file, |file| {
+            rest = files::delist(&s.app.lib, &s.app.data, file)?;
+            Ok(())
+        })?;
+        // up to 4 GB: not while the screen waits
+        if let Some(path) = rest {
+            files::unlink(&path);
+        }
         Ok(Json(json!({})))
     })
     .await

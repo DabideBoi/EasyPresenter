@@ -160,8 +160,8 @@ function openFile({ file, video, serial, sought, at }) {
   } else {
     node.alt = '';
   }
-  // the server gives a viewer no video
-  if (!(viewer && video)) node.src = `/file/${file}`;
+  // a viewer gets its picture in followFile, and no video
+  if (!viewer) node.src = `/file/${file}`;
   setChildren(fileElement, node);
 }
 
@@ -180,6 +180,8 @@ function followFile(file, blank) {
   const { node } = clip;
   clip.at = file.at;
   fileElement.hidden = blank || file.state === 'ended';
+  // the server gives a viewer the picture only while it is not blanked
+  if (viewer && !file.video && !blank && !node.getAttribute('src')) node.src = `/file/${file.file}`;
   if (!file.video || viewer) return;
   if (file.sought !== clip.sought) {
     clip.sought = file.sought;

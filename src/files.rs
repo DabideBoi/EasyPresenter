@@ -8,6 +8,8 @@ use futures_util::{Stream, StreamExt};
 use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
 pub const SCHEMA: &str = "
@@ -20,6 +22,8 @@ pub const MAX: u64 = 4 << 30;
 pub const SPARE: u64 = 1 << 30;
 /// Enough of a file to tell what it is.
 pub const HEAD: usize = 64;
+/// An upload silent for this long is given up: a phone that left the Wi-Fi never says so.
+pub const IDLE: Duration = Duration::from_secs(60);
 
 const ACCEPTED: &str = "Only JPG and PNG pictures and MP4 and WebM videos can be used.";
 const TOO_BIG: &str = "That file is larger than 4 GB, which is the most that can be copied.";
@@ -60,6 +64,11 @@ pub fn sniff(head: &[u8]) -> std::result::Result<&'static str, String> {
 
 pub fn is_video(file: &str) -> bool {
     file.ends_with(".mp4") || file.ends_with(".webm")
+}
+
+/// What a file added without a name is called.
+pub fn usual_name(video: bool) -> &'static str {
+    if video { "Video" } else { "Picture" }
 }
 
 pub fn content_type(file: &str) -> &'static str {
@@ -113,36 +122,67 @@ pub fn list(lib: &Library, data: &Path) -> Result<Vec<Stored>> {
     Ok(stored.collect())
 }
 
-/// Removes the disk file and then its row; a file already gone is not an error.
-pub fn delete(lib: &Library, data: &Path, file: &str) -> Result<()> {
+/// Takes a file off the list; a file not listed is not an error. It can be large, so what is
+/// returned is left for the caller to [`unlink`] once it holds no lock. It is renamed first, and
+/// [`clean`] finishes the job if the unlink fails or never happens.
+pub fn delist(lib: &Library, data: &Path, file: &str) -> Result<Option<PathBuf>> {
     if lib.with(|db| name_of(db, file))?.is_none() {
-        return Ok(());
+        return Ok(None);
     }
-    match std::fs::remove_file(folder(data).join(file)) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+    let path = folder(data).join(file);
+    let gone = folder(data).join(format!("{file}.gone"));
+    let moved = match std::fs::rename(&path, &gone) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
             eprintln!("could not delete {file}: {e}");
             return Err("that file could not be deleted; try again in a moment".into());
         }
-        _ => {}
+    };
+    if let Err(e) = lib.with(|db| Ok(db.execute("DELETE FROM files WHERE file = ?1", [file])?)) {
+        if moved {
+            let _ = std::fs::rename(&gone, &path);
+        }
+        return Err(e);
     }
-    lib.with(|db| Ok(db.execute("DELETE FROM files WHERE file = ?1", [file])?))?;
-    Ok(())
+    Ok(moved.then_some(gone))
 }
 
-/// Removes what a crashed or killed run left half copied.
+pub fn unlink(path: &Path) {
+    if let Err(e) = std::fs::remove_file(path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("could not remove a file, the next start tries again: {e}");
+    }
+}
+
+/// Removes what an earlier run left: half copies, and deleted files still on the disk.
 pub fn clean(lib: &Library, data: &Path) {
     let Ok(entries) = std::fs::read_dir(folder(data)) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(file) = name.to_str().and_then(|n| n.strip_suffix(".part")) else {
+        let Some(name) = name.to_str() else {
             continue;
         };
-        // a row is written just before the rename, so one may be there
-        let gone = lib.with(|db| Ok(db.execute("DELETE FROM files WHERE file = ?1", [file])?));
-        if let Err(e) = gone.and_then(|_| Ok(std::fs::remove_file(entry.path())?)) {
-            eprintln!("could not remove a half-copied file: {e}");
+        if let Some(file) = name.strip_suffix(".part") {
+            // a row is written just before the rename, so one may be there
+            let gone = lib.with(|db| Ok(db.execute("DELETE FROM files WHERE file = ?1", [file])?));
+            if let Err(e) = gone.and_then(|_| Ok(std::fs::remove_file(entry.path())?)) {
+                eprintln!("could not remove a half-copied file: {e}");
+            }
+        } else if let Some(file) = name.strip_suffix(".gone") {
+            match lib.with(|db| name_of(db, file)) {
+                Ok(None) => unlink(&entry.path()),
+                // killed before it left the list: it is put back
+                Ok(Some(_)) => {
+                    if let Err(e) = std::fs::rename(entry.path(), folder(data).join(file)) {
+                        eprintln!("could not put a file back: {e}");
+                    }
+                }
+                Err(e) => eprintln!("could not look up a deleted file: {e}"),
+            }
         }
     }
 }
@@ -163,8 +203,13 @@ struct Part(Option<PathBuf>);
 
 impl Drop for Part {
     fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            let _ = std::fs::remove_file(path);
+        let Some(path) = self.0.take() else {
+            return;
+        };
+        // the server drops a request whose phone went away, on an async worker
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn_blocking(move || unlink(&path))),
+            Err(_) => unlink(&path),
         }
     }
 }
@@ -174,39 +219,59 @@ fn not_saved(e: impl std::fmt::Display) -> String {
     NOT_SAVED.into()
 }
 
-/// Streams `body` into the files folder and lists it as `name`. The error is a sentence.
+/// The next part of an upload; one that stops arriving counts as cut off.
+async fn next<B, E>(
+    body: &mut (impl Stream<Item = std::result::Result<B, E>> + Unpin),
+    idle: Duration,
+) -> Option<std::result::Result<B, &'static str>> {
+    match tokio::time::timeout(idle, body.next()).await {
+        Ok(chunk) => chunk.map(|c| c.map_err(|_| CUT_OFF)),
+        Err(_) => Some(Err(CUT_OFF)),
+    }
+}
+
+/// Streams `body` into the files folder and lists it as `name`, or by its kind if that is empty.
+/// The error is a sentence.
 #[allow(clippy::too_many_arguments)]
 pub async fn receive<B: AsRef<[u8]>, E>(
-    lib: &Library,
+    lib: &Arc<Library>,
     data: &Path,
     name: &str,
     length: Option<u64>,
     mut body: impl Stream<Item = std::result::Result<B, E>> + Unpin,
     max: u64,
+    idle: Duration,
     free: impl Fn() -> Option<u64>,
 ) -> std::result::Result<String, String> {
-    let done = copy(lib, data, name, length, &mut body, max, free).await;
+    let mut part = Part(None);
+    let done = copy(lib, data, name, length, &mut body, max, idle, free, &mut part).await;
     if done.is_err() {
+        if let Some(path) = part.0.take() {
+            let _ = tokio::task::spawn_blocking(move || unlink(&path)).await;
+        }
         // read to the end, or the browser sees a broken connection instead of the reason
-        while let Some(Ok(_)) = body.next().await {}
+        while let Some(Ok(_)) = next(&mut body, idle).await {}
     }
     done
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn copy<B: AsRef<[u8]>, E>(
-    lib: &Library,
+    lib: &Arc<Library>,
     data: &Path,
     name: &str,
     length: Option<u64>,
     body: &mut (impl Stream<Item = std::result::Result<B, E>> + Unpin),
     max: u64,
+    idle: Duration,
     free: impl Fn() -> Option<u64>,
+    guard: &mut Part,
 ) -> std::result::Result<String, String> {
     room(length.unwrap_or(0), max, free())?;
     let mut head = Vec::new();
     while head.len() < HEAD {
-        match body.next().await {
-            Some(chunk) => head.extend_from_slice(chunk.map_err(|_| CUT_OFF)?.as_ref()),
+        match next(body, idle).await {
+            Some(chunk) => head.extend_from_slice(chunk?.as_ref()),
             None => break,
         }
     }
@@ -216,13 +281,13 @@ async fn copy<B: AsRef<[u8]>, E>(
     let dir = folder(data);
     std::fs::create_dir_all(&dir).map_err(not_saved)?;
     let part = dir.join(format!("{file}.part"));
-    let mut guard = Part(Some(part.clone()));
+    guard.0 = Some(part.clone());
     let mut out = tokio::fs::File::create(&part).await.map_err(not_saved)?;
     out.write_all(&head).await.map_err(not_saved)?;
     let mut size = head.len() as u64;
     let mut checked = 0;
-    while let Some(chunk) = body.next().await {
-        let chunk = chunk.map_err(|_| CUT_OFF)?;
+    while let Some(chunk) = next(body, idle).await {
+        let chunk = chunk?;
         let chunk = chunk.as_ref();
         size += chunk.len() as u64;
         // asked again every few megabytes: something else may be filling the disk
@@ -242,20 +307,29 @@ async fn copy<B: AsRef<[u8]>, E>(
     out.flush().await.map_err(not_saved)?;
     out.sync_all().await.map_err(not_saved)?;
     drop(out);
-    lib.with(|db| {
-        db.execute("INSERT INTO files(file, name) VALUES (?1, ?2)", [&file, name])?;
-        if let Err(e) = std::fs::rename(&part, dir.join(&file)) {
-            db.execute("DELETE FROM files WHERE file = ?1", [&file])?;
-            return Err(e.into());
-        }
-        Ok(())
-    })
-    .map_err(not_saved)?;
+    let name = if name.is_empty() { usual_name(is_video(&file)) } else { name };
+    let (lib, name, stored) = (lib.clone(), name.to_string(), file.clone());
+    // from here it finishes even if the request is dropped
     guard.0 = None;
-    // so the new name survives a power cut; Windows cannot open a folder this way
-    if let Ok(dir) = std::fs::File::open(&dir) {
-        let _ = dir.sync_all();
-    }
+    tokio::task::spawn_blocking(move || {
+        lib.with(|db| {
+            db.execute("INSERT INTO files(file, name) VALUES (?1, ?2)", [&stored, &name])?;
+            if let Err(e) = std::fs::rename(&part, dir.join(&stored)) {
+                db.execute("DELETE FROM files WHERE file = ?1", [&stored])?;
+                return Err(e.into());
+            }
+            Ok(())
+        })
+        .inspect_err(|_| unlink(&part))
+        .map_err(not_saved)?;
+        // so the new name survives a power cut; Windows cannot open a folder this way
+        if let Ok(dir) = std::fs::File::open(&dir) {
+            let _ = dir.sync_all();
+        }
+        Ok::<_, String>(())
+    })
+    .await
+    .map_err(not_saved)??;
     Ok(file)
 }
 
@@ -285,13 +359,14 @@ pub fn range(header: &str, len: u64) -> Option<std::result::Result<(u64, u64), (
 mod tests {
     use super::*;
     use std::convert::Infallible;
+    use std::time::Duration;
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\nand then the rest of a picture";
 
-    fn library() -> (tempfile::TempDir, Library) {
+    fn library() -> (tempfile::TempDir, Arc<Library>) {
         let dir = tempfile::tempdir().unwrap();
         let lib = Library::open(&dir.path().join("library.db")).unwrap();
-        (dir, lib)
+        (dir, Arc::new(lib))
     }
 
     fn left(dir: &Path) -> Vec<String> {
@@ -326,7 +401,7 @@ mod tests {
     #[tokio::test]
     async fn a_copied_file_is_named_by_the_program_and_listed() {
         let (dir, lib) = library();
-        let file = receive(&lib, dir.path(), "Harvest", None, whole(PNG), MAX, || None).await.unwrap();
+        let file = receive(&lib, dir.path(), "Harvest", None, whole(PNG), MAX, IDLE, || None).await.unwrap();
         assert!(file.ends_with(".png") && file.len() == 36, "{file}");
         assert_eq!(left(dir.path()), std::slice::from_ref(&file));
         assert_eq!(std::fs::read(folder(dir.path()).join(&file)).unwrap(), PNG);
@@ -334,7 +409,7 @@ mod tests {
         assert_eq!((listed[0].name.as_str(), listed[0].video, listed[0].missing), ("Harvest", false, false));
         std::fs::remove_file(folder(dir.path()).join(&file)).unwrap();
         assert!(list(&lib, dir.path()).unwrap()[0].missing);
-        delete(&lib, dir.path(), &file).unwrap();
+        assert!(delist(&lib, dir.path(), &file).unwrap().is_none());
         assert!(list(&lib, dir.path()).unwrap().is_empty());
     }
 
@@ -352,11 +427,11 @@ mod tests {
             // shorter than it said
             (Some(size + 1), MAX, None, "cut off"),
         ] {
-            let why = receive(&lib, data, "x", length, whole(PNG), max, || free).await.unwrap_err();
+            let why = receive(&lib, data, "x", length, whole(PNG), max, IDLE, || free).await.unwrap_err();
             assert!(why.contains(word), "{why}");
             assert!(left(data).is_empty() && list(&lib, data).unwrap().is_empty());
         }
-        assert!(receive(&lib, data, "x", Some(size), whole(PNG), MAX, || Some(SPARE + size)).await.is_ok());
+        assert!(receive(&lib, data, "x", Some(size), whole(PNG), MAX, IDLE, || Some(SPARE + size)).await.is_ok());
     }
 
     #[tokio::test]
@@ -372,7 +447,7 @@ mod tests {
         let chunks: Vec<std::result::Result<Vec<u8>, Infallible>> =
             big.chunks(1 << 20).map(|c| Ok(c.to_vec())).collect();
         let body = futures_util::stream::iter(chunks);
-        let why = receive(&lib, dir.path(), "x", None, body, MAX, free).await.unwrap_err();
+        let why = receive(&lib, dir.path(), "x", None, body, MAX, IDLE, free).await.unwrap_err();
         assert!(why.contains("free space"), "{why}");
         assert!(left(dir.path()).is_empty());
     }
@@ -382,16 +457,67 @@ mod tests {
         let (dir, lib) = library();
         let chunks = vec![Ok(PNG.repeat(4)), Err("gone")];
         let body = futures_util::stream::iter(chunks);
-        let why = receive(&lib, dir.path(), "x", None, body, MAX, || None).await.unwrap_err();
+        let why = receive(&lib, dir.path(), "x", None, body, MAX, IDLE, || None).await.unwrap_err();
         assert!(why.contains("cut off"), "{why}");
         assert!(left(dir.path()).is_empty());
         // the server may drop the whole request when the phone goes away
         let body = futures_util::stream::iter(vec![Ok::<_, Infallible>(PNG.repeat(4))])
             .chain(futures_util::stream::pending());
-        let copying = receive(&lib, dir.path(), "x", None, Box::pin(body), MAX, || None);
+        let copying = receive(&lib, dir.path(), "x", None, Box::pin(body), MAX, IDLE, || None);
         let gave_up = tokio::time::timeout(std::time::Duration::from_millis(200), copying).await;
         assert!(gave_up.is_err());
-        assert!(left(dir.path()).is_empty());
+        gone(dir.path()).await;
+    }
+
+    /// Waits for a removal running on another thread.
+    async fn gone(dir: &Path) {
+        for _ in 0..100 {
+            if left(dir).is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("left behind: {:?}", left(dir));
+    }
+
+    #[tokio::test]
+    async fn an_upload_that_stops_arriving_is_given_up() {
+        let (dir, lib) = library();
+        // the second never ends, so the drain after it must give up too
+        for chunks in [vec![], vec![Ok::<_, Infallible>(PNG.repeat(4))]] {
+            let body = futures_util::stream::iter(chunks).chain(futures_util::stream::pending());
+            let idle = Duration::from_millis(50);
+            let copying = receive(&lib, dir.path(), "x", None, Box::pin(body), MAX, idle, || None);
+            let done = tokio::time::timeout(Duration::from_secs(5), copying).await.expect("waited for ever");
+            assert!(done.unwrap_err().contains("cut off"));
+            assert!(left(dir.path()).is_empty() && list(&lib, dir.path()).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_deleted_file_left_on_the_disk_goes_at_the_next_start() {
+        let (dir, lib) = library();
+        std::fs::create_dir_all(folder(dir.path())).unwrap();
+        for name in ["aa.mp4", "bb.png", "cc.png.gone"] {
+            std::fs::write(folder(dir.path()).join(name), PNG).unwrap();
+        }
+        lib.with(|db| {
+            let rows = "INSERT INTO files(file, name) VALUES ('aa.mp4', 'x'), ('cc.png', 'y')";
+            Ok(db.execute_batch(rows)?)
+        })
+        .unwrap();
+        // the slow removal is left to the caller
+        let rest = delist(&lib, dir.path(), "aa.mp4").unwrap().unwrap();
+        assert!(rest.is_file() && name_of_listed(&lib, "aa.mp4").is_none());
+        // cc.png was killed between renaming and leaving the list: it is still listed
+        clean(&lib, dir.path());
+        let mut now = left(dir.path());
+        now.sort();
+        assert_eq!(now, ["bb.png", "cc.png"]);
+    }
+
+    fn name_of_listed(lib: &Library, file: &str) -> Option<String> {
+        lib.with(|db| name_of(db, file)).unwrap()
     }
 
     #[test]
