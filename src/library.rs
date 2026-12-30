@@ -38,7 +38,7 @@ fn is_date(text: &str) -> bool {
         })
 }
 
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Clone, Debug)]
 pub struct Verse {
     pub n: u16,
     pub text: String,
