@@ -8,10 +8,10 @@ const status = document.getElementById('status');
 
 // storage can be blocked on a phone; the page then just forgets the choice
 function load(key) {
-  try { return localStorage.getItem(key); } catch { return null; }
+  try { return localStorage.getItem(key); } catch (error) { return null; }
 }
 function save(key, value) {
-  try { localStorage.setItem(key, value); } catch { /* not remembered */ }
+  try { localStorage.setItem(key, value); } catch (error) { /* not remembered */ }
 }
 
 let size;
@@ -27,7 +27,7 @@ function setTheme(name) {
 }
 
 setSize(Number(load('size')) || 28);
-setTheme(load('theme') ?? (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'));
+setTheme(load('theme') || (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'));
 
 smaller.onclick = () => { setSize(size - 4); save('size', size); };
 larger.onclick = () => { setSize(size + 4); save('size', size); };
@@ -47,9 +47,11 @@ onScreen((screen) => {
     const wait = document.createElement('p');
     wait.className = 'wait';
     wait.textContent = 'Please wait';
-    screenElement.replaceChildren(wait);
+    setChildren(screenElement, wait);
   } else {
     drawScreen(screenElement, screen);
+    // on a phone the reference goes first, to find the place in one's own Bible
+    screenElement.prepend(screenElement.querySelector('.reference'));
   }
   scrollTo(0, 0);
 }, (connected) => {

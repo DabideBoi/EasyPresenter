@@ -1,15 +1,39 @@
 'use strict';
 
+// the server pings every 15 s, so this much silence means the link is dead
+const SILENCE = 40000;
+
+// Element.replaceChildren is missing on older phones
+function setChildren(element, ...children) {
+  element.textContent = '';
+  element.append(...children);
+}
+
 // Calls callback with every Screen; onConnection(true/false) follows the link to the server.
 function onScreen(callback, onConnection = () => {}) {
   let source;
   let retry;
+  let silence;
+  // phones drop Wi-Fi without any error, and a connection attempt can hang for minutes
+  function heard() {
+    clearTimeout(silence);
+    silence = setTimeout(() => {
+      onConnection(false);
+      connect();
+    }, SILENCE);
+  }
   function connect() {
     clearTimeout(retry);
-    source?.close();
+    if (source) source.close();
+    heard();
     source = new EventSource('/api/events');
-    source.onopen = () => onConnection(true);
+    source.addEventListener('ping', heard);
+    source.onopen = () => {
+      heard();
+      onConnection(true);
+    };
     source.onmessage = (event) => {
+      heard();
       onConnection(true);
       callback(JSON.parse(event.data));
     };
@@ -23,7 +47,6 @@ function onScreen(callback, onConnection = () => {}) {
     if (!document.hidden) connect();
   });
   addEventListener('online', connect);
-  // shortcut: a link that dies silently goes unnoticed; send timed heartbeat events if phones show stale text
   addEventListener('offline', () => onConnection(false));
   connect();
 }
@@ -37,7 +60,7 @@ function drawScreen(element, screen) {
     return node;
   };
   if (!screen.columns.length) {
-    element.replaceChildren();
+    setChildren(element);
     return;
   }
   const columns = screen.columns.map(({ translation, verses }) => {
@@ -48,7 +71,7 @@ function drawScreen(element, screen) {
     return column;
   });
   const initials = screen.columns.map((column) => column.translation).join(' · ');
-  element.replaceChildren(
+  setChildren(element,
     make('div', 'area', make('div', 'columns', ...columns)),
     make('p', 'reference', `${screen.title} · ${initials}`));
 }
