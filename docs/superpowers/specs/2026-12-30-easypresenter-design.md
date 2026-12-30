@@ -108,7 +108,7 @@ Known limit: browsers only let a page keep a phone awake over a secure connectio
 
 ### Bible
 
-**Fully stored, public domain:** KJV and Ang Dating Biblia (1905, ADB1905), from the `scrollmapper/bible_databases` repository. Its database files repeat verses, so import exactly one row per book, chapter and verse. Expect 31,102 verses in each.
+**Fully stored, public domain:** KJV and Ang Dating Biblia (1905, ADB1905), from the `scrollmapper/bible_databases` repository. Use its JSON files, which are complete (31,102 verses each); its SQLite files repeat every verse.
 
 **Saved when used:** AMP, ESV, NASB, LSB, MBBTAG, from Bible Gateway passage pages.
 
@@ -133,9 +133,9 @@ Search text is KJV and ADB1905, which are always complete. Results open in the s
 2. How well the phrase matches an OpenBible.info topic (CC BY), times that topic's votes for the verse.
 3. The verse's overall popularity across topics.
 
-A throwaway test of this formula put the expected verse in the top 10 for 20 of 22 phrases, first for 14, within about 15 ms each. John 3:16 came second for "God loves the world". The two misses were nicknames that do not occur in the text ("golden rule", "the great commission"), so add a small nickname table.
+A throwaway test, tuned on the 22 phrases at the end of this document, put every expected verse in the top 10 and 20 of them first, including John 3:16 for "God loves the world". Because the weights were tuned on those phrases, expect somewhat weaker results on new ones. "Golden rule" and "great commission" do not occur in the text, so they come from a small nickname table that can grow.
 
-Topics are English only, so Tagalog phrases rely on the full-text signal. Tagalog ranking was not tested.
+Topics are English only, so Tagalog phrases rely on the full-text signal and popularity. Tagalog ranking was not tested.
 
 ### Hymns
 
@@ -183,7 +183,7 @@ If Chromium closes, the program restarts it and restores the live item.
 Automated:
 
 - Reference parsing, including abbreviations, ranges and Tagalog book names.
-- Search: the 22 tested phrases (listed at the end) as a regression list, with "God loves the world" required to be first and at least 20 in the top 10.
+- Search: the 22 tested phrases (listed at the end) as a regression list, with "God loves the world" required to be first and all 22 in the top 10.
 - Verse counts after import; the 250-verse limit, removal order and complete-book rule.
 - Bible Gateway and HymnSite parsers against small saved samples, using public-domain text where possible.
 - Commands without a PIN are refused; read-only pages cannot change state.
