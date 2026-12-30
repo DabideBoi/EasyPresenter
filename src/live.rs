@@ -580,6 +580,7 @@ impl Hub {
         let mut inner = self.lock();
         let mut next = inner.live.clone();
         let interrupts = matches!(command, Command::Show(_) | Command::Blank);
+        let shows = !matches!(command, Command::Blank);
         match command {
             Command::Show(item) => {
                 next = Live {
@@ -601,6 +602,10 @@ impl Hub {
         // the queue marks what is on screen
         if other_item || next.queued != inner.live.queued {
             self.queue.fetch_add(1, Ordering::SeqCst);
+        }
+        // why something failed is old news once anything new is on the projector
+        if shows && (other_item || next.page != inner.live.page) {
+            inner.staged.note.clear();
         }
         if interrupts {
             inner.staged.interrupt(other_item);
@@ -1237,6 +1242,22 @@ mod tests {
         assert_eq!(hub.current().kind, "empty");
         assert!(hub.current().music.is_none());
         assert_eq!(Hub::load(lib).unwrap().current().kind, "empty");
+    }
+
+    #[test]
+    fn why_something_failed_goes_when_something_new_is_shown() {
+        let (_dir, _lib, hub) = two_pages();
+        let failed = || hub.stage(|_, staged| staged.note = "Could not show Film.".into());
+        let note = || hub.current().media.map(|m| m.note).unwrap_or_default();
+        failed();
+        hub.apply(Command::Next).unwrap();
+        assert_eq!(note(), "");
+        failed();
+        // the last page: nothing new is shown
+        hub.apply(Command::Next).unwrap();
+        assert_eq!(note(), "Could not show Film.");
+        hub.apply(Command::Blank).unwrap();
+        assert_eq!(note(), "Could not show Film.");
     }
 
     #[test]

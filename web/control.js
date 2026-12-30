@@ -630,13 +630,17 @@ $('queue-add').onclick = async () => {
 
 // Buttons here are not disabled while on their way: that would dim them and lose the focus.
 const busy = new Set();
-async function queueCommand(path, body) {
-  const key = path + JSON.stringify(body);
+async function queueCommand(path, body, key = path + JSON.stringify(body)) {
   if (busy.has(key)) return;
   busy.add(key);
   const data = await command({}, path, body);
+  // the message is up, so the retry must count: it cannot wait for the list
+  if (!data) {
+    busy.delete(key);
+    taken = -Infinity;
+  }
   await loadQueue();
-  busy.delete(key);
+  if (data) busy.delete(key);
   if (data && data.warning) $('error').textContent = data.warning;
 }
 
@@ -666,7 +670,8 @@ function queueRow(item) {
     button.type = 'button';
     button.setAttribute('aria-label', `${label}: ${item.name}`);
     button.onclick = () => {
-      if (!ignored()) queueCommand(path, body);
+      // a move is keyed on the button: a redraw makes new ones, so the next press counts
+      if (!ignored()) queueCommand(path, body, path === '/api/queue/move' ? button : undefined);
     };
     return button;
   };
@@ -764,7 +769,10 @@ function drawNow() {
   const media = shown.media || {};
   const where = shown.pages > 1 ? ` (${shown.page + 1} of ${shown.pages})` : '';
   const title = shown.title ? titled(shown) + where : '';
-  const reason = !media.loading && media.note !== dismissed ? media.note : '';
+  if (!media.note) dismissed = '';
+  // the load that Blank itself stopped is no news while the projector is blank
+  const stale = shown.blank && / ready was stopped\.$/.test(media.note);
+  const reason = !media.loading && !stale && media.note !== dismissed ? media.note : '';
   let text;
   if (media.loading) text = `Getting ready: ${media.loading}…`;
   else if (reason) text = reason;
