@@ -4,10 +4,11 @@
 //! lockout need each connection's real address.
 
 use crate::auth::{Auth, Refused, is_this_computer};
+use crate::files;
 use crate::hymns::{self, Hymn};
 use crate::import::WordsImport;
 use crate::library::Library;
-use crate::live::{Command, Hub, Item, Live, Report, Screen, render};
+use crate::live::{ClipHeard, ClipReport, Command, Hub, Item, Live, Report, Screen, render};
 use crate::music::{self, Instrument};
 use crate::platform::{self, Monitor, ProjectorHandle};
 use crate::reference::{Passage, parse};
@@ -29,6 +30,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::WatchStream;
 
@@ -82,6 +84,8 @@ struct Import {
 type S = State<Arc<Shared>>;
 
 pub fn router(app: App) -> Router {
+    // what a crash left half copied
+    files::clean(&app.lib, &app.data);
     let auth = Auth::new(app.lib.clone());
     let stage = Stage::new(app.hub.clone(), app.player.clone(), app.settle);
     let shared = Arc::new(Shared {
@@ -121,6 +125,11 @@ pub fn router(app: App) -> Router {
                 })
             }),
         )
+        // ── Files ──
+        .route("/api/files", get(list_files).post(upload))
+        .route("/api/files/check", post(check_file))
+        .route("/api/files/rename", post(rename_file))
+        .route("/api/files/delete", post(delete_file))
         // Greek and Hebrew
         .route("/api/words", get(verse_words))
         .route("/api/words/status", get(words_status))
@@ -135,6 +144,8 @@ pub fn router(app: App) -> Router {
         .route("/slide.jpg", get(slide))
         .route("/music/{file}", get(wav))
         .route("/score/{file}", get(score))
+        .route("/file/{name}", get(stored_file))
+        .route("/api/report/file", post(file_report))
         .merge(signed_in)
         .route_layer(from_fn(local_names_only));
     Router::new()
@@ -572,6 +583,7 @@ async fn preview(
 #[derive(Deserialize)]
 struct Show {
     hymn: Option<i64>,
+    file: Option<String>,
     passage: Option<Passage>,
     #[serde(default)]
     translations: Vec<String>,
@@ -582,6 +594,7 @@ struct Show {
 async fn show(State(shared): S, body: Body<Show>) -> Answer<Json<Screen>> {
     let Json(Show {
         hymn,
+        file,
         passage,
         translations,
         definition,
@@ -592,9 +605,10 @@ async fn show(State(shared): S, body: Body<Show>) -> Answer<Json<Screen>> {
             let strongs = stored_definition(s, &wanted)?.strongs;
             return Ok(Item::Definition { strongs });
         }
-        let item = match (hymn, passage) {
-            (Some(id), None) => Item::Hymn { id },
-            (None, Some(passage)) => item(&s.app.lib, passage, translations)?,
+        let item = match (hymn, passage, file) {
+            (None, None, Some(file)) => file_item(&s.app, file)?,
+            (Some(id), None, None) => Item::Hymn { id },
+            (None, Some(passage), None) => item(&s.app.lib, passage, translations)?,
             _ => return Err(bad("The request could not be read.")),
         };
         Ok(item)
@@ -691,7 +705,12 @@ async fn media_seek(State(shared): S, body: Body<Press>) -> Answer<Json<Screen>>
 
 async fn press(shared: Arc<Shared>, body: Body<Press>, what: stage::Press) -> Answer<Json<Screen>> {
     let Json(Press { serial, .. }) = body?;
-    shared.stage.press(serial, what).await?;
+    // the same buttons work a video from a file
+    if shared.app.hub.peek(|live, _| matches!(live.item, Item::File { .. })) {
+        press_file(shared.clone(), serial, what).await?;
+    } else {
+        shared.stage.press(serial, what).await?;
+    }
     Ok(Json(shared.app.hub.current()))
 }
 
@@ -1212,6 +1231,246 @@ async fn score(State(shared): S, Path(name): Path<String>) -> Answer<Response> {
     .await
 }
 
+// ── Files ──
+
+/// The stored file to show; one that is gone is said, not shown as black.
+fn file_item(app: &App, file: String) -> Answer<Item> {
+    if app.lib.with(|db| files::name_of(db, &file))?.is_none() {
+        return Err(bad("That file is no longer there."));
+    }
+    if !files::folder(&app.data).join(&file).is_file() {
+        return Err(bad("That file is missing from the church computer. Add it again."));
+    }
+    Ok(Item::File { file })
+}
+
+fn files_free(data: &std::path::Path) -> Option<u64> {
+    let dir = files::folder(data);
+    // before the first upload there is no folder to ask about
+    platform::free_space(if dir.is_dir() { &dir } else { data })
+}
+
+/// A display name: what was typed, else one that says the kind.
+fn file_name(typed: &str, video: bool) -> Answer<String> {
+    let name = typed.trim();
+    if name.chars().count() > NAME_CHARS {
+        return Err(bad("That name is too long."));
+    }
+    Ok(if name.is_empty() { files::usual_name(video) } else { name }.into())
+}
+
+async fn list_files(State(shared): S) -> Answer<Json<Vec<files::Stored>>> {
+    blocking(shared, |s| Ok(Json(files::list(&s.app.lib, &s.app.data)?))).await
+}
+
+#[derive(Deserialize)]
+struct Checked {
+    size: u64,
+    head: Vec<u8>,
+}
+
+/// Asked before an upload, so a file that would be refused is not sent first.
+async fn check_file(State(shared): S, body: Body<Checked>) -> Answer<impl IntoResponse> {
+    let Json(Checked { size, head }) = body?;
+    blocking(shared, move |s| {
+        files::sniff(&head).map_err(|why| bad(&why))?;
+        files::room(size, files::MAX, files_free(&s.app.data)).map_err(|why| bad(&why))?;
+        Ok(Json(json!({})))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct Named {
+    #[serde(default)]
+    name: String,
+}
+
+/// The body is the file itself, streamed to disk.
+async fn upload(
+    State(shared): S,
+    headers: HeaderMap,
+    query: Result<Query<Named>, QueryRejection>,
+    body: axum::body::Body,
+) -> Answer<impl IntoResponse> {
+    let Query(Named { name }) = query?;
+    // a name sent from the page may carry the extension
+    let name = name.trim();
+    let name = match name.rsplit_once('.') {
+        Some((stem, end)) if ["jpg", "jpeg", "png", "mp4", "webm"].iter().any(|e| end.eq_ignore_ascii_case(e)) => stem,
+        _ => name,
+    };
+    let length = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok()?.parse().ok());
+    let name = if name.is_empty() { String::new() } else { file_name(name, false)? };
+    let app = shared.app.clone();
+    let free = || files_free(&app.data);
+    let body = body.into_data_stream();
+    let file = files::receive(&app.lib, &app.data, &name, length, body, files::MAX, files::IDLE, free)
+        .await
+        .map_err(|why| bad(&why))?;
+    Ok(Json(json!({"file": file})))
+}
+
+fn rename(lib: &Library, file: &str, name: &str) -> Answer<()> {
+    lib.with(|db| Ok(db.execute("UPDATE files SET name = ?2 WHERE file = ?1", [file, name])?))?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct Rename {
+    file: String,
+    name: String,
+}
+
+async fn rename_file(State(shared): S, body: Body<Rename>) -> Answer<impl IntoResponse> {
+    let Json(Rename { file, name }) = body?;
+    blocking(shared, move |s| {
+        let name = file_name(&name, files::is_video(&file))?;
+        rename(&s.app.lib, &file, &name)?;
+        s.app.hub.refresh();
+        Ok(Json(json!({})))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct Unwanted {
+    file: String,
+}
+
+async fn delete_file(State(shared): S, body: Body<Unwanted>) -> Answer<impl IntoResponse> {
+    let Json(Unwanted { file }) = body?;
+    blocking(shared, move |s| {
+        let mut rest = None;
+        s.app.hub.remove_file(&file, |file| {
+            rest = files::delist(&s.app.lib, &s.app.data, file)?;
+            Ok(())
+        })?;
+        // up to 4 GB: not while the screen waits
+        if let Some(path) = rest {
+            files::unlink(&path);
+        }
+        Ok(Json(json!({})))
+    })
+    .await
+}
+
+async fn press_file(shared: Arc<Shared>, serial: u64, press: stage::Press) -> Answer<()> {
+    let watched = shared.clone();
+    let order = blocking(shared, move |s| {
+        let closed = s.app.projector.as_ref().is_some_and(|p| !p.is_open());
+        if matches!(press, stage::Press::Play) && closed {
+            return Err(bad("The projector window is closed, so nothing can play."));
+        }
+        Ok(s.app.hub.clip_press(serial, press)?)
+    })
+    .await?;
+    if let Some(order) = order {
+        tokio::spawn(async move {
+            while watched.app.hub.clip_watch(order, SILENT_PROJECTOR) {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        });
+    }
+    Ok(())
+}
+
+/// From the projector page, like [`report`].
+async fn file_report(
+    State(shared): S,
+    ConnectInfo(from): ConnectInfo<SocketAddr>,
+    body: Body<ClipHeard>,
+) -> Answer<impl IntoResponse> {
+    let Json(mut heard) = body?;
+    if !is_this_computer(from.ip()) {
+        let sentence = "Only the projector can say that.";
+        return Err(Fail(StatusCode::FORBIDDEN, sentence.into()));
+    }
+    blocking(shared, move |s| {
+        // the page cannot tell a bad format from a file that is gone
+        if matches!(heard.state, ClipReport::Unplayable) {
+            let file = s.app.hub.peek(|live, _| live.item.clone());
+            if let Item::File { file } = file
+                && !files::folder(&s.app.data).join(file).is_file()
+            {
+                heard.state = ClipReport::Missing;
+            }
+        }
+        s.app.hub.clip_report(&heard);
+        Ok(Json(json!({})))
+    })
+    .await
+}
+
+/// A stored file, whole or the range asked for. No PIN: this computer gets any, another only the
+/// picture on screen now.
+async fn stored_file(
+    State(shared): S,
+    ConnectInfo(from): ConnectInfo<SocketAddr>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Answer<Response> {
+    let on_screen = shared.app.hub.peek(|live, _| {
+        !live.blank && live.item == (Item::File { file: name.clone() })
+    });
+    let picture_on_screen = on_screen && !files::is_video(&name);
+    if !(picture_on_screen || is_this_computer(from.ip())) {
+        let sentence = "That file is not on the screen.";
+        return Err(Fail(StatusCode::FORBIDDEN, sentence.into()));
+    }
+    // only a listed name reaches the disk
+    let (listed, path) = (name.clone(), files::folder(&shared.app.data).join(&name));
+    let listed = blocking(shared, move |s| Ok(s.app.lib.with(|db| files::name_of(db, &listed))?)).await?;
+    if listed.is_none() {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    }
+    let mut file = match tokio::fs::File::open(path).await {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(StatusCode::NOT_FOUND.into_response());
+        }
+        Err(e) => return Err(broken(e)),
+    };
+    let len = file.metadata().await.map_err(broken)?.len();
+    let asked = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    let (status, first, count) = match asked.and_then(|r| files::range(r, len)) {
+        None => (StatusCode::OK, 0, len),
+        Some(Ok((first, last))) => (StatusCode::PARTIAL_CONTENT, first, last - first + 1),
+        Some(Err(())) => {
+            let said = [(header::CONTENT_RANGE, format!("bytes */{len}"))];
+            return Ok((StatusCode::RANGE_NOT_SATISFIABLE, said).into_response());
+        }
+    };
+    file.seek(std::io::SeekFrom::Start(first)).await.map_err(broken)?;
+    let pieces = futures_util::stream::try_unfold(file.take(count), |mut rest| async move {
+        let mut piece = vec![0; 64 * 1024];
+        let read = rest.read(&mut piece).await?;
+        piece.truncate(read);
+        std::io::Result::Ok((read > 0).then_some((piece, rest)))
+    });
+    let mut response = (
+        status,
+        [
+            (header::CONTENT_TYPE, files::content_type(&name)),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::ACCEPT_RANGES, "bytes"),
+            // a phone must not keep a picture after it has left the screen
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        axum::body::Body::from_stream(pieces),
+    )
+        .into_response();
+    let sent = response.headers_mut();
+    sent.insert(header::CONTENT_LENGTH, count.into());
+    if status == StatusCode::PARTIAL_CONTENT {
+        let said = format!("bytes {first}-{}/{len}", first + count - 1);
+        sent.insert(header::CONTENT_RANGE, said.parse().map_err(broken)?);
+    }
+    Ok(response)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1344,5 +1603,76 @@ mod tests {
             .into_response();
         let first = response.into_body().into_data_stream().next().await;
         assert_eq!(first.unwrap().unwrap(), "event: ping\ndata: 1\n\n");
+    }
+
+    // ── Files ──
+
+    /// A stored picture and video, and the state around them.
+    fn with_files(dir: &std::path::Path) -> Arc<Shared> {
+        let shared = shared(dir);
+        std::fs::create_dir_all(dir.join("files")).unwrap();
+        for name in ["p.png", "v.mp4"] {
+            std::fs::write(dir.join("files").join(name), b"bytes").unwrap();
+        }
+        let listed = "INSERT INTO files(file, name) VALUES ('p.png', 'P'), ('v.mp4', 'V')";
+        shared.app.lib.with(|db| Ok(db.execute_batch(listed)?)).unwrap();
+        shared
+    }
+
+    async fn status(shared: &Arc<Shared>, from: ([u8; 4], u16), file: &str) -> StatusCode {
+        let from = ConnectInfo(SocketAddr::from(from));
+        let name = Path(file.to_string());
+        let answer = stored_file(State(shared.clone()), from, name, HeaderMap::new()).await;
+        answer.map_or_else(|f| f.0, |r| r.status())
+    }
+
+    #[tokio::test]
+    async fn another_computer_gets_only_the_picture_on_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = with_files(dir.path());
+        let here = ([127, 0, 0, 1], 5000);
+        let show = |file: &str| {
+            let item = Item::File { file: file.into() };
+            shared.app.hub.apply(Command::Show(item)).unwrap();
+        };
+        assert_eq!(status(&shared, OTHER, "p.png").await, StatusCode::FORBIDDEN);
+        assert_eq!(status(&shared, here, "p.png").await, StatusCode::OK);
+        show("p.png");
+        assert_eq!(status(&shared, OTHER, "p.png").await, StatusCode::OK);
+        assert_eq!(status(&shared, OTHER, "v.mp4").await, StatusCode::FORBIDDEN);
+        shared.app.hub.apply(Command::Blank).unwrap();
+        assert_eq!(status(&shared, OTHER, "p.png").await, StatusCode::FORBIDDEN);
+        show("v.mp4");
+        assert_eq!(status(&shared, OTHER, "v.mp4").await, StatusCode::FORBIDDEN);
+        assert_eq!(status(&shared, here, "v.mp4").await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn another_computer_cannot_report_on_a_video() {
+        let dir = tempfile::tempdir().unwrap();
+        let heard = ClipHeard {
+            serial: 1,
+            order: 1,
+            state: ClipReport::Playing,
+            at: 0.0,
+            length: 0.0,
+            silent: false,
+        };
+        let from = ConnectInfo(SocketAddr::from(OTHER));
+        let answer = file_report(State(shared(dir.path())), from, Ok(Json(heard))).await;
+        let Err(Fail(status, _)) = answer else {
+            panic!("believed");
+        };
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn a_start_removes_a_half_copied_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("files/x.mp4.part");
+        std::fs::create_dir_all(dir.path().join("files")).unwrap();
+        std::fs::write(&part, b"half").unwrap();
+        let _ = router(shared(dir.path()).app.clone());
+        assert!(!part.exists());
     }
 }

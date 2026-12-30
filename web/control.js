@@ -497,7 +497,7 @@ function showItem(button, item) {
   return sendMedia(button, '/api/media', item);
 }
 
-const KINDS = ['canva', 'youtube'];
+const KINDS = ['canva', 'youtube', 'local'];
 for (const kind of KINDS) {
   const form = $(`${kind}-form`);
   $(`add-${kind}`).onclick = () => {
@@ -507,8 +507,10 @@ for (const kind of KINDS) {
       $(`${other}-form`).hidden = !(open && other === kind);
       $(`add-${other}`).setAttribute('aria-expanded', String(open && other === kind));
     }
-    if (open) form.querySelector('.link').focus();
+    if (open && kind === 'local') loadFiles();
+    else if (open) form.querySelector('.link').focus();
   };
+  if (kind === 'local') continue;
   form.onsubmit = async (event) => {
     event.preventDefault();
     document.activeElement.blur();
@@ -522,9 +524,129 @@ $('sign-in').onclick = () => {
 };
 $('again').onclick = () => command($('again'), '/api/media/again');
 
+// ── Local files ──
+
+let upload; // the copy on its way: {xhr, cancelled}
+
+async function loadFiles() {
+  try {
+    const files = await call('GET', '/api/files');
+    setChildren($('files'), ...files.map(fileRow));
+  } catch (error) {
+    $('local-error').textContent = error.message;
+  }
+}
+
+function sized(bytes) {
+  if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(1)} GB`;
+  return `${Math.max(0.1, bytes / 1e6).toFixed(1)} MB`;
+}
+
+function fileRow({ file, name, video, size, missing }) {
+  const button = (text, press) => {
+    const node = make('button', text);
+    node.type = 'button';
+    node.setAttribute('aria-label', `${text} ${name}`);
+    node.onclick = () => press(node);
+    return node;
+  };
+  const change = async (node, path, body) => {
+    $('local-error').textContent = '';
+    if (!await command(node, path, body)) $('local-error').textContent = $('error').textContent;
+    loadFiles();
+  };
+  const what = `${video ? 'Video' : 'Picture'}, ${missing ? 'missing from the church computer' : sized(size)}`;
+  const show = button('Show', (node) => change(node, '/api/show', { file }));
+  show.disabled = missing;
+  const row = make('div', '', 'file');
+  row.append(make('b', name), make('p', what), make('div', '', 'row'));
+  row.lastChild.append(show,
+    button('Rename', (node) => {
+      const wanted = prompt('New name', name);
+      if (wanted && wanted.trim()) change(node, '/api/files/rename', { file, name: wanted });
+    }),
+    button('Delete', (node) => {
+      if (confirm(`Delete “${name}” from the church computer?`)) change(node, '/api/files/delete', { file });
+    }));
+  return row;
+}
+
+// the first bytes, for the church computer to say whether it takes the file before all of it is sent
+function firstBytes(file) {
+  return new Promise((done, fail) => {
+    const reader = new FileReader();
+    reader.onload = () => done(Array.from(new Uint8Array(reader.result)));
+    reader.onerror = () => fail(new Error('That file could not be read.'));
+    reader.readAsArrayBuffer(file.slice(0, 64));
+  });
+}
+
+// fetch cannot say how much has been sent
+function send(file, name, xhr) {
+  return new Promise((done, fail) => {
+    const cut = () => fail(new Error('The copy was cut off, so nothing was added. Try again.'));
+    xhr.open('POST', `/api/files?name=${encodeURIComponent(name)}`);
+    xhr.upload.onprogress = (event) => {
+      if (!event.lengthComputable) return;
+      const part = Math.floor(100 * event.loaded / event.total);
+      $('upload-bar').value = part;
+      $('upload-state').textContent = part < 100 ? `Copying: ${part}%` : 'Saving…';
+    };
+    xhr.onload = () => {
+      let data;
+      try { data = JSON.parse(xhr.responseText); } catch (error) { data = null; }
+      if (xhr.status === 401) showGate('login', data && data.error);
+      if (xhr.status === 200) done();
+      else fail(new Error((data && data.error) || 'Something went wrong. Try again.'));
+    };
+    xhr.onerror = cut;
+    xhr.onabort = cut;
+    xhr.send(file);
+  });
+}
+
+$('local-form').onsubmit = async (event) => {
+  event.preventDefault();
+  document.activeElement.blur();
+  if (upload) return;
+  const form = $('local-form');
+  const file = $('local-file').files[0];
+  $('local-error').textContent = '';
+  if (!file) {
+    $('local-error').textContent = 'Choose a picture or video first.';
+    return;
+  }
+  const mine = { xhr: new XMLHttpRequest(), cancelled: false };
+  upload = mine;
+  form.querySelector('.send').disabled = true;
+  $('upload').hidden = false;
+  $('upload-bar').value = 0;
+  $('upload-state').textContent = 'Copying…';
+  try {
+    await call('POST', '/api/files/check', { size: file.size, head: await firstBytes(file) });
+    if (!mine.cancelled) {
+      await send(file, form.querySelector('.name').value.trim() || file.name.slice(-200), mine.xhr);
+      form.reset();
+    }
+  } catch (error) {
+    $('local-error').textContent = mine.cancelled ? '' : error.message;
+  }
+  if (mine.cancelled) $('local-error').textContent = 'Cancelled.';
+  upload = undefined;
+  form.querySelector('.send').disabled = false;
+  $('upload').hidden = true;
+  loadFiles();
+};
+$('upload-cancel').onclick = () => {
+  if (!upload) return;
+  upload.cancelled = true;
+  upload.xhr.abort();
+};
+
 // command() enables its button when done, so the state is drawn again after it
 async function pressVideo(button, path, extra) {
-  await command(button, path, Object.assign({ serial: onNow.media.serial }, extra));
+  const { serial } = onNow.kind === 'file' ? onNow.file : onNow.media;
+  await command(button, path, Object.assign({ serial }, extra));
   drawMedia();
 }
 $('video-play').onclick = () => pressVideo($('video-play'), '/api/media/play');
@@ -545,6 +667,10 @@ function drawMedia() {
   const shown = onNow;
   if (!shown) return;
   const media = shown.media || {};
+  if (shown.kind === 'file') {
+    drawClip(shown, media);
+    return;
+  }
   const item = shown.kind === 'media';
   const video = item && media.youtube;
   let text = '';
@@ -561,6 +687,31 @@ function drawMedia() {
   $('again').hidden = !item || Boolean(media.up || media.loading || (shown.blank && !media.note));
   // Back and Next move the slides, so they wait until the slides are in front
   for (const id of ['back', 'next']) $(id).disabled = item && (video || !media.up);
+}
+
+function clock(seconds) {
+  const whole = Math.floor(seconds);
+  return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, '0')}`;
+}
+
+// a picture or video from a file, on the projector page itself
+function drawClip({ file, blank }, media) {
+  let text = media.loading ? `Getting ready: ${media.loading}…` : file.note || media.note || '';
+  if (!text && file.video && !blank) {
+    const place = file.length ? `${clock(file.at)} of ${clock(file.length)}` : clock(file.at);
+    text = {
+      paused: file.at ? `Paused at ${place}.` : 'The video is ready. Press Play.',
+      starting: 'Waiting for the projector to play…',
+      playing: `The video is playing: ${place}`,
+      ended: 'The video has ended. The projector is black.',
+    }[file.state];
+  }
+  $('media-state').textContent = text;
+  $('media-state').className = (file.note || media.note) && !media.loading ? 'error' : '';
+  $('video').hidden = !file.video || blank;
+  for (const id of ['video-play', 'video-pause', 'video-go']) $(id).disabled = false;
+  $('again').hidden = true;
+  for (const id of ['back', 'next']) $(id).disabled = true;
 }
 
 // ── Back, blank, next ──
@@ -592,7 +743,7 @@ onScreen((shown) => {
   $('blank').classList.toggle('on', shown.blank);
   if (shown.blank) {
     $('now').textContent = title ? `PROJECTOR IS BLANK. Hidden: ${title}` : 'PROJECTOR IS BLANK';
-    const hidden = { hymn: 'These words are', definition: 'These words are', media: 'This item is' }[shown.kind] || 'These verses are';
+    const hidden = { hymn: 'These words are', definition: 'These words are', media: 'This item is', file: 'This file is' }[shown.kind] || 'These verses are';
     $('live-note').textContent = title ? `The projector is blank. ${hidden} hidden.` : 'The projector is blank.';
   } else {
     const off = shown.kind === 'media' && !shown.media.up;
@@ -601,7 +752,7 @@ onScreen((shown) => {
     const words = [shown.word ? '' : shown.note, screens].filter(Boolean).join(' · ');
     // a definition's note only repeats the screen number
     // Canva and YouTube have no words to draw here, only their name
-    $('live-note').textContent = shown.kind === 'media' ? title : title ? words : 'Nothing on the projector yet.';
+    $('live-note').textContent = shown.kind === 'media' || shown.kind === 'file' ? title : title ? words : 'Nothing on the projector yet.';
   }
   drawScreen($('live'), shown);
 }, (connected) => {

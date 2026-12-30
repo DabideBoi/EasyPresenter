@@ -24,7 +24,12 @@ CREATE TABLE IF NOT EXISTS setting(key TEXT PRIMARY KEY, value TEXT NOT NULL) WI
 ";
 
 /// Every module's tables; at each start these must be safe to run and, once made, write nothing.
-const SCHEMAS: &[&str] = &[SCHEMA, crate::hymns::SCHEMA, crate::words::SCHEMA];
+const SCHEMAS: &[&str] = &[
+    SCHEMA,
+    crate::hymns::SCHEMA,
+    crate::words::SCHEMA,
+    crate::files::SCHEMA,
+];
 
 const BACKUPS_KEPT: usize = 7;
 

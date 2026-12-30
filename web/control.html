@@ -45,6 +45,7 @@
           <div class="row">
             <button type="button" id="add-canva" aria-expanded="false">Canva</button>
             <button type="button" id="add-youtube" aria-expanded="false">YouTube</button>
+            <button type="button" id="add-local" aria-expanded="false">Local file</button>
           </div>
           <form id="canva-form" aria-label="Canva" novalidate hidden>
             <input class="link" type="url" aria-label="Canva link" placeholder="Paste the Canva link" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
@@ -60,6 +61,20 @@
             <div class="row">
               <button class="send">Show</button>
             </div>
+          </form>
+          <form id="local-form" aria-label="Local file" novalidate hidden>
+            <input id="local-file" type="file" aria-label="Picture or video" accept="image/jpeg,image/png,video/mp4,video/webm,.jpg,.jpeg,.png,.mp4,.webm">
+            <input class="name" type="text" aria-label="Name, may be empty" placeholder="Name (may be empty)" maxlength="200" autocomplete="off">
+            <div class="row">
+              <button class="send">Add</button>
+            </div>
+            <div id="upload" hidden>
+              <progress id="upload-bar" max="100" value="0" aria-label="Copying"></progress>
+              <p id="upload-state" role="status"></p>
+              <button type="button" id="upload-cancel">Cancel</button>
+            </div>
+            <p id="local-error" class="error" role="alert"></p>
+            <div id="files"></div>
           </form>
           <p id="media-error" class="error" role="alert"></p>
         </section>
