@@ -10,6 +10,7 @@ It can:
 - let others follow along on their phones
 - show hymns, and play their accompaniment on the church computer
 - show Canva designs and YouTube videos (these two need internet)
+- show your own pictures and videos
 - show musicians the whole song with its chords
 
 ## Before you start
@@ -69,6 +70,17 @@ These two need internet. Under **Add media** on the control page, press **Canva*
 - **Canva:** **NEXT** and **BACK** move the slides. For a private design press **Sign in to Canva** first, before the service, because the sign-in page appears on the church screens. Then type your login on the church computer. Phones following along see the slide.
 - **YouTube:** nothing plays until you press **Play**. **Pause** and **Go to** (for example `1:30`) work too. Adverts may appear. When the video ends, the projector turns black. Phones following along are told to watch the main screen.
 - **Show again:** if the projector window was closed, or the program was restarted, press it to put the item back.
+
+## Your own pictures and videos
+
+Under **Add media**, press **Local file**, choose a picture or video on the phone or computer you are holding, give it a name if you like, and press **Add**. It is copied to the church computer, so showing it later needs no internet. Keep the page open until the copy is finished. **Cancel** stops it.
+
+- **What is accepted:** JPG and PNG pictures, MP4 and WebM videos, up to 4 GB each, as long as 1 GB stays free on the disk. iPhone HEIC pictures and MOV videos are not: send pictures as JPG (on the iPhone: Settings, Camera, Formats, Most Compatible), and save or convert videos as MP4 first.
+- **Show:** files already copied are listed there. A picture fills the screen. A video waits until you press **Play**; **Pause** and **Go to** work too, and the projector turns black when it ends. **BLANK** pauses it where it is. The line under "On screen" says whether it is really playing, and if the projector's browser cannot play it.
+- **Delete** removes the copy from the church computer. The file that is on the projector cannot be deleted.
+- Phones following along see a picture; for a video they are told to watch the main screen.
+
+**The daily backups do not contain your pictures and videos.** They are in the `files` folder next to the backups; keep your own copies.
 
 ## To stop
 

@@ -774,3 +774,204 @@ fn without_the_sound_bank_hymns_still_work() {
     });
     assert!(s.hub.current().music.unwrap().note.contains("sound bank"));
 }
+
+// ── Files ──
+
+const PICTURE: &[u8] = b"\x89PNG\r\n\x1a\n0123456789";
+const CLIP: &[u8] = b"\0\0\0\x20ftypisom\0\0\0\0 and the frames";
+
+/// Sends a file as the control page does; the status and the answer.
+fn upload(s: &Server, cookie: &str, name: &str, bytes: &[u8]) -> (u16, Value) {
+    let url = format!("{}/api/files?name={name}", s.base);
+    let mut r = s.agent.post(url).header("cookie", cookie).send(bytes).unwrap();
+    let text = r.body_mut().read_to_string().unwrap();
+    (r.status().as_u16(), serde_json::from_str(&text).unwrap_or(Value::Null))
+}
+
+fn stored_files(s: &Server) -> usize {
+    let dir = std::fs::read_dir(s._dir.path().join("files"));
+    dir.map_or(0, |entries| entries.count())
+}
+
+fn fetch_range(s: &Server, file: &str, range: &str) -> (u16, String, Vec<u8>) {
+    let url = format!("{}/file/{file}", s.base);
+    let request = s.agent.get(url);
+    let request = if range.is_empty() { request } else { request.header("range", range) };
+    let mut r = request.call().unwrap();
+    if r.status().as_u16() < 300 {
+        assert_eq!(r.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(r.headers()["accept-ranges"], "bytes");
+    }
+    let said = r.headers().get("content-range");
+    let said = said.map_or(String::new(), |v| v.to_str().unwrap().into());
+    (r.status().as_u16(), said, r.body_mut().read_to_vec().unwrap())
+}
+
+#[test]
+fn a_file_is_copied_listed_named_shown_and_deleted() {
+    let s = server();
+    let cookie = s.sign_in();
+    let (status, added) = upload(&s, &cookie, "Church%20picnic.jpeg", PICTURE);
+    assert_eq!(status, 200, "{added}");
+    let file = added["file"].as_str().unwrap().to_string();
+    // by its content, and never the device's name
+    assert!(file.ends_with(".png") && !file.contains("picnic"), "{file}");
+    let listed = json_of(&s, "/api/files", &cookie);
+    assert_eq!(listed[0]["name"], "Church picnic");
+    assert_eq!((&listed[0]["video"], &listed[0]["missing"]), (&json!(false), &json!(false)));
+
+    let rename = json!({"file": file, "name": " Picnic "});
+    assert_eq!(s.post("/api/files/rename", &cookie, rename).0, 200);
+    let (status, screen, _) = s.post("/api/show", &cookie, json!({"file": file}));
+    assert_eq!((status, &screen["kind"], &screen["title"]), (200, &json!("file"), &json!("Picnic")));
+    assert_eq!(screen["file"]["video"], false);
+    let rename = json!({"file": file, "name": "Fair"});
+    s.post("/api/files/rename", &cookie, rename);
+    assert_eq!(s.hub.current().title, "Fair");
+
+    let gone = json!({"file": file});
+    for _ in 0..2 {
+        let (status, why, _) = s.post("/api/files/delete", &cookie, gone.clone());
+        assert_eq!(status, 400);
+        assert!(why["error"].as_str().unwrap().contains("on the projector"), "{why}");
+        s.post("/api/blank", &cookie, Value::Null);
+    }
+    s.post("/api/show", &cookie, show_16());
+    assert_eq!(s.post("/api/files/delete", &cookie, gone.clone()).0, 200);
+    assert_eq!(stored_files(&s), 0);
+    assert_eq!(json_of(&s, "/api/files", &cookie), json!([]));
+    assert_eq!(s.post("/api/show", &cookie, gone).0, 400);
+}
+
+#[test]
+fn a_file_missing_from_the_disk_is_said() {
+    let s = server();
+    let cookie = s.sign_in();
+    let file = upload(&s, &cookie, "a.png", PICTURE).1["file"].as_str().unwrap().to_string();
+    std::fs::remove_file(s._dir.path().join("files").join(&file)).unwrap();
+    assert_eq!(json_of(&s, "/api/files", &cookie)[0]["missing"], true);
+    let (status, why, _) = s.post("/api/show", &cookie, json!({"file": file}));
+    assert_eq!(status, 400);
+    assert!(why["error"].as_str().unwrap().contains("missing"), "{why}");
+    assert_eq!(s.hub.current().kind, "empty");
+    assert_eq!(fetch_range(&s, &file, "").0, 404);
+}
+
+#[test]
+fn other_files_are_refused_and_leave_nothing() {
+    let s = server();
+    let cookie = s.sign_in();
+    for (name, bytes, word) in [
+        ("photo.jpg", &b"<svg onload=alert(1)></svg>"[..], "JPG and PNG"),
+        ("movie.mp4", b"\0\0\0\x14ftypqt  \0\0\0\0", "MOV"),
+        ("IMG_1.png", b"\0\0\0\x18ftypheic\0\0\0\0", "HEIC"),
+    ] {
+        let (status, why) = upload(&s, &cookie, name, bytes);
+        assert_eq!(status, 400, "{name}");
+        assert!(why["error"].as_str().unwrap().contains(word), "{why}");
+        let head = json!({"size": bytes.len(), "head": bytes});
+        let (status, why, _) = s.post("/api/files/check", &cookie, head);
+        assert_eq!(status, 400);
+        assert!(why["error"].as_str().unwrap().contains(word), "{why}");
+    }
+    assert_eq!(stored_files(&s), 0);
+    let head = json!({"size": 5u64 << 30, "head": PICTURE});
+    let (status, why, _) = s.post("/api/files/check", &cookie, head);
+    assert_eq!(status, 400);
+    assert!(why["error"].as_str().unwrap().contains("4 GB"), "{why}");
+    let head = json!({"size": 100, "head": PICTURE});
+    assert_eq!(s.post("/api/files/check", &cookie, head).0, 200);
+}
+
+/// The head of an upload saying `length` bytes, then `sent`, on a bare connection.
+fn half_upload(s: &Server, cookie: &str, length: u64, sent: &[u8]) -> std::net::TcpStream {
+    use std::io::Write;
+    let address = s.base.strip_prefix("http://").unwrap();
+    let mut stream = std::net::TcpStream::connect(address).unwrap();
+    let head = format!(
+        "POST /api/files?name=x HTTP/1.1\r\nhost: {address}\r\ncookie: {cookie}\r\n\
+         content-length: {length}\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.write_all(sent).unwrap();
+    stream
+}
+
+#[test]
+fn a_cut_off_upload_leaves_nothing() {
+    let s = server();
+    let cookie = s.sign_in();
+    let mut sent = CLIP.to_vec();
+    sent.resize(100_000, 7);
+    let stream = half_upload(&s, &cookie, 1_000_000, &sent);
+    until(|| stored_files(&s) == 1);
+    drop(stream);
+    until(|| stored_files(&s) == 0);
+    assert_eq!(json_of(&s, "/api/files", &cookie), json!([]));
+}
+
+#[test]
+fn a_video_is_played_paused_and_sought_like_youtube() {
+    let s = server();
+    let cookie = s.sign_in();
+    let file = upload(&s, &cookie, "v.mp4", CLIP).1["file"].as_str().unwrap().to_string();
+    let (_, screen, _) = s.post("/api/show", &cookie, json!({"file": file}));
+    assert_eq!(screen["file"]["state"], "paused");
+    let serial = screen["file"]["serial"].as_u64().unwrap();
+    let press = |what: &str, seconds: f64| {
+        let body = json!({"serial": serial, "seconds": seconds});
+        s.post(&format!("/api/media/{what}"), &cookie, body)
+    };
+    let (status, screen, _) = press("play", 0.0);
+    assert_eq!((status, &screen["file"]["state"]), (200, &json!("starting")));
+    let heard = json!({"serial": serial, "order": screen["file"]["order"],
+        "state": "playing", "at": 2.5, "length": 8.0});
+    assert_eq!(s.post("/api/report/file", "", heard).0, 200);
+    let now = s.hub.current().file.unwrap();
+    assert_eq!((now.at, now.length), (2.5, 8.0));
+    assert_eq!(press("seek", 6.0).1["file"]["at"], 6.0);
+    assert_eq!(press("pause", 0.0).1["file"]["state"], "paused");
+    s.post("/api/blank", &cookie, Value::Null);
+    assert_eq!(press("play", 0.0).0, 400);
+}
+
+#[test]
+fn a_stored_file_is_served_in_parts() {
+    let s = server();
+    let cookie = s.sign_in();
+    let file = upload(&s, &cookie, "a.png", PICTURE).1["file"].as_str().unwrap().to_string();
+    let len = PICTURE.len();
+    let all = fetch_range(&s, &file, "");
+    assert_eq!((all.0, all.2.as_slice()), (200, PICTURE));
+    for (range, from, to) in [("bytes=0-3", 0, 3), ("bytes=8-11", 8, 11), ("bytes=14-", 14, len - 1), ("bytes=-2", len - 2, len - 1)] {
+        let (status, said, body) = fetch_range(&s, &file, range);
+        assert_eq!((status, said), (206, format!("bytes {from}-{to}/{len}")), "{range}");
+        assert_eq!(body, PICTURE[from..=to]);
+    }
+    let (status, said, _) = fetch_range(&s, &file, "bytes=99-");
+    assert_eq!((status, said), (416, format!("bytes */{len}")));
+    assert_eq!(fetch_range(&s, &file, "bytes=x").0, 200);
+    for path in ["nope.png", "..%2Flibrary.db", "library.db"] {
+        assert_eq!(fetch_range(&s, path, "").0, 404, "{path}");
+    }
+}
+
+#[test]
+fn file_commands_need_the_pin() {
+    let s = server();
+    let cookie = s.sign_in();
+    let file = upload(&s, &cookie, "a.png", PICTURE).1["file"].as_str().unwrap().to_string();
+    assert_eq!(upload(&s, "", "b.png", PICTURE).0, 401);
+    assert_eq!(s.get("/api/files", "").0, 401);
+    for (path, body) in [
+        ("/api/files/check", json!({"size": 1, "head": [1]})),
+        ("/api/files/rename", json!({"file": file, "name": "x"})),
+        ("/api/files/delete", json!({"file": file})),
+        ("/api/show", json!({"file": file})),
+        ("/api/media/play", json!({"serial": 1})),
+    ] {
+        assert_eq!(s.post(path, "", body).0, 401, "{path}");
+    }
+    assert_eq!(stored_files(&s), 1);
+    assert_eq!(s.hub.current().kind, "empty");
+}

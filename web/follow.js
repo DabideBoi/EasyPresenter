@@ -37,17 +37,17 @@ theme.onclick = () => {
   save('theme', name);
 };
 
-// the Canva slide as a picture; a video, or a design without a slide number, is only watched
-function drawMediaScreen({ title, picture }) {
+// the Canva slide or a file's picture; a video, or a design without a slide number, is only watched
+function drawMediaScreen({ kind, title, picture }) {
   const watch = () => el('p', 'wait', 'Watch the main screen');
   if (picture === 'video') {
     setChildren(screenElement, watch());
     return;
   }
   const image = el('img', 'slide');
-  image.alt = `Slide: ${title}`;
+  image.alt = kind === 'file' ? title : `Slide: ${title}`;
   image.onerror = () => { if (image.parentNode) setChildren(screenElement, watch()); };
-  image.src = `/slide.jpg?v=${picture}`;
+  image.src = kind === 'file' ? `/file/${picture}` : `/slide.jpg?v=${picture}`;
   setChildren(screenElement, el('p', 'reference', title), image);
 }
 
@@ -59,6 +59,10 @@ onScreen((screen) => {
   // of Canva and YouTube only what is drawn here counts, or each notice would move the reader
   const media = screen.media;
   delete screen.media;
+  // a video's place changes every second and is not drawn here
+  const { file } = screen;
+  delete screen.file;
+  if (screen.kind === 'file') screen.picture = file.video ? 'video' : file.file;
   if (screen.kind === 'media') screen.picture = media.up ? (media.youtube ? 'video' : media.picture || 'video') : '';
   // a reconnect sends the same screen again: keep the reader's place and do not read it out twice
   const next = JSON.stringify(screen);
