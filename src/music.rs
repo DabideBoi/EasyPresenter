@@ -1,7 +1,9 @@
 use crate::Result;
 use rustysynth::{MidiFile, MidiFileSequencer, SoundFont, Synthesizer, SynthesizerSettings};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::SystemTime;
 
 /// GeneralUser GS from its author's repository, pinned to one commit (see assets/README.md).
 pub const BANK_URL: &str = "https://raw.githubusercontent.com/mrbumpy409/GeneralUser-GS/684543d5e5efaef08d02be50dcda8d552478fa60/GeneralUser-GS.sf2";
@@ -10,10 +12,111 @@ pub fn bank_path(data: &Path) -> PathBuf {
     data.join("GeneralUser_GS.sf2")
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// The size of the file at [`BANK_URL`]; any other is not it.
+pub const BANK_SIZE: usize = 32_319_396;
+
+const CACHE: &str = "music";
+/// A long hymn is about 300 MB, so this keeps at least three.
+const CACHE_BYTES: u64 = 1 << 30;
+
+pub fn has_bank(data: &Path) -> bool {
+    std::fs::metadata(bank_path(data)).is_ok_and(|m| m.len() == BANK_SIZE as u64)
+}
+
+/// Downloads the sound bank unless it is already there.
+pub fn ensure_bank(data: &Path, fetch: &dyn Fn(&str) -> Result<Vec<u8>>) -> Result<()> {
+    // an import and a Play must not both download it
+    static DOWNLOAD: Mutex<()> = Mutex::new(());
+    let _one = DOWNLOAD.lock().unwrap_or_else(PoisonError::into_inner);
+    if has_bank(data) {
+        return Ok(());
+    }
+    let missing = |why: String| {
+        eprintln!("sound bank not downloaded: {why}");
+        "The sound bank could not be downloaded, so there is no music yet. \
+         Connect to the internet and press Play again."
+    };
+    let bytes = fetch(BANK_URL).map_err(|e| missing(e.to_string()))?;
+    if bytes.len() != BANK_SIZE {
+        return Err(missing(format!("{} bytes", bytes.len())).into());
+    }
+    write(&bank_path(data), &bytes)
+}
+
+/// Under another name first, so a cut-off file is never taken for a whole one.
+fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let part = path.with_extension("part");
+    std::fs::write(&part, bytes)?;
+    std::fs::rename(part, path)?;
+    Ok(())
+}
+
+/// The rendered file for this hymn, made now unless it is already in the cache.
+pub fn cached(
+    data: &Path,
+    hymn: i64,
+    midi: &[u8],
+    verses: u32,
+    instrument: Instrument,
+) -> Result<PathBuf> {
+    // one rendering at a time: each takes hundreds of MB while it runs
+    static RENDER: Mutex<()> = Mutex::new(());
+    let _one = RENDER.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut hash = DefaultHasher::new();
+    midi.hash(&mut hash);
+    let folder = data.join(CACHE);
+    let name = format!("{hymn}-{verses}-{}-{:016x}.wav", instrument.name(), hash.finish());
+    let file = folder.join(name);
+    if !file.exists() {
+        let bank = std::fs::read(bank_path(data))?;
+        // the MIDI came from a web site: whatever it does, the program carries on
+        let wav = std::panic::catch_unwind(|| render(midi, &bank, verses, instrument))
+            .map_err(|_| "the music file of this hymn is damaged")??;
+        std::fs::create_dir_all(&folder)?;
+        write(&file, &wav)?;
+        trim(&folder, &file, CACHE_BYTES);
+    }
+    Ok(file)
+}
+
+/// Removes the oldest files until the folder holds `limit` bytes, sparing `keep`.
+fn trim(folder: &Path, keep: &Path, limit: u64) {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return;
+    };
+    let mut files: Vec<(SystemTime, u64, PathBuf)> = entries
+        .filter_map(|e| {
+            let e = e.ok()?;
+            let meta = e.metadata().ok()?;
+            Some((meta.modified().ok()?, meta.len(), e.path()))
+        })
+        .collect();
+    files.sort();
+    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    for (_, size, path) in files {
+        if total <= limit {
+            break;
+        }
+        if path != keep && std::fs::remove_file(&path).is_ok() {
+            total -= size;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Instrument {
     Piano,
     Organ,
+}
+
+impl Instrument {
+    fn name(self) -> &'static str {
+        match self {
+            Instrument::Piano => "piano",
+            Instrument::Organ => "organ",
+        }
+    }
 }
 
 const SAMPLE_RATE: usize = 44100;
@@ -356,5 +459,36 @@ mod tests {
         let error = |v| render(&midi, &[], v, Instrument::Piano).unwrap_err().to_string();
         assert!(error(10).contains("30 minutes"), "{}", error(10));
         assert!(!error(9).contains("30 minutes"), "{}", error(9)); // fails on the empty bank
+    }
+
+    #[test]
+    fn a_bank_of_any_other_size_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = ensure_bank(dir.path(), &|url| {
+            assert_eq!(url, BANK_URL);
+            Ok(vec![0; 100])
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("sound bank"), "{error}");
+        assert!(!bank_path(dir.path()).exists() && !has_bank(dir.path()));
+        // one of the right size is kept and not fetched again
+        ensure_bank(dir.path(), &|_| Ok(vec![0; BANK_SIZE])).unwrap();
+        ensure_bank(dir.path(), &|_| panic!("fetched twice")).unwrap();
+        assert!(has_bank(dir.path()));
+    }
+
+    #[test]
+    fn the_cache_drops_the_oldest_files() {
+        let dir = tempfile::tempdir().unwrap();
+        for (i, name) in ["a.wav", "b.wav", "c.wav"].iter().enumerate() {
+            let file = std::fs::File::create(dir.path().join(name)).unwrap();
+            file.set_len(100).unwrap();
+            let age = std::time::Duration::from_secs(100 - i as u64);
+            file.set_modified(std::time::SystemTime::now() - age).unwrap();
+        }
+        trim(dir.path(), &dir.path().join("a.wav"), 200);
+        let left = |n: &str| dir.path().join(n).exists();
+        // the one just made stays, though it looks oldest
+        assert!(left("a.wav") && !left("b.wav") && left("c.wav"));
     }
 }

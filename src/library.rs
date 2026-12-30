@@ -24,7 +24,7 @@ CREATE TABLE IF NOT EXISTS setting(key TEXT PRIMARY KEY, value TEXT NOT NULL) WI
 ";
 
 /// Every module's tables; at each start these must be safe to run and, once made, write nothing.
-const SCHEMAS: &[&str] = &[SCHEMA];
+const SCHEMAS: &[&str] = &[SCHEMA, crate::hymns::SCHEMA];
 
 const BACKUPS_KEPT: usize = 7;
 
@@ -68,6 +68,11 @@ impl Library {
     pub fn with<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
         // a panic elsewhere leaves the connection usable: its transaction rolled back on drop
         f(&mut self.db.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// For work that locks in short turns, such as the hymn import.
+    pub fn connection(&self) -> &Mutex<Connection> {
+        &self.db
     }
 
     pub fn verses(&self, translation: &str, p: &Passage) -> Result<Vec<Verse>> {

@@ -56,27 +56,65 @@ function onScreen(callback, onConnection = () => {}) {
   connect();
 }
 
-// Replaces element's content with the screen's verses and reference; hiding a blank screen is the caller's job.
+function el(tag, className, ...children) {
+  const node = document.createElement(tag);
+  node.className = className;
+  node.append(...children);
+  return node;
+}
+
+// Replaces element's content with the screen's verses or hymn lines and the line that names them;
+// hiding a blank screen is the caller's job.
 function drawScreen(element, screen) {
-  const make = (tag, className, ...children) => {
-    const node = document.createElement(tag);
-    node.className = className;
-    node.append(...children);
-    return node;
-  };
-  if (!screen.columns.length) {
+  if (!screen.columns.length && !screen.lines) {
     setChildren(element);
     return;
   }
-  const columns = screen.columns.map(({ translation, verses }) => {
-    const column = make('section', 'column',
-      make('p', 'initials', translation),
-      ...verses.map((verse) => make('p', 'verse', make('sup', 'n', verse.n), ' ', verse.text)));
-    column.lang = translation === 'ADB1905' ? 'tl' : 'en';
-    return column;
-  });
+  const columns = screen.lines
+    ? [el('section', 'column hymn', ...screen.lines.map((line) => el('p', 'line', line || '\u00a0')))]
+    : screen.columns.map(({ translation, verses }) => {
+      const column = el('section', 'column',
+        el('p', 'initials', translation),
+        ...verses.map((verse) => el('p', 'verse', el('sup', 'n', verse.n), ' ', verse.text)));
+      column.lang = translation === 'ADB1905' ? 'tl' : 'en';
+      return column;
+    });
   const initials = screen.columns.map((column) => column.translation).join(' · ');
   setChildren(element,
-    make('div', 'area', make('div', 'columns', ...columns)),
-    make('p', 'reference', `${screen.title} · ${initials}`));
+    el('div', 'area', el('div', 'columns', ...columns)),
+    el('p', 'reference', [screen.title, screen.note || initials].filter(Boolean).join(' · ')));
+}
+
+// A lyrics line with each chord over the letter it starts on; words are never broken.
+function chordLine({ text, chords }) {
+  if (!chords.length) return el('p', 'line', text || '\u00a0');
+  const letters = Array.from(text);
+  const at = new Map();
+  for (const [place, chord] of chords) at.set(place, at.has(place) ? `${at.get(place)} ${chord}` : chord);
+  const length = Math.max(letters.length, ...chords.map(([place]) => place + 1));
+  const line = el('p', 'line chorded');
+  let word;
+  let part;
+  for (let i = 0; i < length; i++) {
+    const letter = letters[i] || ' ';
+    if (!word || (letters[i - 1] === ' ' && letter !== ' ')) {
+      word = el('span', 'word');
+      line.append(word);
+      part = undefined;
+    }
+    if (!part || at.has(i)) {
+      part = el('span', 'text');
+      word.append(el('span', 'part', el('b', 'chord', at.get(i) || ''), part));
+    }
+    part.append(letter);
+  }
+  return line;
+}
+
+// The whole of a hymn; the section at `current` is marked.
+function drawSong(element, song, current) {
+  setChildren(element, ...song.sections.map((section, i) => el('section',
+    i === current ? 'stanza current' : 'stanza',
+    el('p', 'label', section.label),
+    ...section.lines.map(chordLine))));
 }

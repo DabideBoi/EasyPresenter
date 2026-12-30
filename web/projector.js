@@ -21,8 +21,56 @@ function fit() {
   columns.style.fontSize = `${low}px`;
 }
 
+// ── Accompaniment ──
+
+const audio = new Audio();
+let current = null; // the number of the Play last acted on, while it is still wanted
+let opened = false;
+let told = 0;
+
+function tell(state) {
+  if (current === null) return;
+  told = Date.now();
+  fetch('/api/report', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ serial: current, state }),
+  }).catch(() => {});
+}
+// "playing" is said only while the sound moves on: a browser can claim to play and stand still
+audio.ontimeupdate = () => {
+  if (!audio.paused && audio.currentTime > 0 && Date.now() - told > 3000) tell('playing');
+};
+audio.onended = () => tell('ended');
+audio.onerror = () => {
+  if (audio.getAttribute('src')) tell('refused');
+};
+
+function follow(music) {
+  const wanted = music && (music.state === 'starting' || music.state === 'playing') ? music : null;
+  const serial = wanted ? wanted.serial : null;
+  const first = !opened;
+  opened = true;
+  if (serial === current) return;
+  audio.pause();
+  audio.removeAttribute('src');
+  audio.load();
+  current = serial;
+  told = 0;
+  if (!wanted) return;
+  // a page opened during the music stays silent: nothing starts by itself
+  if (first) {
+    tell('reloaded');
+    return;
+  }
+  audio.src = `/music/${wanted.hymn}.wav?verses=${wanted.verses}&instrument=${wanted.instrument}`;
+  const started = audio.play();
+  if (started) started.catch(() => { if (current === serial) tell('refused'); });
+}
+
 addEventListener('resize', fit);
 onScreen((screen) => {
+  follow(screen.music);
   drawScreen(screenElement, screen);
   // visibility, not display: a blank screen must still be measurable
   screenElement.style.visibility = screen.blank ? 'hidden' : '';

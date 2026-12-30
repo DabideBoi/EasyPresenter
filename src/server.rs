@@ -3,9 +3,11 @@
 //! Serve [`router`] with `into_make_service_with_connect_info::<SocketAddr>()`: setup and the
 //! lockout need each connection's real address.
 
-use crate::auth::{Auth, Refused};
+use crate::auth::{Auth, Refused, is_this_computer};
+use crate::hymns::{self, Hymn};
 use crate::library::Library;
-use crate::live::{Command, Hub, Item, Live, Screen, render};
+use crate::live::{Command, Hub, Item, Live, Report, Screen, hymn_title, render};
+use crate::music::{self, Instrument};
 use crate::platform::{self, Monitor, ProjectorHandle};
 use crate::reference::{Passage, parse};
 use crate::search::search;
@@ -20,7 +22,9 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::WatchStream;
@@ -28,6 +32,15 @@ use tokio_stream::wrappers::WatchStream;
 const MONITOR: &str = "monitor";
 const COOKIE: &str = "ep";
 const FOUND: usize = 20;
+/// Hymns listed among the verses for words.
+const FOUND_HYMNS: usize = 5;
+const LYRICS_CHARS: usize = 20_000;
+const NAME_CHARS: usize = 200;
+/// The projector reports every 3 s while it plays.
+const SILENT_PROJECTOR: Duration = Duration::from_secs(15);
+
+/// Gets a web address; an HTTP error is an `Err`.
+pub type Fetch = Arc<dyn Fn(&str) -> crate::Result<Vec<u8>> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct App {
@@ -35,18 +48,39 @@ pub struct App {
     pub hub: Arc<Hub>,
     pub projector: Option<ProjectorHandle>,
     pub follow_url: String,
+    /// Where the sound bank and rendered music are kept.
+    pub data: PathBuf,
+    pub fetch: Fetch,
+    /// Between requests to HymnSite.
+    pub pause: Duration,
 }
 
 struct Shared {
     app: App,
     auth: Auth,
+    import: Mutex<Import>,
+    stop_import: AtomicBool,
+}
+
+/// The one hymn import there may be, and how it is going.
+#[derive(Default, Clone, Serialize)]
+struct Import {
+    running: bool,
+    tried: usize,
+    total: usize,
+    message: String,
 }
 
 type S = State<Arc<Shared>>;
 
 pub fn router(app: App) -> Router {
     let auth = Auth::new(app.lib.clone());
-    let shared = Arc::new(Shared { app, auth });
+    let shared = Arc::new(Shared {
+        app,
+        auth,
+        import: Mutex::default(),
+        stop_import: AtomicBool::new(false),
+    });
     let signed_in = Router::new()
         .route("/api/search", get(find))
         .route("/api/preview", get(preview))
@@ -57,18 +91,34 @@ pub fn router(app: App) -> Router {
         .route("/api/info", get(info))
         .route("/api/projector", post(projector))
         .route("/qr.svg", get(qr))
+        .route("/api/hymns", post(save_hymn))
+        .route("/api/hymns/{id}", get(read_hymn))
+        .route("/api/hymns/delete", post(delete_hymn))
+        .route("/api/import", get(import_status).post(import))
+        .route("/api/music", post(play))
+        .route(
+            "/api/music/stop",
+            post(|State(s): S| async move {
+                s.app.hub.stop();
+                Json(json!({}))
+            }),
+        )
         .route_layer(from_fn_with_state(shared.clone(), need_session));
     let api = Router::new()
         .route("/api/events", get(events))
         .route("/api/me", get(me))
         .route("/api/setup", post(setup))
         .route("/api/login", post(login))
+        .route("/api/report", post(report))
+        .route("/music/{file}", get(wav))
+        .route("/score/{file}", get(score))
         .merge(signed_in)
         .route_layer(from_fn(local_names_only));
     Router::new()
         .route("/", get(|| file("follow.html")))
         .route("/projector", get(|| file("projector.html")))
         .route("/control", get(|| file("control.html")))
+        .route("/musicians", get(|| file("musicians.html")))
         .route(
             "/web/{file}",
             get(|Path(name): Path<String>| async move { file(&name).await }),
@@ -236,6 +286,8 @@ async fn file(name: &str) -> Response {
         "projector.js" "text/javascript",
         "follow.html" "text/html",
         "follow.js" "text/javascript",
+        "musicians.html" "text/html",
+        "musicians.js" "text/javascript",
         "common.js" "text/javascript",
         "app.css" "text/css"
     )
@@ -339,43 +391,74 @@ struct Find {
 
 #[derive(Serialize)]
 struct Found {
-    passage: Passage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    passage: Option<Passage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hymn: Option<i64>,
     title: String,
     preview: String,
+}
+
+fn found_hymn(hymn: Hymn) -> Found {
+    let sections = hymns::sections(&hymn.lyrics);
+    let first = sections.first().and_then(|s| s.lines.first());
+    Found {
+        passage: None,
+        hymn: Some(hymn.id),
+        title: hymn_title(&hymn),
+        preview: first.map(|l| l.text.clone()).unwrap_or_default(),
+    }
+}
+
+fn find_verses(lib: &Library, q: &str) -> Answer<Vec<Found>> {
+    let mut names = stored(lib)?;
+    // English previews when there is an English Bible
+    names.sort_by_key(|n| n != "KJV");
+    let Some(translation) = names.first() else {
+        return Ok(Vec::new());
+    };
+    let reference = parse(q);
+    let hits = search(lib, q, FOUND)?.into_iter().map(|h| Passage {
+        book: h.book,
+        chapter: h.chapter,
+        start: h.verse,
+        end: h.verse,
+    });
+    let hits = hits.filter(|p| Some(*p) != reference);
+    let mut found = Vec::new();
+    for passage in reference.into_iter().chain(hits) {
+        // a reference to verses that do not exist is left out
+        if let Some(verse) = lib.verses(translation, &passage)?.into_iter().next() {
+            found.push(Found {
+                passage: Some(passage),
+                hymn: None,
+                title: passage.display(translation == "ADB1905"),
+                preview: verse.text,
+            });
+        }
+        if found.len() == FOUND {
+            break;
+        }
+    }
+    Ok(found)
 }
 
 async fn find(State(shared): S, query: Result<Query<Find>, QueryRejection>) -> Answer<Response> {
     let Query(Find { q }) = query?;
     let found = blocking(shared, move |s| {
         let lib = &s.app.lib;
-        let mut names = stored(lib)?;
-        // English previews when there is an English Bible
-        names.sort_by_key(|n| n != "KJV");
-        let Some(translation) = names.first() else {
-            return Ok(Vec::new());
-        };
-        let reference = parse(&q);
-        let hits = search(lib, &q, FOUND)?.into_iter().map(|h| Passage {
-            book: h.book,
-            chapter: h.chapter,
-            start: h.verse,
-            end: h.verse,
-        });
-        let hits = hits.filter(|p| Some(*p) != reference);
-        let mut found = Vec::new();
-        for passage in reference.into_iter().chain(hits) {
-            // a reference to verses that do not exist is left out
-            if let Some(verse) = lib.verses(translation, &passage)?.into_iter().next() {
-                found.push(Found {
-                    passage,
-                    title: passage.display(translation == "ADB1905"),
-                    preview: verse.text,
-                });
-            }
-            if found.len() == FOUND {
-                break;
-            }
+        // a bare number is a hymn number
+        let number = q.trim().parse::<u32>().is_ok();
+        let limit = if number { FOUND } else { FOUND_HYMNS };
+        let songs = lib.with(|db| hymns::find(db, &q, limit))?;
+        let songs = songs.into_iter().map(found_hymn);
+        if number {
+            return Ok(songs.collect());
         }
+        let mut found = find_verses(lib, &q)?;
+        // the best verse stays first, and the hymns stay in sight
+        let at = found.len().min(1);
+        found.splice(at..at, songs);
         Ok(found)
     })
     .await?;
@@ -384,10 +467,12 @@ async fn find(State(shared): S, query: Result<Query<Find>, QueryRejection>) -> A
 
 #[derive(Deserialize)]
 struct Preview {
-    book: u8,
-    chapter: u16,
-    start: u16,
-    end: u16,
+    hymn: Option<i64>,
+    book: Option<u8>,
+    chapter: Option<u16>,
+    start: Option<u16>,
+    end: Option<u16>,
+    #[serde(default)]
     translations: String,
 }
 
@@ -397,15 +482,22 @@ async fn preview(
 ) -> Answer<Json<Screen>> {
     let Query(p) = query?;
     blocking(shared, move |s| {
-        let passage = Passage {
-            book: p.book,
-            chapter: p.chapter,
-            start: p.start,
-            end: p.end,
+        let item = match (p.hymn, p.book, p.chapter, p.start, p.end) {
+            (Some(id), ..) => Item::Hymn { id },
+            (None, Some(book), Some(chapter), Some(start), Some(end)) => {
+                let passage = Passage {
+                    book,
+                    chapter,
+                    start,
+                    end,
+                };
+                let names = p.translations.split(',').filter(|n| !n.is_empty());
+                item(&s.app.lib, passage, names.map(str::to_string).collect())?
+            }
+            _ => return Err(bad("The request could not be read.")),
         };
-        let names = p.translations.split(',').filter(|n| !n.is_empty());
         let live = Live {
-            item: item(&s.app.lib, passage, names.map(str::to_string).collect())?,
+            item,
             ..Live::default()
         };
         Ok(Json(render(&s.app.lib, &live)?))
@@ -415,17 +507,24 @@ async fn preview(
 
 #[derive(Deserialize)]
 struct Show {
-    passage: Passage,
+    hymn: Option<i64>,
+    passage: Option<Passage>,
+    #[serde(default)]
     translations: Vec<String>,
 }
 
 async fn show(State(shared): S, body: Body<Show>) -> Answer<Json<Screen>> {
     let Json(Show {
+        hymn,
         passage,
         translations,
     }) = body?;
     blocking(shared, move |s| {
-        let item = item(&s.app.lib, passage, translations)?;
+        let item = match (hymn, passage) {
+            (Some(id), None) => Item::Hymn { id },
+            (None, Some(passage)) => item(&s.app.lib, passage, translations)?,
+            _ => return Err(bad("The request could not be read.")),
+        };
         Ok(Json(s.app.hub.apply(Command::Show(item))?))
     })
     .await
@@ -444,6 +543,8 @@ struct Info {
     monitors: Vec<Monitor>,
     monitor: Option<String>,
     projector_open: bool,
+    /// The sound bank is here.
+    sounds: bool,
 }
 
 fn read_info(app: &App) -> Answer<Json<Info>> {
@@ -453,6 +554,7 @@ fn read_info(app: &App) -> Answer<Json<Info>> {
         monitors: platform::monitors(),
         monitor: app.lib.setting(MONITOR)?,
         projector_open: app.projector.as_ref().is_some_and(|p| p.is_open()),
+        sounds: music::has_bank(&app.data),
     }))
 }
 
@@ -504,6 +606,319 @@ async fn qr(State(shared): S) -> Answer<impl IntoResponse> {
     let code = qrcode::QrCode::new(&shared.app.follow_url).map_err(broken)?;
     let svg = code.render::<qrcode::render::svg::Color>().build();
     Ok(([(header::CONTENT_TYPE, "image/svg+xml")], svg))
+}
+
+// ── Hymns ────────────────────────────────────────────────────────────────────
+
+fn stored_hymn(lib: &Library, id: i64) -> Answer<Hymn> {
+    let hymn = lib.with(|db| hymns::get(db, id))?;
+    hymn.ok_or_else(|| Fail(StatusCode::NOT_FOUND, "That hymn no longer exists.".into()))
+}
+
+async fn read_hymn(State(shared): S, Path(id): Path<i64>) -> Answer<Response> {
+    blocking(shared, move |s| {
+        let h = stored_hymn(&s.app.lib, id)?;
+        Ok(Json(json!({
+            "id": h.id,
+            "number": h.number,
+            "title": h.title,
+            "author": h.author,
+            "composer": h.composer,
+            "lyrics": h.lyrics,
+            "imported": h.source.starts_with("https:"),
+        }))
+        .into_response())
+    })
+    .await
+}
+
+/// What the editor sends; the rest of a stored hymn stays as it is.
+#[derive(Deserialize)]
+struct Edited {
+    #[serde(default)]
+    id: i64,
+    number: Option<u32>,
+    title: String,
+    #[serde(default)]
+    author: String,
+    #[serde(default)]
+    composer: String,
+    lyrics: String,
+}
+
+async fn save_hymn(State(shared): S, body: Body<Edited>) -> Answer<impl IntoResponse> {
+    let Json(edit) = body?;
+    blocking(shared, move |s| {
+        let title = edit.title.trim().to_string();
+        if title.is_empty() {
+            return Err(bad("Give the song a title."));
+        }
+        if hymns::sections(&edit.lyrics).is_empty() {
+            return Err(bad("Type the words of the song."));
+        }
+        let names = [&title, &edit.author, &edit.composer];
+        if names.iter().any(|n| n.chars().count() > NAME_CHARS)
+            || edit.lyrics.chars().count() > LYRICS_CHARS
+        {
+            return Err(bad("That is too long for one song."));
+        }
+        let old = match edit.id {
+            0 => Hymn::default(),
+            id => stored_hymn(&s.app.lib, id).map_err(|_| bad("That hymn no longer exists."))?,
+        };
+        let hymn = Hymn {
+            number: edit.number,
+            title,
+            author: edit.author.trim().into(),
+            composer: edit.composer.trim().into(),
+            lyrics: edit.lyrics.trim().replace("\r\n", "\n"),
+            ..old
+        };
+        let id = s.app.lib.with(|db| hymns::save(db, &hymn))?;
+        s.app.hub.refresh();
+        Ok(Json(json!({"id": id})))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct Gone {
+    id: i64,
+}
+
+async fn delete_hymn(State(shared): S, body: Body<Gone>) -> Answer<impl IntoResponse> {
+    let Json(Gone { id }) = body?;
+    blocking(shared, move |s| {
+        s.app.lib.with(|db| hymns::delete(db, id))?;
+        s.app.hub.refresh();
+        Ok(Json(json!({})))
+    })
+    .await
+}
+
+// ── Import ───────────────────────────────────────────────────────────────────
+
+fn progress(shared: &Shared) -> MutexGuard<'_, Import> {
+    shared.import.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+async fn import_status(State(shared): S) -> Answer<impl IntoResponse> {
+    blocking(shared, |s| {
+        let hymns: i64 = s
+            .app
+            .lib
+            .with(|db| Ok(db.query_row("SELECT count(*) FROM hymns", [], |r| r.get(0))?))?;
+        let mut status = json!(progress(s).clone());
+        status["hymns"] = json!(hymns);
+        Ok(Json(status))
+    })
+    .await
+}
+
+/// Runs the import to its end and returns the sentence that says how it went.
+fn run_import(shared: &Shared) -> String {
+    let app = &shared.app;
+    let stopped = || shared.stop_import.load(Ordering::Relaxed);
+    // music can wait; the next Play tries again
+    let _ = music::ensure_bank(&app.data, &*app.fetch);
+    progress(shared).message = "Importing hymns".into();
+    // the module has no way to stop it, but it gives up after five failed pages
+    let fetch = |url: &str| {
+        if stopped() {
+            return Err("the import was stopped".into());
+        }
+        (app.fetch)(url)
+    };
+    let incomplete = || -> usize {
+        let count = app.lib.with(|db| {
+            let sql = "SELECT count(*) FROM hymns WHERE incomplete";
+            Ok(db.query_row(sql, [], |r| r.get::<_, i64>(0))?)
+        });
+        count.map_or(0, |n| n as usize)
+    };
+    // these are tried again, and filling one in adds no hymn
+    let refills = incomplete();
+    let done = hymns::import(app.lib.connection(), &fetch, app.pause, &|tried, total| {
+        if !stopped() {
+            let mut now = progress(shared);
+            (now.tried, now.total) = (tried, total);
+        }
+    });
+    if stopped() {
+        return "Stopped. Press Import to continue where it left off.".into();
+    }
+    match done {
+        Ok(added) => {
+            let missed = added + refills < progress(shared).total;
+            let again = if missed || incomplete() > 0 {
+                " Some could not be fetched completely: run the import again to fill them in."
+            } else {
+                ""
+            };
+            format!("Done. Hymns added: {added}.{again}")
+        }
+        Err(e) if e.is::<ureq::Error>() => {
+            eprintln!("hymn import: {e}");
+            "HymnSite could not be reached. Check the internet and try again.".into()
+        }
+        Err(e) => Fail::from(e).1,
+    }
+}
+
+#[derive(Deserialize)]
+struct Run {
+    run: bool,
+}
+
+async fn import(State(shared): S, body: Body<Run>) -> Answer<impl IntoResponse> {
+    let Json(Run { run }) = body?;
+    if !run {
+        shared.stop_import.store(true, Ordering::Relaxed);
+        let mut now = progress(&shared);
+        if now.running {
+            now.message = "Stopping".into();
+        }
+        return Ok(Json(json!({})));
+    }
+    {
+        let mut now = progress(&shared);
+        if now.running {
+            let sentence = "The hymns are already being imported.";
+            return Err(Fail(StatusCode::CONFLICT, sentence.into()));
+        }
+        *now = Import {
+            running: true,
+            message: "Getting the sound bank".into(),
+            ..Import::default()
+        };
+        shared.stop_import.store(false, Ordering::Relaxed);
+    }
+    // its own thread: it runs for a quarter of an hour, whether or not anyone watches
+    std::thread::spawn(move || {
+        let run = std::panic::AssertUnwindSafe(|| run_import(&shared));
+        let message = std::panic::catch_unwind(run)
+            .unwrap_or_else(|_| "The import failed. Press Import to try again.".into());
+        let mut now = progress(&shared);
+        now.running = false;
+        now.message = message;
+    });
+    Ok(Json(json!({})))
+}
+
+// ── Music ────────────────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+struct Play {
+    hymn: i64,
+    verses: u32,
+    instrument: Instrument,
+}
+
+/// Makes the file; the error is a sentence for the control page.
+fn rendered(app: &App, midi: &[u8], play: &Play) -> Result<PathBuf, String> {
+    let plain = |e: Box<dyn std::error::Error + Send + Sync>| {
+        eprintln!("music not made: {e}");
+        Fail::from(e).1
+    };
+    music::ensure_bank(&app.data, &*app.fetch).map_err(plain)?;
+    music::cached(&app.data, play.hymn, midi, play.verses, play.instrument).map_err(plain)
+}
+
+async fn play(State(shared): S, body: Body<Play>) -> Answer<impl IntoResponse> {
+    let Json(play) = body?;
+    let renderer = shared.clone();
+    let serial = blocking(shared.clone(), move |s| {
+        if !(1..=12).contains(&play.verses) {
+            return Err(bad("Choose from 1 to 12 verses."));
+        }
+        let midi = s.app.lib.with(|db| hymns::music(db, play.hymn))?;
+        let midi = midi.ok_or_else(|| bad("This hymn has no music."))?;
+        if s.app.projector.as_ref().is_some_and(|p| !p.is_open()) {
+            return Err(bad("The projector window is closed, so nothing can play."));
+        }
+        let serial = s.app.hub.prepare(play.hymn, play.verses, play.instrument)?;
+        // the first time takes a download, so the answer does not wait for it
+        tokio::task::spawn_blocking(move || {
+            let file = rendered(&renderer.app, &midi, &play);
+            renderer.app.hub.ready(serial, file);
+        });
+        Ok(serial)
+    })
+    .await?;
+    tokio::spawn(async move {
+        while shared.app.hub.watch(serial, SILENT_PROJECTOR) {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    });
+    Ok(Json(json!({})))
+}
+
+#[derive(Deserialize)]
+struct Heard {
+    serial: u64,
+    state: Report,
+}
+
+/// From the projector page, which has no PIN: only this computer is believed.
+async fn report(
+    State(shared): S,
+    ConnectInfo(from): ConnectInfo<SocketAddr>,
+    body: Body<Heard>,
+) -> Answer<impl IntoResponse> {
+    let Json(Heard { serial, state }) = body?;
+    if !is_this_computer(from.ip()) {
+        let sentence = "Only the projector can say that.";
+        return Err(Fail(StatusCode::FORBIDDEN, sentence.into()));
+    }
+    blocking(shared, move |s| {
+        s.app.hub.report(serial, state);
+        Ok(Json(json!({})))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct Wanted {
+    verses: u32,
+    instrument: Instrument,
+}
+
+/// `7.wav` as 7.
+fn numbered(name: &str, end: &str) -> Option<i64> {
+    name.strip_suffix(end)?.parse().ok()
+}
+
+/// Never renders: only the file of the music an operator asked for is served.
+async fn wav(
+    State(shared): S,
+    Path(name): Path<String>,
+    query: Result<Query<Wanted>, QueryRejection>,
+) -> Answer<Response> {
+    let Query(w) = query?;
+    blocking(shared, move |s| {
+        let file =
+            numbered(&name, ".wav").and_then(|id| s.app.hub.music_file(id, w.verses, w.instrument));
+        let Some(file) = file else {
+            return Ok(StatusCode::NOT_FOUND.into_response());
+        };
+        let bytes = std::fs::read(file).map_err(broken)?;
+        Ok(([(header::CONTENT_TYPE, "audio/wav")], bytes).into_response())
+    })
+    .await
+}
+
+async fn score(State(shared): S, Path(name): Path<String>) -> Answer<Response> {
+    blocking(shared, move |s| {
+        let score = match numbered(&name, ".pdf") {
+            Some(id) => s.app.lib.with(|db| hymns::score(db, id))?,
+            None => None,
+        };
+        Ok(match score {
+            Some(pdf) => ([(header::CONTENT_TYPE, "application/pdf")], pdf).into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        })
+    })
+    .await
 }
 
 #[cfg(test)]

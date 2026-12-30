@@ -39,11 +39,14 @@ theme.onclick = () => {
 
 let shown;
 onScreen((screen) => {
+  // the whole song and the music are for other pages, and must not move the reader
+  delete screen.song;
+  delete screen.music;
   // a reconnect sends the same screen again: keep the reader's place and do not read it out twice
   const next = JSON.stringify(screen);
   if (next === shown) return;
   shown = next;
-  if (screen.blank || !screen.columns.length) {
+  if (screen.blank || (!screen.columns.length && !screen.lines)) {
     const wait = document.createElement('p');
     wait.className = 'wait';
     wait.textContent = 'Please wait';
