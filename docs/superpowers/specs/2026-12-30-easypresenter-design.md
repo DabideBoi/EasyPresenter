@@ -154,12 +154,12 @@ One dedicated Chromium window runs full screen on the projector with its own pro
 
 - **Setup:** the operator signs in to Canva once, in that window, using a "Sign in to Canva" button.
 - **Canva:** opens a design's view link. Next and back send the right and left arrow keys. Past the last slide Canva shows a "Thanks for viewing!" overlay; read the slide counter and stop at the last slide.
-- **YouTube:** a local page holds YouTube's embedded player, because opening an embed address directly fails with error 153. The control page offers play, pause and seek. Videos whose owner forbids embedding open as the normal watch page.
+- **YouTube:** every video opens on its normal YouTube page and fills the screen. YouTube's embedded player was tried and dropped: it refused common videos and any start later than about a minute. The control page offers play, pause and seek. A video never starts by itself, YouTube's Autoplay switch is turned off, and when a video ends or fails the projector goes to its black page. Adverts are left alone and may appear.
 - **Leaving:** pause any video before switching away, because background tabs keep playing. Load the new item before switching to it, so the congregation never sees it loading.
 - **No internet:** the control page says so and the projector stays on the current item.
 - **Only** `https` links to Canva and YouTube are accepted.
 
-Launch with `--kiosk --class=ep-proj --autoplay-policy=no-user-gesture-required --remote-debugging-port=0` and the dedicated `--user-data-dir`. The program prevents screen sleep while running. By system:
+Launch with `--kiosk --class=ep-proj --autoplay-policy=no-user-gesture-required --remote-debugging-port=<port>` and the dedicated `--user-data-dir`. The program picks a free port itself: with port 0 YouTube stops videos after about a minute. The program prevents screen sleep while running. By system:
 
 | System | Browser | Choosing the projector screen |
 |---|---|---|
