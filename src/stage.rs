@@ -1,7 +1,8 @@
 //! Puts Canva and YouTube on the projector: connects the browser to the live state.
 //!
 //! Commands that switch or drive tabs take turns; a load does not, so Blank, a verse or a hymn
-//! can always stop it.
+//! can always stop it, and they ask for the projector page before waiting for a turn. Whatever was
+//! pressed last wins: work for an older `serial` writes nothing.
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -34,6 +35,7 @@ pub trait Player: Send + Sync {
     fn back(&self) -> Work<'_, ()>;
     fn slide(&self) -> Work<'_, Option<Slide>>;
     fn picture(&self) -> Work<'_, Vec<u8>>;
+    fn online(&self) -> Work<'_, bool>;
     fn video(&self) -> Work<'_, Option<Video>>;
     fn play(&self) -> Work<'_, ()>;
     fn pause(&self) -> Work<'_, ()>;
@@ -84,6 +86,7 @@ impl Player for Kiosk {
         back() -> ();
         slide() -> Option<Slide>;
         picture() -> Vec<u8>;
+        online() -> bool;
         video() -> Option<Video>;
         play() -> ();
         pause() -> ();
@@ -136,6 +139,20 @@ impl Stage {
         self.hub.peek(|_, staged| staged.serial == serial)
     }
 
+    fn serial(&self) -> u64 {
+        self.hub.peek(|_, staged| staged.serial)
+    }
+
+    /// Before the media tab is put in front: a Blank from now on knows there is something to leave.
+    /// False when it is no longer wanted.
+    fn leaving_projector(&self, serial: u64) -> bool {
+        self.hub.stage(|_, staged| {
+            let wanted = staged.serial == serial;
+            staged.away |= wanted;
+            wanted
+        })
+    }
+
     /// Whether the item asked for with `serial` is in front.
     fn up(&self, serial: u64) -> bool {
         self.hub.peek(|live, staged| staged.serial == serial && staged.up && !live.blank)
@@ -143,14 +160,20 @@ impl Stage {
 
     /// The projector page in front; a failure is said on the control page.
     async fn to_projector(&self, player: &dyn Player) {
-        match player.show_projector().await {
-            Ok(()) => self.hub.stage(|_, staged| staged.away = false),
+        let serial = self.serial();
+        let failed = match player.show_projector().await {
             // nothing is in front of a closed window
-            Err(_) if player.window().is_none() => self.hub.stage(|_, staged| staged.away = false),
-            Err(e) => self.hub.stage(|_, staged| {
-                staged.note = format!("The projector may still show Canva or YouTube: {e}");
-            }),
-        }
+            Err(e) if player.window().is_some() => Some(e),
+            _ => None,
+        };
+        self.hub.stage(|_, staged| match failed {
+            Some(e) => staged.stuck = format!("The projector may still show Canva or YouTube: {e}"),
+            None => {
+                staged.stuck.clear();
+                // asked for again meanwhile, the newer item may be on its way to the front
+                staged.away &= staged.serial != serial;
+            }
+        });
     }
 
     /// Loads `media` and shows it. Returns at once; the control page is told how it went.
@@ -202,6 +225,9 @@ impl Stage {
             let note = format!("Could not show {name}. {why}");
             // the browser still holds what was on screen before
             let again = self.hub.stage(|live, staged| {
+                if staged.serial != serial {
+                    return false;
+                }
                 (staged.loading, staged.note, staged.tab) = (None, note, had);
                 had && !live.blank && matches!(live.item, Item::Media { .. })
             });
@@ -210,21 +236,34 @@ impl Stage {
             }
             return;
         }
+        if !self.leaving_projector(serial) {
+            return;
+        }
         match player.show_media().await {
             Ok(()) => {
                 let window = player.window();
-                self.hub.stage(|live, staged| {
+                // if not wanted any more, `follow` for the newer press is waiting for this turn
+                let applied = self.hub.stage(|live, staged| {
+                    if staged.serial != serial {
+                        return false;
+                    }
                     *live = crate::live::Live { item: Item::Media { media, name }, ..Default::default() };
                     (staged.loading, staged.up, staged.tab) = (None, true, true);
                     (staged.video, staged.slide, staged.picture) = (None, None, None);
+                    staged.stuck.clear();
+                    true
                 });
-                self.watch(serial, window);
+                if applied {
+                    self.watch(serial, window);
+                }
             }
             Err(why) => {
                 self.to_projector(player).await;
                 self.hub.stage(|_, staged| {
-                    staged.loading = None;
-                    staged.note = format!("Could not show {name}. {why}");
+                    if staged.serial == serial {
+                        staged.loading = None;
+                        staged.note = format!("Could not show {name}. {why}");
+                    }
                 });
             }
         }
@@ -232,38 +271,73 @@ impl Stage {
 
     /// Puts the tab that holds the live item in front again. The caller has the turn.
     async fn bring_back(self: &Arc<Self>, player: &dyn Player, serial: u64) {
+        if !self.leaving_projector(serial) {
+            return;
+        }
         match player.show_media().await {
-            Ok(()) if self.current(serial) => {
+            Ok(()) => {
                 let window = player.window();
-                self.hub.stage(|_, staged| (staged.up, staged.away) = (true, true));
-                self.watch(serial, window);
+                let watch = self.hub.stage(|_, staged| {
+                    if staged.serial != serial {
+                        return false;
+                    }
+                    staged.stuck.clear();
+                    // already up: its watch is still running
+                    !std::mem::replace(&mut staged.up, true)
+                });
+                if watch {
+                    self.watch(serial, window);
+                }
             }
-            // Blank or another item came meanwhile, and its turn is next
-            Ok(()) => self.hub.stage(|_, staged| staged.away = true),
             Err(why) => {
                 self.to_projector(player).await;
                 self.hub.stage(|_, staged| {
-                    staged.tab = false;
-                    staged.note = format!("Could not show it again. {why}");
+                    if staged.serial == serial {
+                        (staged.up, staged.tab) = (false, false);
+                        staged.note = format!("Could not show it again. {why}");
+                    }
                 });
             }
         }
     }
 
-    /// After a verse, hymn or Blank: brings the tabs in line with what is live.
-    pub async fn follow(self: &Arc<Self>) {
-        let Some(player) = self.player.clone() else { return };
-        let _turn = self.turns.lock().await;
-        let (back, leave, serial) = self.hub.peek(|live, staged| {
+    /// Whether the live item's tab should be brought back, or the media tab left, and the serial.
+    /// `left`: the projector page was just asked for, so a tab that counts as up may not be.
+    fn due(&self, left: bool) -> (bool, bool, u64) {
+        self.hub.peek(|live, staged| {
             let wanted = matches!(live.item, Item::Media { .. }) && !live.blank && staged.tab;
             // a load in progress does its own switching
             let idle = staged.loading.is_none();
-            (idle && wanted && !staged.up, idle && !wanted && staged.away, staged.serial)
-        });
+            (idle && wanted && (left || !staged.up), idle && !wanted && staged.away, staged.serial)
+        })
+    }
+
+    /// After a verse, hymn or Blank: brings the tabs in line with what is live.
+    pub async fn follow(self: &Arc<Self>) {
+        let Some(player) = self.player.clone() else { return };
+        let (back, leave, _) = self.due(false);
+        if !back && !leave {
+            return;
+        }
+        if !leave {
+            return self.in_turn(&*player, false).await;
+        }
+        // not behind the turn: Blank must not wait for a poll or a key press
+        let _ = player.show_projector().await;
+        // answered now, so the button takes the next tap; the rest waits its turn
+        let stage = self.clone();
+        tokio::spawn(async move { stage.in_turn(&*player, true).await });
+    }
+
+    /// Looks again with the turn. `left`: that call may have ended after the item was asked for
+    /// again, and switched away from it.
+    async fn in_turn(self: &Arc<Self>, player: &dyn Player, left: bool) {
+        let _turn = self.turns.lock().await;
+        let (back, leave, serial) = self.due(left);
         if back {
-            self.bring_back(&*player, serial).await;
+            self.bring_back(player, serial).await;
         } else if leave {
-            self.to_projector(&*player).await;
+            self.to_projector(player).await;
         }
     }
 
@@ -293,14 +367,17 @@ impl Stage {
 
     /// NEXT or BACK on the slides.
     pub async fn turn(self: &Arc<Self>, forward: bool) -> Result<()> {
-        let serial = {
+        // pressed for what is on screen now, not for what is there when its turn comes
+        let serial = self.serial();
+        {
             let _turn = self.turns.lock().await;
             let player = self.on_screen()?;
+            if !self.current(serial) {
+                return Err("That is not on the screen now.".into());
+            }
             if forward { player.next().await? } else { player.back().await? }
-            let serial = self.hub.peek(|_, staged| staged.serial);
             self.snap(&*player, serial).await;
-            serial
-        };
+        }
         // once more when the slide's transition is over
         let stage = self.clone();
         tokio::spawn(async move {
@@ -330,6 +407,9 @@ impl Stage {
             return;
         }
         self.hub.stage(|_, staged| {
+            if staged.serial != serial {
+                return;
+            }
             staged.slide = Some(slide);
             if let Some(jpeg) = new {
                 let number = staged.picture.as_ref().map_or(staged.serial, |p| p.0) + 1;
@@ -342,6 +422,7 @@ impl Stage {
     fn watch(self: &Arc<Self>, serial: u64, window: Option<String>) {
         let Some(player) = self.player.clone() else { return };
         let stage = self.clone();
+        self.hub.stage(|_, staged| staged.offline = false);
         tokio::spawn(async move {
             let youtube = stage.hub.peek(|live, _| is_youtube(&live.item));
             for tick in 0u64.. {
@@ -354,7 +435,7 @@ impl Stage {
                         return;
                     }
                     if player.window() != window {
-                        return stage.lost(false);
+                        return stage.lost(serial, false);
                     }
                     if youtube {
                         let state = player.video().await;
@@ -367,24 +448,42 @@ impl Stage {
                             Ok(Some(Video::Failed(why))) => why,
                             Ok(Some(state)) => {
                                 if stage.hub.peek(|_, staged| staged.video.as_ref() != Some(&state)) {
-                                    stage.hub.stage(|_, staged| staged.video = Some(state));
+                                    stage.hub.stage(|_, staged| {
+                                        if staged.serial == serial {
+                                            staged.video = Some(state);
+                                        }
+                                    });
                                 }
                                 String::new()
                             }
                             // the browser restarted and no longer knows the video
-                            Ok(None) => return stage.lost(true),
+                            Ok(None) => return stage.lost(serial, true),
                             // ask again
                             Err(_) => String::new(),
                         };
                         if !why.is_empty() {
                             stage.to_projector(&*player).await;
                             stage.hub.stage(|_, staged| {
-                                (staged.up, staged.tab, staged.video, staged.note) = (false, false, None, why);
+                                if staged.serial == serial {
+                                    (staged.up, staged.tab, staged.video, staged.note) = (false, false, None, why);
+                                }
                             });
                             return;
                         }
-                    } else if tick < 3 || stage.hub.peek(|_, staged| staged.slide.is_none()) {
-                        stage.snap(&*player, serial).await;
+                    } else {
+                        // an error: ask again
+                        if let Ok(online) = player.online().await
+                            && stage.hub.peek(|_, staged| staged.offline == online)
+                        {
+                            stage.hub.stage(|_, staged| {
+                                if staged.serial == serial {
+                                    staged.offline = !online;
+                                }
+                            });
+                        }
+                        if tick < 3 || stage.hub.peek(|_, staged| staged.slide.is_none()) {
+                            stage.snap(&*player, serial).await;
+                        }
                     }
                 }
                 sleep(Duration::from_secs(1)).await;
@@ -393,8 +492,11 @@ impl Stage {
     }
 
     /// The browser was closed or restarted under the item. No retry: the operator decides.
-    fn lost(&self, away: bool) {
+    fn lost(&self, serial: u64, away: bool) {
         self.hub.stage(|_, staged| {
+            if staged.serial != serial {
+                return;
+            }
             (staged.up, staged.tab, staged.away) = (false, false, away);
             (staged.video, staged.slide, staged.picture) = (None, None, None);
             staged.note = "The projector window was closed or restarted, so this is no longer on screen.".into();

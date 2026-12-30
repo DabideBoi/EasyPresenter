@@ -15,17 +15,27 @@ use tokio::sync::watch;
 #[derive(Default)]
 struct Knobs {
     calls: Vec<String>,
+    /// Calls with these names do not end until released.
+    held: Vec<&'static str>,
+    /// The calls now waiting to be released.
+    waiting: Vec<&'static str>,
+    /// A load that is past being stopped, as one that is settling is.
+    deaf_load: bool,
     fail_load: bool,
-    hold_load: bool,
     fail_projector: bool,
     fail_show_media: bool,
+    offline: bool,
     video: Option<Result<Video, String>>,
     slide: Option<(u32, u32)>,
     window: String,
     closed: bool,
+    /// What the browser's media tab holds, and which tab is in front.
+    tab: &'static str,
+    front: &'static str,
 }
 
 /// Records what it is asked. A held load ends, as the real one does, when the projector is asked for.
+/// A switch takes effect when its call ends, so a late one lands late.
 struct Fake {
     knobs: Mutex<Knobs>,
     stop: watch::Sender<()>,
@@ -41,6 +51,39 @@ impl Fake {
     fn calls(&self) -> Vec<String> {
         self.set(|k| k.calls.clone())
     }
+    fn count(&self, name: &str) -> usize {
+        self.calls().iter().filter(|c| *c == name).count()
+    }
+    fn front(&self) -> &'static str {
+        self.set(|k| k.front)
+    }
+    fn hold(&self, name: &'static str) {
+        self.set(|k| k.held.push(name));
+    }
+    fn release(&self, name: &str) {
+        self.set(|k| k.held.retain(|h| *h != name));
+    }
+    /// Waits here while `name` is held.
+    async fn gate(&self, name: &'static str) {
+        if !self.set(|k| k.held.contains(&name)) {
+            return;
+        }
+        self.set(|k| k.waiting.push(name));
+        while self.set(|k| k.held.contains(&name)) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        self.set(|k| k.waiting.retain(|w| *w != name));
+    }
+    fn held_call<'a, T: Send + 'a>(
+        &'a self,
+        name: &'static str,
+        end: impl FnOnce(&mut Knobs) -> easypresenter::Result<T> + Send + 'a,
+    ) -> Work<'a, T> {
+        Box::pin(async move {
+            self.gate(name).await;
+            self.set(end)
+        })
+    }
 }
 
 fn done<'a, T: Send + 'a>(value: easypresenter::Result<T>) -> Work<'a, T> {
@@ -51,45 +94,56 @@ impl Player for Fake {
     fn window(&self) -> Option<String> {
         self.set(|k| (!k.closed).then(|| k.window.clone()))
     }
-    fn load<'a>(&'a self, _: &'a Media) -> Work<'a, ()> {
+    fn load<'a>(&'a self, media: &'a Media) -> Work<'a, ()> {
         let mut stop = self.stop.subscribe();
         Box::pin(async move {
             self.call("load");
-            while self.set(|k| k.hold_load) {
-                tokio::select! {
-                    _ = stop.changed() => {
-                        self.call("load stopped");
-                        return Err("loading was stopped".into());
-                    }
-                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            tokio::select! {
+                biased;
+                _ = stop.changed(), if !self.set(|k| k.deaf_load) => {
+                    self.call("load stopped");
+                    return Err("loading was stopped".into());
                 }
+                _ = self.gate("load") => {}
             }
             self.call("loaded");
-            match self.set(|k| k.fail_load) {
-                true => Err("Could not open the page. Is the internet working?".into()),
-                false => Ok(()),
+            if self.set(|k| k.fail_load) {
+                return Err("Could not open the page. Is the internet working?".into());
             }
+            self.set(|k| k.tab = match media {
+                Media::Canva { .. } => "canva",
+                Media::YouTube { .. } => "youtube",
+            });
+            Ok(())
         })
     }
     fn show_media(&self) -> Work<'_, ()> {
         self.call("show_media");
-        done(match self.set(|k| k.fail_show_media) {
+        self.held_call("show_media", |k| match k.fail_show_media {
             true => Err("The video could not be shown full screen.".into()),
-            false => Ok(()),
+            false => {
+                k.front = k.tab;
+                Ok(())
+            }
         })
     }
     fn show_projector(&self) -> Work<'_, ()> {
         self.call("show_projector");
         self.stop.send_replace(());
-        done(match self.set(|k| k.fail_projector) {
+        self.held_call("show_projector", |k| match k.fail_projector {
             true => Err("the projector browser refused".into()),
-            false => Ok(()),
+            false => {
+                k.front = "projector";
+                Ok(())
+            }
         })
     }
     fn next(&self) -> Work<'_, ()> {
         self.call("next");
-        self.set(|k| k.slide = k.slide.map(|(n, of)| (of.min(n + 1), of)));
-        done(Ok(()))
+        self.held_call("next", |k| {
+            k.slide = k.slide.map(|(n, of)| (of.min(n + 1), of));
+            Ok(())
+        })
     }
     fn back(&self) -> Work<'_, ()> {
         self.call("back");
@@ -101,8 +155,11 @@ impl Player for Fake {
     fn picture(&self) -> Work<'_, Vec<u8>> {
         done(Ok(format!("jpeg {:?}", self.set(|k| k.slide)).into_bytes()))
     }
+    fn online(&self) -> Work<'_, bool> {
+        done(Ok(!self.set(|k| k.offline)))
+    }
     fn video(&self) -> Work<'_, Option<Video>> {
-        done(match self.set(|k| k.video.clone()) {
+        self.held_call("video", |k| match k.video.clone() {
             Some(Ok(video)) => Ok(Some(video)),
             Some(Err(why)) => Err(why.into()),
             None => Ok(None),
@@ -110,7 +167,7 @@ impl Player for Fake {
     }
     fn play(&self) -> Work<'_, ()> {
         self.call("play");
-        done(Ok(()))
+        self.held_call("play", |_| Ok(()))
     }
     fn pause(&self) -> Work<'_, ()> {
         self.call("pause");
@@ -279,7 +336,8 @@ fn leaving_media_returns_to_the_projector_even_when_the_browser_reports_an_error
     s.fake.set(|k| (k.fail_projector, k.calls) = (true, Vec::new()));
     assert_eq!(s.verse().0, 200);
     assert_eq!(s.screen()["title"], "John 3:16");
-    assert_eq!(s.fake.calls(), ["show_projector"]);
+    // at once, and again in turn
+    until("twice", || s.fake.calls() == ["show_projector", "show_projector"]);
     until("said so", || s.media()["note"] != Value::Null);
 }
 
@@ -302,7 +360,7 @@ fn play_after_blank_or_a_verse_is_refused() {
 #[test]
 fn blank_and_a_verse_do_not_wait_for_a_load() {
     let s = server();
-    s.fake.set(|k| k.hold_load = true);
+    s.fake.hold("load");
     s.post("/api/media", json!({"link": VIDEO, "name": "Sermon"}));
     until("loading", || s.fake.calls().contains(&"load".into()));
     assert_eq!(s.media()["loading"], "Sermon");
@@ -320,30 +378,240 @@ fn blank_and_a_verse_do_not_wait_for_a_load() {
 #[test]
 fn a_verse_asked_for_while_a_video_settles_wins() {
     let s = server();
+    s.fake.set(|k| k.deaf_load = true);
+    s.fake.hold("load");
     s.post("/api/media", json!({"link": VIDEO, "name": "Sermon"}));
-    until("loaded", || s.fake.calls().contains(&"loaded".into()));
+    until("loading", || s.fake.calls().contains(&"load".into()));
     s.verse();
-    std::thread::sleep(Duration::from_millis(200));
+    s.fake.release("load");
+    until("loaded", || s.fake.calls().contains(&"loaded".into()));
+    std::thread::sleep(Duration::from_millis(300)); // longer than the settling
     assert_eq!(s.screen()["title"], "John 3:16");
     assert!(!s.fake.calls().contains(&"show_media".into()));
 }
 
 #[test]
-fn a_phone_that_disconnects_during_load_leaves_no_tab_behind() {
+fn media_is_answered_before_the_load_has_finished() {
     let s = server();
-    s.fake.set(|k| k.hold_load = true);
-    let phone: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_millis(300)))
-        .build()
-        .into();
-    let request = phone.post(format!("{}/api/media", s.base)).header("cookie", &s.cookie);
-    let body = json!({"link": DESIGN, "name": "Sermon"}).to_string();
-    let _ = request.header("content-type", "application/json").send(body);
-    drop(phone);
-    std::thread::sleep(Duration::from_millis(400));
-    // the load is still the program's to finish, and it does
-    s.fake.set(|k| k.hold_load = false);
-    until("shown", || s.fake.calls().contains(&"show_media".into()));
+    s.fake.hold("load");
+    assert_eq!(s.post("/api/media", json!({"link": DESIGN, "name": "Sermon"})).0, 200);
+    s.fake.release("load");
+    until("shown", || s.media()["up"] == true);
+}
+
+/// What the operator can press to leave Canva or YouTube.
+#[derive(Clone, Copy, Debug)]
+enum Leave {
+    Verse,
+    Blank,
+    Hymn(i64),
+}
+
+impl Server {
+    fn leave(&self, how: Leave) {
+        let code = match how {
+            Leave::Verse => self.verse().0,
+            Leave::Blank => self.post("/api/blank", json!({})).0,
+            Leave::Hymn(id) => self.post("/api/show", json!({"hymn": id})).0,
+        };
+        assert_eq!(code, 200);
+    }
+    fn left(&self, how: Leave) {
+        std::thread::sleep(Duration::from_millis(300)); // for anything late to land
+        match how {
+            Leave::Verse => assert_eq!(self.screen()["title"], "John 3:16"),
+            Leave::Blank => assert_eq!(self.screen()["blank"], true),
+            Leave::Hymn(_) => assert_eq!(self.screen()["title"], "Song"),
+        }
+        assert_eq!(self.fake.front(), "projector", "{how:?} {:?}", self.fake.calls());
+    }
+    fn waiting(&self, name: &str) {
+        until(name, || self.fake.set(|k| k.waiting.contains(&name)));
+    }
+    /// The projector is asked for while `held` still has not ended.
+    fn asked_at_once(&self, held: &str) {
+        until("show_projector", || self.fake.calls().contains(&"show_projector".into()));
+        assert!(self.fake.set(|k| k.held.contains(&held)));
+    }
+}
+
+#[test]
+fn a_verse_blank_or_hymn_during_the_switch_to_media_wins() {
+    for n in 0..3 {
+        let s = server();
+        let hymn = json!({"title": "Song", "lyrics": "1. words"});
+        let id = s.post("/api/hymns", hymn).1["id"].as_i64().unwrap();
+        let how = [Leave::Verse, Leave::Blank, Leave::Hymn(id)][n];
+        s.fake.hold("show_media");
+        s.post("/api/media", json!({"link": VIDEO, "name": "Sermon"}));
+        s.waiting("show_media");
+        s.fake.set(|k| k.calls.clear());
+        std::thread::scope(|scope| {
+            scope.spawn(|| s.leave(how));
+            s.asked_at_once("show_media");
+            s.fake.release("show_media");
+        });
+        s.left(how);
+        assert!(s.media().is_null() || s.media()["up"] == false, "{how:?}");
+    }
+}
+
+#[test]
+fn blank_does_not_wait_for_play() {
+    let s = server();
+    s.put_up(VIDEO);
+    s.fake.hold("play");
+    std::thread::scope(|scope| {
+        scope.spawn(|| s.play());
+        s.waiting("play");
+        s.fake.set(|k| k.calls.clear());
+        // answered too: the BLANK button takes no second tap until then
+        s.leave(Leave::Blank);
+        s.asked_at_once("play");
+        s.fake.release("play");
+    });
+    s.left(Leave::Blank);
+}
+
+#[test]
+fn blank_does_not_wait_for_the_video_poll() {
+    let s = server();
+    s.put_up(VIDEO);
+    s.fake.hold("video");
+    s.waiting("video");
+    s.fake.set(|k| k.calls.clear());
+    std::thread::scope(|scope| {
+        scope.spawn(|| s.leave(Leave::Blank));
+        s.asked_at_once("video");
+        s.fake.release("video");
+    });
+    s.left(Leave::Blank);
+}
+
+#[test]
+fn blank_does_not_wait_for_queued_slide_presses_and_they_are_dropped() {
+    let s = server();
+    s.put_up(DESIGN);
+    s.fake.hold("next");
+    std::thread::scope(|scope| {
+        let next = || s.post("/api/next", json!({})).0;
+        let first = scope.spawn(next);
+        s.waiting("next");
+        let queued = [scope.spawn(next), scope.spawn(next), scope.spawn(next)];
+        std::thread::sleep(Duration::from_millis(300)); // nothing says they have arrived
+        s.fake.set(|k| k.calls.clear());
+        scope.spawn(|| s.leave(Leave::Blank));
+        s.asked_at_once("next");
+        s.fake.release("next");
+        first.join().unwrap();
+        for press in queued {
+            assert_eq!(press.join().unwrap(), 400);
+        }
+    });
+    assert_eq!(s.fake.count("next"), 0);
+    s.left(Leave::Blank);
+}
+
+#[test]
+fn a_slide_press_queued_before_blank_and_unblank_is_dropped() {
+    let s = server();
+    s.put_up(DESIGN);
+    s.fake.hold("next");
+    std::thread::scope(|scope| {
+        let next = || s.post("/api/next", json!({})).0;
+        scope.spawn(next);
+        s.waiting("next");
+        let queued = scope.spawn(next);
+        std::thread::sleep(Duration::from_millis(300));
+        scope.spawn(|| s.leave(Leave::Blank));
+        until("blank", || s.screen()["blank"] == true);
+        scope.spawn(|| s.post("/api/blank", json!({})));
+        until("unblank", || s.screen()["blank"] == false);
+        s.fake.release("next");
+        assert_eq!(queued.join().unwrap(), 400);
+    });
+    assert_eq!(s.fake.count("next"), 1);
+}
+
+#[test]
+fn a_first_load_that_fails_late_does_not_touch_the_second() {
+    let s = server();
+    s.fake.set(|k| k.fail_show_media = true);
+    s.fake.hold("show_media");
+    s.post("/api/media", json!({"link": VIDEO, "name": "First"}));
+    s.waiting("show_media");
+    s.fake.hold("load");
+    s.post("/api/media", json!({"link": DESIGN, "name": "Second"}));
+    s.fake.release("show_media");
+    s.waiting("load");
+    assert_eq!(s.media()["loading"], "Second");
+    assert_eq!(s.media()["note"], Value::Null);
+    s.fake.set(|k| k.fail_show_media = false);
+    s.fake.release("load");
+    until("second up", || s.media()["up"] == true);
+    assert_eq!((s.screen()["title"].clone(), s.fake.front()), (json!("Second"), "canva"));
+}
+
+#[test]
+fn unblank_during_a_held_switch_ends_on_the_media() {
+    let s = server();
+    s.put_up(VIDEO);
+    s.fake.hold("show_projector");
+    s.fake.set(|k| k.calls.clear());
+    std::thread::scope(|scope| {
+        scope.spawn(|| s.leave(Leave::Blank));
+        s.waiting("show_projector");
+        scope.spawn(|| s.post("/api/blank", json!({})));
+        until("brought back", || s.media()["up"] == true);
+        s.fake.release("show_projector");
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!((s.screen()["blank"].clone(), s.fake.front()), (json!(false), "youtube"));
+    assert_eq!(s.media()["up"], true);
+}
+
+#[test]
+fn blank_while_the_media_is_coming_back_wins() {
+    let s = server();
+    s.put_up(VIDEO);
+    s.leave(Leave::Blank);
+    s.fake.hold("show_media");
+    std::thread::scope(|scope| {
+        scope.spawn(|| s.post("/api/blank", json!({})));
+        s.waiting("show_media");
+        s.fake.set(|k| k.calls.clear());
+        scope.spawn(|| s.leave(Leave::Blank));
+        s.asked_at_once("show_media");
+        s.fake.release("show_media");
+    });
+    s.left(Leave::Blank);
+}
+
+#[test]
+fn no_internet_under_canva_is_said_and_unsaid() {
+    let s = server();
+    s.put_up(DESIGN);
+    s.fake.set(|k| k.offline = true);
+    until("said", || s.media()["note"].as_str().is_some_and(|n| n.contains("internet")));
+    assert_eq!(s.media()["up"], true);
+    s.fake.set(|k| k.offline = false);
+    until("unsaid", || s.media()["note"] == Value::Null);
+}
+
+#[test]
+fn a_projector_that_would_not_switch_is_said_until_it_does() {
+    let s = server();
+    s.put_up(VIDEO);
+    s.fake.set(|k| (k.fail_projector, k.video) = (true, Some(Ok(Video::Ended))));
+    until("both", || {
+        let note = s.media()["note"].as_str().unwrap_or_default().to_string();
+        note.contains("ended") && note.contains("may still show")
+    });
+    s.fake.set(|k| (k.fail_projector, k.video) = (false, Some(Ok(Video::Paused))));
+    s.put_up(VIDEO);
+    assert_eq!(s.media()["note"], Value::Null);
+    s.leave(Leave::Verse);
+    assert!(s.media().is_null());
 }
 
 #[test]
@@ -412,10 +680,10 @@ fn the_slide_picture_is_only_the_slide_on_screen() {
     assert_eq!(s.slide().0, 404);
     s.post("/api/blank", json!({}));
     until("back", || s.slide().0 == 200);
-    s.fake.set(|k| k.hold_load = true);
+    s.fake.hold("load");
     s.post("/api/media", json!({"link": VIDEO, "name": "Video"}));
     assert_eq!(s.slide().0, 404, "a design or video is loading");
-    s.fake.set(|k| k.hold_load = false);
+    s.fake.release("load");
     until("video", || s.media()["up"] == true);
     assert_eq!(s.slide().0, 404);
     // the sign-in page has no slide counter, and is never sent even if it seems to

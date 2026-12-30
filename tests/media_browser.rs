@@ -7,12 +7,13 @@ use tokio::time::{Instant, sleep};
 
 type Log = Arc<Mutex<Vec<String>>>;
 
-/// `?nocounter` has no counter element, only `#n`; `?freeze` hangs on the first key.
+/// `?offline` says there is no internet; `?nocounter` has no counter element, only `#n`; `?freeze` hangs on the first key.
 const SLIDES: &str = r#"<!DOCTYPE html><button aria-label="Go to page">1 / 3</button><p>Lesson 3/4</p><video muted></video><canvas></canvas><script>
 let n = 1, over = false;
 const say = s => fetch('/report/' + s), counter = document.querySelector('button');
 say('webdriver-' + navigator.webdriver);
 if (location.search === '?nocounter') counter.remove();
+if (location.search === '?offline') Object.defineProperty(navigator, 'onLine', { get: () => false });
 addEventListener('keydown', e => {
   if (location.search === '?freeze') for (;;);
   if (e.key === 'ArrowRight') { if (over) return; if (n < 3) location.hash = ++n; else { over = true; say('overlay'); } }
@@ -353,6 +354,54 @@ async fn shown(id: &str) -> (Browser, Log, tempfile::TempDir, Chromium) {
 
 fn count(log: &Log, what: &str) -> usize {
     log.lock().unwrap().iter().filter(|s| *s == what).count()
+}
+
+#[tokio::test]
+#[ignore = "needs Chromium"]
+async fn a_video_in_a_slide_plays_again_after_blank() {
+    let (local, log) = serve().await;
+    let profile = tempfile::tempdir().unwrap();
+    let _chromium = chromium(profile.path(), &format!("{local}/projector"));
+    let b = connect(profile.path()).await;
+    b.load(&Media::Canva { url: format!("{local}/slides") }, &local).await.unwrap();
+    b.show_media().await.unwrap();
+    wait_for(&log, "playing").await;
+    log.lock().unwrap().clear();
+    b.show_projector().await.unwrap();
+    wait_for(&log, "paused").await;
+    b.show_projector().await.unwrap(); // a second Blank keeps the mark
+    log.lock().unwrap().clear();
+    b.show_media().await.unwrap();
+    wait_for(&log, "playing").await;
+}
+
+#[tokio::test]
+#[ignore = "needs Chromium"]
+async fn a_youtube_video_stays_paused_after_blank() {
+    let (b, log, _profile, _chromium) = shown("aqz-KE-bpKQ").await;
+    b.play().await.unwrap();
+    wait_video(&b, Video::Playing).await;
+    b.show_projector().await.unwrap();
+    wait_for(&log, "paused").await;
+    log.lock().unwrap().clear();
+    b.show_media().await.unwrap();
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(count(&log, "playing"), 0, "{:?}", log.lock().unwrap());
+    assert_eq!(b.video().await.unwrap(), Some(Video::Paused));
+}
+
+#[tokio::test]
+#[ignore = "needs Chromium"]
+async fn a_slide_page_says_whether_it_has_internet() {
+    let (local, _log) = serve().await;
+    let profile = tempfile::tempdir().unwrap();
+    let _chromium = chromium(profile.path(), &format!("{local}/projector"));
+    let b = connect(profile.path()).await;
+    for (query, online) in [("", true), ("?offline", false)] {
+        b.load(&Media::Canva { url: format!("{local}/slides{query}") }, &local).await.unwrap();
+        b.show_media().await.unwrap();
+        assert_eq!(b.online().await.unwrap(), online);
+    }
 }
 
 #[tokio::test]

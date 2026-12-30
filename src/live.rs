@@ -325,6 +325,10 @@ pub struct Staged {
     pub away: bool,
     /// Why something is not on screen.
     pub note: String,
+    /// The last switch to the projector page failed. Kept until a switch works.
+    pub stuck: String,
+    /// The Canva item on screen has no internet.
+    pub offline: bool,
     pub video: Option<Video>,
     pub slide: Option<Slide>,
     /// The slide on screen as a JPEG, and the number that changes with it.
@@ -351,9 +355,15 @@ pub struct OnMedia {
 
 impl Staged {
     fn told(&self, live: &Live) -> Option<OnMedia> {
+        let offline = match self.offline && self.up && !live.blank {
+            true => "There is no internet connection.",
+            false => "",
+        };
+        let note = [self.note.as_str(), offline, self.stuck.as_str()];
+        let note = note.into_iter().filter(|n| !n.is_empty()).collect::<Vec<_>>().join(" ");
         let youtube = match &live.item {
             Item::Media { media, .. } => matches!(media, Media::YouTube { .. }),
-            _ if self.loading.is_none() && self.note.is_empty() => return None,
+            _ if self.loading.is_none() && note.is_empty() => return None,
             _ => false,
         };
         Some(OnMedia {
@@ -361,7 +371,7 @@ impl Staged {
             up: self.up && !live.blank,
             youtube,
             loading: self.loading.clone(),
-            note: self.note.clone(),
+            note,
             video: self.video.clone(),
             slide: self.slide,
             picture: self.picture.as_ref().map_or(0, |p| p.0),

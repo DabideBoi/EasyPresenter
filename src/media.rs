@@ -140,7 +140,17 @@ struct Conn {
 /// Where a slide show is: Canva's own counter, if it can be read, and the address's `#n`.
 type Position = (Option<(u32, u32)>, String);
 
-const PAUSE: &str = "window.ep && (ep.hold = true); document.querySelectorAll('video').forEach(v => v.pause())";
+/// Outside YouTube's watch page (no `ep`), a video that was playing is marked, for `RESUME`.
+const PAUSE: &str = "window.ep && (ep.hold = true); document.querySelectorAll('video').forEach(v => {
+    if (!window.ep && !v.paused) v.dataset.epResume = 1;
+    v.pause();
+})";
+
+/// Plays again what `PAUSE` stopped: a video or animation inside a slide.
+const RESUME: &str = "document.querySelectorAll('video[data-ep-resume]').forEach(v => {
+    delete v.dataset.epResume;
+    v.play().catch(() => {});
+})";
 
 /// Asks for full screen unless it is there already, and says whether it is. Safe to repeat, unlike
 /// the player's `f` key or button: those switch it off again when full screen is slow to come.
@@ -544,13 +554,20 @@ impl Browser {
     }
 
     pub async fn show_media(&self) -> Result<()> {
+        let stop = self.0.stop_loading.subscribe();
         within(COMMAND, async {
             let (mut conn, tab, session) = self.media().await?;
+            // a Blank while this was on its way must not be covered, or played behind
+            if stop.has_changed()? {
+                return Err("The projector was asked for meanwhile.".into());
+            }
             conn.activate(&tab.target).await?;
             if let Some(id) = &tab.video {
                 // the page may be reloading itself; `full_screen` is what must succeed
                 let _ = timeout(Duration::from_millis(500), conn.watch(&session, id)).await;
                 self.full_screen(&mut conn, &session).await?;
+            } else if !stop.has_changed()? {
+                let _ = timeout(Duration::from_millis(500), conn.run(&session, RESUME)).await;
             }
             self.close_old(&mut conn).await;
             Ok(())
@@ -649,6 +666,15 @@ impl Browser {
             let (mut conn, _, session) = self.media().await?;
             let (counter, _) = conn.position(&session).await?;
             Ok(counter.map(|(current, total)| Slide { current, total }))
+        })
+        .await
+    }
+
+    /// Whether the media tab's computer says it has internet. Asks no site.
+    pub async fn online(&self) -> Result<bool> {
+        within(COMMAND, async {
+            let (mut conn, _, session) = self.media().await?;
+            Ok(conn.run(&session, "navigator.onLine").await? != false)
         })
         .await
     }
