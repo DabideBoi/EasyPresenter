@@ -185,7 +185,9 @@ Files in `STEPBible/STEPBible-Data` (CC BY 4.0): `TAGNT` (2), `TAHOT` (4) under 
 
 `Item` gains `Hymn { id }`; pages are `sections`, with a section over 8 lines split in half. Search shows hymns with verses; a bare number means a hymn. Add the song editor (new, edit, delete with confirmation), the one-time import with progress, the musicians page (whole song, current section marked and scrolled to, chords, score link), and music: piano or organ, number of verses, play, stop. The projector page plays `GET /music/{id}.wav?verses=3&instrument=piano`; rendered files are cached in the data folder. Music stops when another item is shown, not when the screen is blanked. Commit `feat: present hymns with accompaniment`
 
-### Task 8: Combine saved translations and service plans
+### Task 8: Queue, then saved translations
+
+**Changed on 2026-12-30 at the user's request:** the service plan is called the Queue on every page and is built first, as its own task (8a, commit `feat: line up a service in a queue`). It holds every kind of `Item`: verses, hymns, definitions, Canva, YouTube, and local files once Task 11 is in. "Add to queue" sits beside every Show button; items can be moved up, down and removed on a phone; one press shows an item; "Next item" shows the one after the item on screen, and NEXT/BACK keep moving inside an item. Kept after a restart. An item whose source is gone (a deleted hymn or file) says so and is skipped by nothing: the operator decides. The rest of this task is 8b.
 
 **Files:** Modify the same Rust files, `web/control.*`; create `src/plan.rs`
 
@@ -196,6 +198,10 @@ Files in `STEPBible/STEPBible-Data` (CC BY 4.0): `TAGNT` (2), `TAHOT` (4) under 
 **Files:** Modify the same Rust files, `web/control.*`, `web/projector.js`
 
 Import in the background after the Bibles, with progress. A verse's words open from the preview; a definition can be shown on screen as `Item::Definition { strongs }`. Hebrew uses `dir="rtl"`. Add `/about` with the STEPBible, OpenBible.info, HymnSite and sound bank credits. Commit `feat: show Greek and Hebrew definitions`
+
+### Task 11: Local files (before Task 10)
+
+`POST /api/files` (PIN) streams a picture (JPG, PNG) or video (MP4, WebM) to `<data>/files/`, checked by its first bytes, at most 4 GB, refused when the disk would be left with under 1 GB; a cut-off upload leaves nothing. Shown on the projector page itself, so no browser tab is switched: pictures fit the screen, videos have play, pause and seek and go black at the end. Never starts unasked. Files are served with Range, to the church computer only; follow-along shows pictures, and "Watch the main screen" for videos. List and delete with confirmation in Settings. Commit `feat: show pictures and videos from a file`
 
 ### Task 10: Whole check
 

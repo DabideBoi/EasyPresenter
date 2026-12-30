@@ -92,11 +92,17 @@ One item is live at a time: blank, hymn (stanza n), passage (page n), Canva or Y
 +--------------------------------------+
 ```
 
-- One search box covers references ("John 3:16-18", "Jn 3 16"), phrases, hymn numbers and hymn titles.
+- One search box covers references ("John 3:16-18", "Jn 3 16"), phrases, dictionary words and hymn titles, one category at a time.
 - Tapping a result previews it. A second tap on **Show** puts it live. Nothing goes live from search alone.
 - A translation picker holds the seven translations. Up to two can be shown together. **(call)**
 - Tapping a verse opens its Greek or Hebrew words with definitions. A definition can also be put on screen.
 - Keyboard: arrows for back/next, B for blank.
+
+**Search filter.** Under the search box: Bible, Dictionary, Hymns. Every search is limited to the one that is chosen; there is no "All". It starts on Bible and remembers the last choice on that device. Hymns are found by title; a "Lyrics" toggle beside the hymn search, off at first, also searches the words, with title matches first. The hymn number is not shown anywhere; it stays stored. Dictionary searches the Greek and Hebrew definitions by English word, transliteration, original word or Strong's number.
+
+**Add media.** Three kinds: local file, Canva, YouTube. A local file is picked on the phone or computer that has the control page open and is copied to the church computer, so it works offline afterwards. Pictures (JPG, PNG) and videos (MP4, WebM) first. **(call)**
+
+**Queue.** The line-up for a service: one ordered list of verses, hymns, definitions, Canva, YouTube and local files. "Add to queue" sits beside every Show button. Items can be moved and removed from a phone, one press shows an item, and "Next item" shows the one after it. The queue is kept after a restart. It is also the service plan the Bible section speaks of: a queued passage in a saved translation is fetched ahead of time.
 
 **Projector** (`/projector`) is full screen, with text sized to fit. Long passages split into pages between verses. Every passage shows its reference and translation initials; the publishers require the initials.
 
@@ -141,7 +147,7 @@ Topics are English only, so Tagalog phrases rely on the full-text signal and pop
 
 - **Source:** the Baptist Hymnal section of HymnSite: 333 hymns with plain-text lyrics, plus title, author, composer, tune and meter from each hymn page. HymnSite says its text and MIDI files were prepared from public-domain sources and may be downloaded.
 - 172 hymns have a PDF score. MIDI is linked from the hymn page; not every hymn has it (2 of 4 sampled pages did).
-- Hymn numbers come from HymnSite's Baptist Hymnal section and can be edited per hymn, in case the church's book numbers them differently. Added songs can have a number too. **(call)**
+- Hymns are listed by title. HymnSite's number is stored with each hymn but never shown.
 - One-time import, one request every 3 seconds, resumable: a restart skips what is already stored.
 - Lyrics parse into numbered stanzas and a refrain. A `(Refrain)` marker expands to the refrain on screen.
 - **Other songs:** paste or edit on the control page, including Tagalog hymns, for which no free collection was found. Chords use ChordPro brackets, such as `[G]Amazing [C]grace`.
@@ -201,8 +207,10 @@ Each stage is usable on its own.
 2. **Phones:** PIN, follow-along, QR code.
 3. **Canva and YouTube:** moved ahead of hymns because it carries the most risk. **(call)**
 4. **Hymns:** import, song editor, musicians page, accompaniment.
-5. **Service plans and saved translations:** the plan, saving ahead, the 250-verse limit, permitted-copy import.
-6. **Greek and Hebrew.**
+5. **Greek and Hebrew**, with the search filter and dictionary search.
+6. **Queue.**
+7. **Local files.**
+8. **Saved translations:** saving ahead from the queue, the 250-verse limit, permitted-copy import.
 
 ## Left to the builder
 

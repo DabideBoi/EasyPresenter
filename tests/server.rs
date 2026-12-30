@@ -48,6 +48,8 @@ fn server_on(pause: Duration, fetch: fn(&str) -> easypresenter::Result<Vec<u8>>)
         data: dir.path().into(),
         fetch: Arc::new(fetch),
         pause,
+        player: None,
+        settle: Duration::ZERO,
     };
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let listener = runtime
@@ -623,6 +625,22 @@ fn import_runs_once_at_a_time_stops_and_continues() {
     let (code, pdf) = s.get(&format!("/score/{id}.pdf"), "");
     assert!(code == 200 && pdf.starts_with("%PDF"), "{pdf}");
     assert_eq!(s.get("/score/999.pdf", "").0, 404);
+}
+
+#[test]
+fn stop_does_not_wait_for_the_pause_between_downloads() {
+    let s = server_with(Duration::from_secs(5));
+    let cookie = s.sign_in();
+    let status = || json_of(&s, "/api/import", &cookie);
+    assert_eq!(s.post("/api/import", &cookie, json!({"run": true})).0, 200);
+    until(|| status()["message"] == "Importing hymns");
+    let pressed = std::time::Instant::now();
+    assert_eq!(s.post("/api/import", &cookie, json!({"run": false})).0, 200);
+    until(|| status()["running"] == false);
+    assert!(pressed.elapsed() < Duration::from_secs(2), "{:?}", pressed.elapsed());
+    assert!(status()["message"].as_str().unwrap().contains("Stopped"));
+    assert_eq!(s.post("/api/import", &cookie, json!({"run": true})).0, 200);
+    s.post("/api/import", &cookie, json!({"run": false}));
 }
 
 #[test]

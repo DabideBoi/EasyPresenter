@@ -3,8 +3,8 @@
 use crate::Result;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use scraper::{Html, Selector};
+use std::cell::Cell;
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
 
 pub const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS hymns (
     id INTEGER PRIMARY KEY,
@@ -423,11 +423,13 @@ fn import_one(
 /// Imports the Baptist Hymnal hymns that are not stored yet and returns how many it added.
 /// A hymn whose music or score fails is stored without it, and a later run fills it in.
 /// `progress` gets (tried, to do), where "to do" counts missing and incomplete hymns.
+/// `wait` runs before every download but the first: it keeps the pause HymnSite is owed, and
+/// returns false to stop, which ends the import without an error.
 /// The caller must run only one import at a time.
 pub fn import(
     db: &Mutex<Connection>,
     fetch: &dyn Fn(&str) -> Result<Vec<u8>>,
-    pause: Duration,
+    wait: &dyn Fn() -> bool,
     progress: &dyn Fn(usize, usize),
 ) -> Result<usize> {
     let sitemap = decode(&fetch(SITEMAP)?);
@@ -468,8 +470,12 @@ pub fn import(
             }
         }
     }
+    let stopped = Cell::new(false);
     let get = |url: &str| {
-        std::thread::sleep(pause);
+        if stopped.get() || !wait() {
+            stopped.set(true);
+            return Err("the import was stopped".into());
+        }
         fetch(url)
     };
     let mut added = 0;
@@ -483,6 +489,7 @@ pub fn import(
                     Err(e) => eprintln!("hymn not imported: {url}: {e}"),
                 }
             }
+            Err(_) if stopped.get() => break,
             Err(e) => {
                 eprintln!("page not fetched: {url}: {e}");
                 refused += 1;
@@ -680,7 +687,7 @@ mod tests {
         };
         let progress = |done, total| seen.borrow_mut().push((done, total));
 
-        assert_eq!(import(&db, &fetch, Duration::ZERO, &progress).unwrap(), 2);
+        assert_eq!(import(&db, &fetch, &|| true, &progress).unwrap(), 2);
         assert_eq!(*seen.borrow(), [(1, 3), (2, 3), (3, 3)]);
         {
             let db = db.lock().unwrap();
@@ -704,7 +711,7 @@ mod tests {
         }
 
         asked.borrow_mut().clear();
-        assert_eq!(import(&db, &fetch, Duration::ZERO, &progress).unwrap(), 0);
+        assert_eq!(import(&db, &fetch, &|| true, &progress).unwrap(), 0);
         assert_eq!(
             *asked.borrow(),
             [
@@ -716,6 +723,29 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_import_asks_for_nothing_more_and_continues_later() {
+        let db = Mutex::new(db());
+        for downloads in 0..8_usize {
+            let asked = Cell::new(0);
+            let fetch = |url: &str| {
+                asked.set(asked.get() + 1);
+                site(url)
+            };
+            let left: Cell<usize> = Cell::new(downloads);
+            let wait = || left.replace(left.get().saturating_sub(1)) > 0;
+            import(&db, &fetch, &wait, &|_, _| {}).unwrap();
+            // the sitemap comes before the first wait
+            assert!(asked.get() <= downloads + 1);
+        }
+        import(&db, &site, &|| true, &|_, _| {}).unwrap();
+        let river = &find(&db.lock().unwrap(), "gather", false, 1).unwrap()[0].0;
+        assert!(river.has_music && river.has_score);
+        let count = "SELECT count(*) FROM hymns";
+        let stored: i64 = db.lock().unwrap().query_row(count, [], |r| r.get(0)).unwrap();
+        assert_eq!(stored, 2);
+    }
+
+    #[test]
     fn broken_files_are_filled_in_later_without_touching_the_text() {
         let db = Mutex::new(db());
         let fetch = |url: &str| match url {
@@ -723,7 +753,7 @@ mod tests {
             u if u.ends_with(".pdf") => Ok(b"<html>busy</html>".to_vec()),
             u => site(u),
         };
-        assert_eq!(import(&db, &fetch, Duration::ZERO, &|_, _| {}).unwrap(), 2);
+        assert_eq!(import(&db, &fetch, &|| true, &|_, _| {}).unwrap(), 2);
         let mut river = find(&db.lock().unwrap(), "gather", false, 1).unwrap().remove(0).0;
         assert!(!river.has_music && !river.has_score);
         river.title = "Gather".into();
@@ -735,7 +765,7 @@ mod tests {
             asked.borrow_mut().push(url.to_string());
             site(url)
         };
-        assert_eq!(import(&db, &fetch, Duration::ZERO, &|_, _| {}).unwrap(), 0);
+        assert_eq!(import(&db, &fetch, &|| true, &|_, _| {}).unwrap(), 0);
         assert!(!asked.borrow().iter().any(|u| u.ends_with("518-river.txt")));
         {
             let db = db.lock().unwrap();
@@ -749,18 +779,18 @@ mod tests {
         }
 
         asked.borrow_mut().clear();
-        import(&db, &fetch, Duration::ZERO, &|_, _| {}).unwrap();
+        import(&db, &fetch, &|| true, &|_, _| {}).unwrap();
         assert!(!asked.borrow().iter().any(|u| u.contains("518")));
     }
 
     #[test]
     fn an_edited_title_is_not_imported_twice() {
         let db = Mutex::new(db());
-        import(&db, &site, Duration::ZERO, &|_, _| {}).unwrap();
+        import(&db, &site, &|| true, &|_, _| {}).unwrap();
         let mut river = find(&db.lock().unwrap(), "gather", false, 1).unwrap().remove(0).0;
         river.title = "New title".into();
         save(&db.lock().unwrap(), &river).unwrap();
-        import(&db, &site, Duration::ZERO, &|_, _| {}).unwrap();
+        import(&db, &site, &|| true, &|_, _| {}).unwrap();
         let count = |sql| {
             let db = db.lock().unwrap();
             db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap()
@@ -800,12 +830,12 @@ mod tests {
             *asked.borrow_mut() += 1;
             site(url)
         };
-        let error = import(&db, &fetch, Duration::ZERO, &|_, _| {}).unwrap_err();
+        let error = import(&db, &fetch, &|| true, &|_, _| {}).unwrap_err();
         assert_eq!(*asked.borrow(), 1 + 5);
         assert!(error.to_string().contains("Hymns added: 0."));
 
         // A page that answers starts the count again: 1-4 fail, 5 works, 6-10 fail.
-        let error = import(&db, &refusing(20, &[5]), Duration::ZERO, &|_, _| {}).unwrap_err();
+        let error = import(&db, &refusing(20, &[5]), &|| true, &|_, _| {}).unwrap_err();
         assert!(error.to_string().contains("Hymns added: 1."));
     }
 }

@@ -37,20 +37,37 @@ theme.onclick = () => {
   save('theme', name);
 };
 
+// the Canva slide as a picture; a video, or a design without a slide number, is only watched
+function drawMediaScreen({ title, picture }) {
+  const watch = () => el('p', 'wait', 'Watch the main screen');
+  if (picture === 'video') {
+    setChildren(screenElement, watch());
+    return;
+  }
+  const image = el('img', 'slide');
+  image.alt = `Slide: ${title}`;
+  image.onerror = () => { if (image.parentNode) setChildren(screenElement, watch()); };
+  image.src = `/slide.jpg?v=${picture}`;
+  setChildren(screenElement, el('p', 'reference', title), image);
+}
+
 let shown;
 onScreen((screen) => {
   // the whole song and the music are for other pages, and must not move the reader
   delete screen.song;
   delete screen.music;
+  // of Canva and YouTube only what is drawn here counts, or each notice would move the reader
+  const media = screen.media;
+  delete screen.media;
+  if (screen.kind === 'media') screen.picture = media.up ? (media.youtube ? 'video' : media.picture || 'video') : '';
   // a reconnect sends the same screen again: keep the reader's place and do not read it out twice
   const next = JSON.stringify(screen);
   if (next === shown) return;
   shown = next;
-  if (screen.blank || (!screen.columns.length && !screen.lines)) {
-    const wait = document.createElement('p');
-    wait.className = 'wait';
-    wait.textContent = 'Please wait';
-    setChildren(screenElement, wait);
+  if (screen.picture && !screen.blank) {
+    drawMediaScreen(screen);
+  } else if (screen.blank || (!screen.columns.length && !screen.lines)) {
+    setChildren(screenElement, el('p', 'wait', 'Please wait'));
   } else {
     drawScreen(screenElement, screen);
     // on a phone the reference goes first, to find the place in one's own Bible

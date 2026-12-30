@@ -9,6 +9,7 @@ It can:
 - be controlled from a phone
 - let others follow along on their phones
 - show hymns, and play their accompaniment on the church computer
+- show Canva designs and YouTube videos (these two need internet)
 - show musicians the whole song with its chords
 - show the Greek or Hebrew words behind a verse, and their meanings
 
@@ -50,7 +51,7 @@ The address can change if the router gives the computer a new one. Reserving the
 
 ## Hymns
 
-**Import them once.** On the control page open **Settings**, then **Import hymns**. It brings in the Baptist Hymnal hymns from HymnSite, and the sounds for the music (32 MB). This needs internet, this once, and takes well over 15 minutes, because HymnSite is asked for one file at a time. You may close the page meanwhile. You can stop it and continue later.
+**Import them once.** On the control page open **Settings**, then **Import hymns**. It brings in the Baptist Hymnal hymns from HymnSite, and the sounds for the music (32 MB). This needs internet, this once, and takes an hour or more, because HymnSite is asked for one file at a time. You may close the page meanwhile. You can stop it and continue later.
 
 - **Find a hymn:** choose **Hymns**, then type words from its title. To search the words of the hymns as well, press **Lyrics** beside the search box. Hymns are marked **HYMN**.
 - **Show it:** tap it, then **Show on projector**. **NEXT** and **BACK** move through the stanzas and the refrain. You move the words yourself; they do not follow the music.
@@ -68,6 +69,14 @@ After the first start the program downloads the Greek and Hebrew words (about 11
 The search box looks in one place at a time. The buttons under it choose which: **Bible**, **Dictionary** or **Hymns**. It starts on **Bible** and remembers your last choice. In **Dictionary** type an English word (love), the Greek or Hebrew word in English letters (agape) or a Strong's number (G26).
 
 Tap a verse, then **Greek words** or **Hebrew words**. Tap a word to read its meaning, and **Show on projector** to put it on screen. **NEXT** and **BACK** move through a long meaning. Who made the words and dictionaries is listed under **Settings**, **About and credits**.
+
+## Canva and YouTube
+
+These two need internet. Under **Add media** on the control page, press **Canva** or **YouTube**, paste the link, give it a name if you like, and press **Show**. The projector changes only when the page is ready, which takes a few seconds; if it cannot be loaded, the projector keeps what it was showing and the page says why.
+
+- **Canva:** **NEXT** and **BACK** move the slides. For a private design press **Sign in to Canva** first, before the service, because the sign-in page appears on the church screens. Then type your login on the church computer. Phones following along see the slide.
+- **YouTube:** nothing plays until you press **Play**. **Pause** and **Go to** (for example `1:30`) work too. Adverts may appear. When the video ends, the projector turns black. Phones following along are told to watch the main screen.
+- **Show again:** if the projector window was closed, or the program was restarted, press it to put the item back.
 
 ## To stop
 
