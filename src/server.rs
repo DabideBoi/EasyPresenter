@@ -250,7 +250,7 @@ impl From<Refused> for Fail {
             ),
             Refused::TooMany => (
                 StatusCode::TOO_MANY_REQUESTS,
-                "Too many wrong PINs. Wait ten minutes, or sign in on the church computer.",
+                "Too many wrong tries. Wait 10 minutes, or open the control page as localhost on the church computer.",
             ),
             Refused::Failed(e) => return broken(e),
         };

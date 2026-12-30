@@ -34,6 +34,8 @@ If the computer sees only one screen (also when several screens are fed by one s
 5. Save that page to the phone's home screen or bookmarks.
 6. If the projector is on the wrong screen, pick the right one under **Settings** on the control page. The program remembers it.
 
+To change the PIN, or if it is forgotten, stop the program and start it once with `./easypresenter --new-pin`; every phone then signs in again.
+
 The address can change if the router gives the computer a new one. Reserving the computer's address in the router prevents this.
 
 Meanwhile the program downloads the Greek and Hebrew words (about 110 MB) by itself. The control page shows how far it is. If it does not finish, it tries again at the next start. Then import the hymns, if you want them (see [Hymns](#hymns)).
@@ -138,7 +140,7 @@ The Windows version has not been proven on a real Windows computer. It was only 
 
 ## Building it
 
-`scripts/build.sh` (needs Docker) writes `dist/easypresenter` and `dist/easypresenter.exe`. Options of the program: `easypresenter [--data DIR] [--port N] [--no-projector]`.
+`scripts/build.sh` (needs Docker) writes `dist/easypresenter` and `dist/easypresenter.exe`. Options of the program: `easypresenter [--data DIR] [--port N] [--no-projector] [--new-pin]`.
 
 `cargo test` runs the tests. `cargo test --test service -- --ignored` runs a whole service without internet; it needs the Bible files in `testdata/`, Chromium, ffmpeg and the `timgm6mb-soundfont` package.
 

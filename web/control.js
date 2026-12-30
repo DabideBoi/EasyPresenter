@@ -1173,7 +1173,9 @@ function drawInfo(info) {
   sounds = info.sounds;
   drawMusic();
   $('follow-url').textContent = info.follow_url;
-  $('qr').src = '/qr.svg';
+  // the address in the query: an open page must not keep the picture of an older one
+  const qr = `/qr.svg?u=${encodeURIComponent(info.follow_url)}`;
+  if ($('qr').getAttribute('src') !== qr) $('qr').src = qr;
 }
 
 async function loadInfo() {

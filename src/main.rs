@@ -15,7 +15,7 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const USAGE: &str = "usage: easypresenter [--data DIR] [--port N] [--no-projector]";
+const USAGE: &str = "usage: easypresenter [--data DIR] [--port N] [--no-projector] [--new-pin]";
 const VERSES: usize = 31_102;
 const NO_BROWSER: &str = "No browser for the projector was found. Install Chromium \
     (Ubuntu: sudo snap install chromium), or on Windows use Chromium or Microsoft Edge. \
@@ -25,11 +25,12 @@ struct Options {
     data: PathBuf,
     port: u16,
     projector: bool,
+    new_pin: bool,
 }
 
 fn options() -> Result<Options> {
     let mut args = std::env::args_os().skip(1);
-    let (mut data, mut port, mut projector) = (None, 7777, true);
+    let (mut data, mut port, mut projector, mut new_pin) = (None, 7777, true, false);
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--data") => data = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
@@ -39,11 +40,12 @@ fn options() -> Result<Options> {
                 port = value.filter(|p| *p != 0).ok_or(USAGE)?;
             }
             Some("--no-projector") => projector = false,
+            Some("--new-pin") => new_pin = true,
             _ => return Err(USAGE.into()),
         }
     }
     let data = data.unwrap_or_else(platform::data_dir);
-    Ok(Options { data, port, projector })
+    Ok(Options { data, port, projector, new_pin })
 }
 
 fn minimum_verses() -> usize {
@@ -92,7 +94,7 @@ fn open_projector(projector: &ProjectorHandle, lib: &Library) -> Result<()> {
 }
 
 fn run() -> Result<()> {
-    let Options { data, port, projector } = options()?;
+    let Options { data, port, projector, new_pin } = options()?;
     std::fs::create_dir_all(&data)
         .map_err(|e| format!("cannot use the folder {}: {e}", data.display()))?;
     let listener = TcpListener::bind(("0.0.0.0", port)).map_err(|e| match e.kind() {
@@ -163,7 +165,11 @@ fn run() -> Result<()> {
         // Bible Gateway is asked at most this often
         page_pause: Duration::from_secs(15),
     };
-    let pin_needed = Auth::new(lib.clone()).setup_needed().map_err(unusable)?;
+    let auth = Auth::new(lib.clone());
+    if new_pin {
+        auth.forget().map_err(unusable)?;
+    }
+    let pin_needed = auth.setup_needed().map_err(unusable)?;
     // outside the runtime: the sleep blocker makes blocking calls of its own
     let _awake = platform::keep_awake();
 
