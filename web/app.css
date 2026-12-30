@@ -37,3 +37,70 @@ p { margin: 0; }
 .follow #screen { padding: 16px; line-height: 1.4; }
 .follow .reference { margin-bottom: 0.7em; font-size: 0.7em; font-size: min(0.7em, 10vw); overflow-wrap: break-word; }
 .follow .wait { text-align: center; padding-top: 2em; }
+
+/* control: a scrolling middle with BACK, BLANK and NEXT always under it */
+.control { position: fixed; top: 0; bottom: 0; left: 0; right: 0; display: flex; flex-direction: column; background: var(--back); color: var(--text); font-size: 18px; line-height: 1.35; }
+.control [hidden] { display: none !important; }
+.control button, .control input, .control select { font: inherit; color: var(--text); background: var(--button); border: 2px solid var(--edge); border-radius: 10px; min-height: 48px; }
+.control button { font-weight: 700; padding: 6px 12px; touch-action: manipulation; }
+.control button:active { background: #555; }
+.control button:disabled { opacity: 0.4; }
+.control input, .control select { padding: 6px 10px; min-width: 0; }
+.control h1 { font-size: 28px; margin: 0; }
+.control h2 { font-size: 15px; text-transform: uppercase; opacity: 0.75; margin: 0 0 8px; }
+.control h3 { font-size: 18px; margin: 16px 0 6px; }
+.control .row { display: flex; }
+.control .row > * + * { margin-left: 8px; }
+.control .error { color: #ff8a80; font-weight: 700; }
+.control .error:empty, .control #link:empty, .control #search-note:empty, .control #preview-note:empty, .control #live-note:empty { display: none; }
+
+.control #gate { width: 100%; max-width: 420px; margin: 0 auto; padding: 24px 16px; overflow-y: auto; }
+.control #gate p { margin-top: 12px; }
+.control #gate label { display: block; margin: 16px 0 6px; }
+.control #gate input, .control #gate button { display: block; width: 100%; min-height: 56px; font-size: 24px; }
+.control #gate button { margin-top: 12px; }
+
+.control #app { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.control main { flex: 1; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch; padding: 12px; }
+.control #q { flex: 1; -webkit-appearance: none; }
+.control #q::-webkit-search-cancel-button { display: none; }
+.control #clear { flex: none; width: 56px; }
+.control #search label { flex: 1; min-width: 0; margin-top: 8px; font-size: 15px; }
+.control #search select { display: block; width: 100%; font-size: 18px; }
+.control #search-note { margin-top: 12px; font-weight: 700; }
+.control .result { display: block; width: 100%; margin-top: 8px; text-align: left; overflow: hidden; }
+.control .result span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; font-weight: 400; }
+.control .result.picked { border-color: #ffd54a; }
+.control #preview, .control #onscreen { margin-top: 12px; border: 2px solid var(--edge); border-radius: 10px; padding: 12px; }
+.control #preview { border-style: dashed; }
+.control #show { display: block; width: 100%; min-height: 56px; margin-bottom: 10px; background: #1b5e20; border-color: #81c784; color: #fff; }
+.control #preview-note, .control #live-note { margin-bottom: 8px; font-weight: 700; }
+.control .reference { margin-top: 8px; }
+.control #settings { margin-top: 12px; }
+.control summary { min-height: 48px; padding: 12px 0; font-weight: 700; cursor: pointer; }
+.control #settings .row > * { flex: 1; }
+.control #settings label { display: block; margin-top: 12px; }
+.control #settings select { display: block; width: 100%; }
+.control #follow-url { overflow-wrap: break-word; word-break: break-all; margin-bottom: 8px; }
+.control #qr { display: block; background: #fff; max-width: 100%; }
+
+.control.blanked #onscreen { border: 4px solid #ff5252; }
+.control.blanked #live { opacity: 0.35; }
+.control.blanked #live-note, .control.blanked #now { color: #ff8a80; }
+.control.offline #onscreen { border-style: dotted; }
+.control.offline #live, .control.offline #now { opacity: 0.45; }
+
+.control footer { flex: none; border-top: 1px solid var(--edge); padding: 6px 8px 8px; padding-bottom: max(8px, env(safe-area-inset-bottom)); text-align: center; }
+.control footer p:not(:empty) { margin-bottom: 4px; }
+.control #link { background: #ffd54a; color: #000; font-weight: 700; border-radius: 6px; padding: 2px 6px; }
+.control #now { font-weight: 700; }
+.control footer .row { max-width: 720px; margin: 0 auto; }
+.control footer button { flex: 1; min-width: 0; min-height: 68px; padding: 6px 0; font-size: 18px; }
+.control #blank[aria-pressed="true"] { background: #c62828; border-color: #fff; color: #fff; }
+
+@media (min-width: 800px) {
+  /* each column scrolls by itself, so "On screen" stays in sight beside a long result list */
+  .control main { display: flex; overflow: hidden; padding: 0 12px; }
+  .control .find, .control .side { flex: 1; min-width: 0; overflow-y: auto; padding: 16px 12px; }
+  .control #onscreen { margin-top: 0; }
+}

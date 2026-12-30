@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <title>Control</title>
+  <link rel="stylesheet" href="/web/app.css">
+  <script src="/web/common.js" defer></script>
+  <script src="/web/control.js" defer></script>
+</head>
+<body class="control">
+  <form id="gate" novalidate hidden>
+    <h1 id="gate-title"></h1>
+    <p id="gate-note"></p>
+    <div id="gate-fields">
+      <label for="pin">PIN (4 to 8 digits)</label>
+      <input id="pin" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="8" autocomplete="off">
+      <button id="enter"></button>
+    </div>
+    <p id="gate-error" class="error" role="alert"></p>
+  </form>
+
+  <div id="app" hidden>
+    <main>
+      <div class="find">
+        <form id="search" role="search">
+          <div class="row">
+            <input id="q" type="search" aria-label="Search for a verse or words" placeholder="John 3:16 or words" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="search">
+            <button type="button" id="clear" aria-label="Clear search">✕</button>
+          </div>
+          <div class="row">
+            <label>Bible <select id="translation"></select></label>
+            <label>Also show <select id="second"></select></label>
+          </div>
+        </form>
+        <section id="preview" aria-label="Preview" hidden>
+          <h2>Preview, not on the projector yet</h2>
+          <button type="button" id="show">Show on projector</button>
+          <p id="preview-note" role="status"></p>
+          <div id="preview-screen"></div>
+        </section>
+        <p id="search-note" role="status"></p>
+        <div id="results"></div>
+      </div>
+      <div class="side">
+        <section id="onscreen" aria-label="On screen">
+          <h2>On screen</h2>
+          <p id="live-note"></p>
+          <div id="live"></div>
+        </section>
+        <details id="settings">
+          <summary>Settings</summary>
+          <h3>Projector window</h3>
+          <p id="projector-state"></p>
+          <div class="row">
+            <button type="button" id="open">Open projector</button>
+            <button type="button" id="close">Close projector</button>
+          </div>
+          <p>Closing it shows the desktop on every screen.</p>
+          <label id="monitor-row" hidden>Projector screen <select id="monitor"></select></label>
+          <h3>Follow along on a phone</h3>
+          <p id="follow-url"></p>
+          <img id="qr" alt="QR code for the follow-along page" width="240" height="240">
+        </details>
+      </div>
+    </main>
+    <footer>
+      <p id="link" role="status">Connecting…</p>
+      <p id="now" role="status"></p>
+      <p id="error" class="error" role="alert"></p>
+      <div class="row">
+        <button type="button" id="back">◀&#xFE0E; BACK</button>
+        <button type="button" id="blank" aria-pressed="false">BLANK</button>
+        <button type="button" id="next">NEXT ▶&#xFE0E;</button>
+      </div>
+    </footer>
+  </div>
+</body>
+</html>
