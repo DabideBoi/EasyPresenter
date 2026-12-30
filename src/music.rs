@@ -1,7 +1,10 @@
 use crate::Result;
 use rustysynth::{MidiFile, MidiFileSequencer, SoundFont, Synthesizer, SynthesizerSettings};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::SystemTime;
 
 /// GeneralUser GS from its author's repository, pinned to one commit (see assets/README.md).
 pub const BANK_URL: &str = "https://raw.githubusercontent.com/mrbumpy409/GeneralUser-GS/684543d5e5efaef08d02be50dcda8d552478fa60/GeneralUser-GS.sf2";
@@ -10,10 +13,130 @@ pub fn bank_path(data: &Path) -> PathBuf {
     data.join("GeneralUser_GS.sf2")
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// The size of the file at [`BANK_URL`]; any other is not it.
+pub const BANK_SIZE: usize = 32_319_396;
+
+const CACHE: &str = "music";
+/// A long hymn is about 300 MB, so this keeps at least three.
+const CACHE_BYTES: u64 = 1 << 30;
+
+pub fn has_bank(data: &Path) -> bool {
+    std::fs::metadata(bank_path(data)).is_ok_and(|m| m.len() == BANK_SIZE as u64)
+}
+
+/// Downloads the sound bank unless it is already there.
+pub fn ensure_bank(data: &Path, fetch: &dyn Fn(&str) -> Result<Vec<u8>>) -> Result<()> {
+    // an import and a Play must not both download it
+    static DOWNLOAD: Mutex<()> = Mutex::new(());
+    let _one = DOWNLOAD.lock().unwrap_or_else(PoisonError::into_inner);
+    if has_bank(data) {
+        return Ok(());
+    }
+    let missing = |why: String| {
+        eprintln!("sound bank not downloaded: {why}");
+        "The sound bank could not be downloaded, so there is no music yet. \
+         Connect to the internet and press Play again."
+    };
+    let bytes = fetch(BANK_URL).map_err(|e| missing(e.to_string()))?;
+    if bytes.len() != BANK_SIZE {
+        return Err(missing(format!("{} bytes", bytes.len())).into());
+    }
+    write(&bank_path(data), &bytes)
+}
+
+/// Under another name and on the disk first, so a cut-off file is never taken for a whole one.
+fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let part = path.with_extension("part");
+    let written = std::fs::File::create(&part)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&part, path));
+    if written.is_err() {
+        // a full disk must not stay full
+        let _ = std::fs::remove_file(&part);
+    }
+    Ok(written?)
+}
+
+/// The rendered file for this hymn, made now unless it is already in the cache.
+pub fn cached(
+    data: &Path,
+    hymn: i64,
+    midi: &[u8],
+    verses: u32,
+    instrument: Instrument,
+    wanted: &dyn Fn() -> bool,
+) -> Result<PathBuf> {
+    // one rendering at a time: each takes hundreds of MB while it runs
+    static RENDER: Mutex<()> = Mutex::new(());
+    let _one = RENDER.lock().unwrap_or_else(PoisonError::into_inner);
+    // the operator may have moved on while this waited behind another
+    if !wanted() {
+        return Err("that music is no longer wanted".into());
+    }
+    let mut hash = DefaultHasher::new();
+    midi.hash(&mut hash);
+    let folder = data.join(CACHE);
+    // only a render writes here and this is the only one, so a part file is a crash's leftover
+    for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+        if entry.path().extension().is_some_and(|e| e == "part") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    let name = format!("{hymn}-{verses}-{}-{:016x}.wav", instrument.name(), hash.finish());
+    let file = folder.join(name);
+    if !file.exists() {
+        let bank = std::fs::read(bank_path(data))?;
+        // the MIDI came from a web site: whatever it does, the program carries on
+        let wav = std::panic::catch_unwind(|| render(midi, &bank, verses, instrument))
+            .map_err(|_| "the music file of this hymn is damaged")??;
+        std::fs::create_dir_all(&folder)?;
+        write(&file, &wav)?;
+        trim(&folder, &file, CACHE_BYTES);
+    }
+    Ok(file)
+}
+
+/// Removes the oldest files until the folder holds `limit` bytes, sparing `keep`.
+fn trim(folder: &Path, keep: &Path, limit: u64) {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return;
+    };
+    let mut files: Vec<(SystemTime, u64, PathBuf)> = entries
+        .filter_map(|e| {
+            let e = e.ok()?;
+            let meta = e.metadata().ok()?;
+            Some((meta.modified().ok()?, meta.len(), e.path()))
+        })
+        .collect();
+    files.sort();
+    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    for (_, size, path) in files {
+        if total <= limit {
+            break;
+        }
+        if path != keep && std::fs::remove_file(&path).is_ok() {
+            total -= size;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Instrument {
     Piano,
     Organ,
+}
+
+impl Instrument {
+    fn name(self) -> &'static str {
+        match self {
+            Instrument::Piano => "piano",
+            Instrument::Organ => "organ",
+        }
+    }
 }
 
 const SAMPLE_RATE: usize = 44100;
@@ -356,5 +479,65 @@ mod tests {
         let error = |v| render(&midi, &[], v, Instrument::Piano).unwrap_err().to_string();
         assert!(error(10).contains("30 minutes"), "{}", error(10));
         assert!(!error(9).contains("30 minutes"), "{}", error(9)); // fails on the empty bank
+    }
+
+    #[test]
+    fn a_bank_of_any_other_size_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = ensure_bank(dir.path(), &|url| {
+            assert_eq!(url, BANK_URL);
+            Ok(vec![0; 100])
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("sound bank"), "{error}");
+        assert!(!bank_path(dir.path()).exists() && !has_bank(dir.path()));
+        // one of the right size is kept and not fetched again
+        ensure_bank(dir.path(), &|_| Ok(vec![0; BANK_SIZE])).unwrap();
+        ensure_bank(dir.path(), &|_| panic!("fetched twice")).unwrap();
+        assert!(has_bank(dir.path()));
+    }
+
+    #[test]
+    fn a_failed_write_leaves_no_part_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("a.wav");
+        std::fs::create_dir(&target).unwrap(); // the rename cannot replace a folder
+        assert!(write(&target, b"music").is_err());
+        assert!(!dir.path().join("a.part").exists());
+    }
+
+    #[test]
+    fn part_files_left_by_a_crash_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join(CACHE);
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("old.part"), b"half").unwrap();
+        // there is no sound bank, so nothing is rendered
+        assert!(cached(dir.path(), 1, &tiny_midi(), 1, Instrument::Piano, &|| true).is_err());
+        assert!(!folder.join("old.part").exists());
+    }
+
+    #[test]
+    fn a_render_nobody_wants_any_more_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        // without a sound bank a render would fail on reading it instead
+        let error = cached(dir.path(), 1, &tiny_midi(), 1, Instrument::Piano, &|| false);
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("no longer wanted"), "{error}");
+    }
+
+    #[test]
+    fn the_cache_drops_the_oldest_files() {
+        let dir = tempfile::tempdir().unwrap();
+        for (i, name) in ["a.wav", "b.wav", "c.wav"].iter().enumerate() {
+            let file = std::fs::File::create(dir.path().join(name)).unwrap();
+            file.set_len(100).unwrap();
+            let age = std::time::Duration::from_secs(100 - i as u64);
+            file.set_modified(std::time::SystemTime::now() - age).unwrap();
+        }
+        trim(dir.path(), &dir.path().join("a.wav"), 200);
+        let left = |n: &str| dir.path().join(n).exists();
+        // the one just made stays, though it looks oldest
+        assert!(left("a.wav") && !left("b.wav") && left("c.wav"));
     }
 }

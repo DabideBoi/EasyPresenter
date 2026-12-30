@@ -2,13 +2,15 @@
 
 use easypresenter::import::import_bible;
 use easypresenter::library::Library;
-use easypresenter::live::Hub;
+use easypresenter::live::{Hub, State};
+use easypresenter::music;
 use easypresenter::server::{App, router};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 struct Server {
     base: String,
@@ -19,6 +21,14 @@ struct Server {
 }
 
 fn server() -> Server {
+    server_with(Duration::ZERO)
+}
+
+fn server_with(pause: Duration) -> Server {
+    server_on(pause, web)
+}
+
+fn server_on(pause: Duration, fetch: fn(&str) -> easypresenter::Result<Vec<u8>>) -> Server {
     let dir = tempfile::tempdir().unwrap();
     let lib = Arc::new(Library::open(&dir.path().join("library.db")).unwrap());
     let bible = json!({"books": [{"name": "John", "chapters": [{"chapter": 3, "verses": [
@@ -31,6 +41,9 @@ fn server() -> Server {
         hub: hub.clone(),
         projector: None,
         follow_url: "http://192.168.1.2:8080/".into(),
+        data: dir.path().into(),
+        fetch: Arc::new(fetch),
+        pause,
     };
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let listener = runtime
@@ -290,6 +303,7 @@ fn pages_are_served() {
     check("/", "follow.html");
     check("/projector", "projector.html");
     check("/control", "control.html");
+    check("/musicians", "musicians.html");
     for entry in std::fs::read_dir("web").unwrap() {
         let name = entry.unwrap().file_name().into_string().unwrap();
         check(&format!("/web/{name}"), &name);
@@ -333,4 +347,412 @@ fn pages_load_nothing_external() {
             assert!(!text.contains(banned), "{path:?} has {banned}");
         }
     }
+}
+
+// ── Hymns and music ──
+
+const SITEMAP: &str = "https://www.hymnsite.com/sitemap.xml";
+
+/// HymnSite and the sound bank's home, made from the module's small samples.
+fn web(url: &str) -> easypresenter::Result<Vec<u8>> {
+    let base = "https://www.hymnsite.com/baptist/";
+    Ok(match url {
+        SITEMAP => {
+            format!("<loc>{base}tbh007.shtml</loc><loc>{base}tbh008.shtml</loc>").into_bytes()
+        }
+        url if url.ends_with(".shtml") => std::fs::read("tests/samples/hymns/page.html")?,
+        url if url.ends_with(".txt") => std::fs::read("tests/samples/hymns/joyful.txt")?,
+        url if url.ends_with(".mid") => tiny_midi(),
+        url if url.ends_with(".pdf") => b"%PDF-1.4 made up".to_vec(),
+        music::BANK_URL => tiny_bank(),
+        _ => return Err(format!("unexpected {url}").into()),
+    })
+}
+
+/// One C4 for half a second.
+fn tiny_midi() -> Vec<u8> {
+    b"MThd\0\0\0\x06\0\0\0\x01\x01\xe0MTrk\0\0\0\x0d\0\x90\x3c\x64\x83\x60\x80\x3c\0\0\xff\x2f\0"
+        .to_vec()
+}
+
+fn chunk(name: &str, body: &[u8]) -> Vec<u8> {
+    let mut out = name.as_bytes().to_vec();
+    out.extend((body.len() as u32).to_le_bytes());
+    out.extend(body);
+    out
+}
+
+fn list(kind: &str, chunks: &[Vec<u8>]) -> Vec<u8> {
+    chunk("LIST", &[kind.as_bytes(), &chunks.concat()].concat())
+}
+
+/// A made-up SoundFont with one square wave, padded to the size the real bank has.
+fn tiny_bank() -> Vec<u8> {
+    let name = |text: &str| {
+        let mut out = text.as_bytes().to_vec();
+        out.resize(20, 0);
+        out
+    };
+    let words = |values: &[u16]| {
+        values
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<u8>>()
+    };
+    let dwords = |values: &[u32]| {
+        values
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<u8>>()
+    };
+    let preset = |n: &str, bag: u16| [name(n), words(&[0, 0, bag]), dwords(&[0, 0, 0])].concat();
+    let instrument = |n: &str, bag: u16| [name(n), words(&[bag])].concat();
+    let sample =
+        |n: &str, ends: [u32; 5]| [name(n), dwords(&ends), vec![60, 0], words(&[0, 1])].concat();
+    let pdta = list(
+        "pdta",
+        &[
+            chunk("phdr", &[preset("p", 0), preset("EOP", 1)].concat()),
+            chunk("pbag", &words(&[0, 0, 1, 0])),
+            chunk("pmod", &[0; 10]),
+            // generator 41: the instrument
+            chunk("pgen", &words(&[41, 0, 0, 0])),
+            chunk("inst", &[instrument("i", 0), instrument("EOI", 1)].concat()),
+            chunk("ibag", &words(&[0, 0, 1, 0])),
+            chunk("imod", &[0; 10]),
+            // generator 53: the sample
+            chunk("igen", &words(&[53, 0, 0, 0])),
+            chunk(
+                "shdr",
+                &[
+                    sample("s", [0, 1000, 100, 900, 44100]),
+                    sample("EOS", [0; 5]),
+                ]
+                .concat(),
+            ),
+        ],
+    );
+    let info = list("INFO", &[chunk("ifil", &words(&[2, 1]))]);
+    let fixed = 12 + info.len() + pdta.len() + 12 + 8;
+    let mut wave = vec![0_u8; music::BANK_SIZE - fixed];
+    for (i, s) in wave.chunks_exact_mut(2).take(1000).enumerate() {
+        s.copy_from_slice(&(if i / 50 % 2 == 0 { 8000_i16 } else { -8000 }).to_le_bytes());
+    }
+    let sdta = list("sdta", &[chunk("smpl", &wave)]);
+    let bank = chunk("RIFF", &[b"sfbk".to_vec(), info, sdta, pdta].concat());
+    assert_eq!(bank.len(), music::BANK_SIZE);
+    bank
+}
+
+fn save_hymn(s: &Server, cookie: &str, number: u32, title: &str, lyrics: &str) -> i64 {
+    let body = json!({"number": number, "title": title, "lyrics": lyrics});
+    let (status, saved, _) = s.post("/api/hymns", cookie, body);
+    assert_eq!(status, 200, "{saved}");
+    saved["id"].as_i64().unwrap()
+}
+
+fn json_of(s: &Server, path: &str, cookie: &str) -> Value {
+    let (status, body) = s.get(path, cookie);
+    assert_eq!(status, 200, "{path}: {body}");
+    serde_json::from_str(&body).unwrap()
+}
+
+fn until(mut done: impl FnMut() -> bool) {
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    while !done() {
+        assert!(std::time::Instant::now() < end, "gave up waiting");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn search_marks_hymns_and_keeps_verses_first() {
+    let s = server();
+    let cookie = s.sign_in();
+    let id = save_hymn(
+        &s,
+        &cookie,
+        7,
+        "God So Loved",
+        "1. God loved the world, we sing",
+    );
+    let found = json_of(&s, "/api/search?q=God%20loved%20the%20world", &cookie);
+    assert_eq!(found[0]["title"], "John 3:16", "{found}");
+    assert!(found[0]["hymn"].is_null());
+    assert_eq!(found[1]["hymn"], id, "{found}");
+    assert!(found[1]["passage"].is_null());
+    assert_eq!(found[1]["title"], "Hymn 7 · God So Loved");
+
+    let number = json_of(&s, "/api/search?q=7", &cookie);
+    assert_eq!(number[0]["hymn"], id);
+    assert_eq!(number.as_array().unwrap().len(), 1, "{number}");
+    assert_eq!(
+        json_of(&s, "/api/search?q=John%203:16", &cookie)[0]["title"],
+        "John 3:16"
+    );
+}
+
+#[test]
+fn hymns_are_previewed_shown_edited_and_deleted() {
+    let s = server();
+    let cookie = s.sign_in();
+    let id = save_hymn(&s, &cookie, 7, "Joyful", "1. [G]one\n\n2. two");
+    let preview = json_of(&s, &format!("/api/preview?hymn={id}"), &cookie);
+    assert_eq!(preview["song"]["sections"].as_array().unwrap().len(), 2);
+    assert_eq!(s.hub.current().kind, "empty");
+    let (status, screen, _) = s.post("/api/show", &cookie, json!({"hymn": id}));
+    assert_eq!(
+        (status, screen["note"].as_str()),
+        (200, Some("stanza 1 of 2"))
+    );
+
+    let body = json!({"id": id, "number": null, "title": "New <b>", "lyrics": "1. new"});
+    assert_eq!(s.post("/api/hymns", &cookie, body).0, 200);
+    assert_eq!(s.hub.current().title, "New <b>");
+    let stored = json_of(&s, &format!("/api/hymns/{id}"), &cookie);
+    assert_eq!(
+        (stored["lyrics"].as_str(), stored["imported"].as_bool()),
+        (Some("1. new"), Some(false))
+    );
+
+    for bad in [
+        json!({"title": " ", "lyrics": "x"}),
+        json!({"title": "x", "lyrics": " \n "}),
+        json!({"title": "x", "lyrics": "x".repeat(30_000)}),
+        json!({"id": 999, "title": "x", "lyrics": "x"}),
+    ] {
+        assert_eq!(s.post("/api/hymns", &cookie, bad).0, 400);
+    }
+    assert_eq!(
+        s.post("/api/hymns/delete", &cookie, json!({"id": id})).0,
+        200
+    );
+    assert_eq!(s.hub.current().kind, "empty");
+    assert_eq!(s.get(&format!("/api/hymns/{id}"), &cookie).0, 404);
+    assert_eq!(s.post("/api/show", &cookie, json!({"hymn": id})).0, 400);
+}
+
+#[test]
+fn hymn_commands_need_the_pin() {
+    let s = server();
+    s.sign_in();
+    for path in ["/api/hymns/1", "/api/import", "/api/preview?hymn=1"] {
+        assert_eq!(s.get(path, "").0, 401, "{path}");
+    }
+    for (path, body) in [
+        ("/api/hymns", json!({"title": "x", "lyrics": "x"})),
+        ("/api/hymns/delete", json!({"id": 1})),
+        ("/api/import", json!({"run": true})),
+        (
+            "/api/music",
+            json!({"hymn": 1, "verses": 1, "instrument": "piano"}),
+        ),
+        ("/api/music/stop", Value::Null),
+    ] {
+        assert_eq!(s.post(path, "", body).0, 401, "{path}");
+    }
+}
+
+#[test]
+fn import_runs_once_at_a_time_stops_and_continues() {
+    let s = server_with(Duration::from_millis(100));
+    let cookie = s.sign_in();
+    let status = || json_of(&s, "/api/import", &cookie);
+    assert_eq!(status()["running"], false);
+    assert_eq!(s.post("/api/import", &cookie, json!({"run": true})).0, 200);
+    let (code, error, _) = s.post("/api/import", &cookie, json!({"run": true}));
+    assert_eq!(code, 409);
+    assert!(error["error"].as_str().unwrap().contains("already"));
+    assert_eq!(s.post("/api/import", &cookie, json!({"run": false})).0, 200);
+    until(|| status()["running"] == false);
+    assert!(
+        status()["message"].as_str().unwrap().contains("Stopped"),
+        "{}",
+        status()
+    );
+    assert!(status()["hymns"].as_u64().unwrap() < 2);
+
+    assert_eq!(s.post("/api/import", &cookie, json!({"run": true})).0, 200);
+    until(|| status()["running"] == false);
+    let done = status();
+    assert_eq!(
+        (done["hymns"].as_u64(), done["total"].as_u64()),
+        (Some(2), done["tried"].as_u64()),
+        "{done}"
+    );
+    assert!(done["message"].as_str().unwrap().contains("Done"), "{done}");
+    // the sound bank came with the hymns, and an imported hymn says so
+    assert_eq!(json_of(&s, "/api/info", &cookie)["sounds"], true);
+    let found = json_of(&s, "/api/search?q=7", &cookie);
+    let id = found[0]["hymn"].as_i64().unwrap();
+    let path = format!("/api/hymns/{id}");
+    assert_eq!(json_of(&s, &path, &cookie)["imported"], true);
+    // editing keeps where it came from, so it is not imported twice
+    let body = json!({"id": id, "number": 99, "title": "Ours", "lyrics": "1. ours"});
+    assert_eq!(s.post("/api/hymns", &cookie, body).0, 200);
+    assert_eq!(json_of(&s, &path, &cookie)["imported"], true);
+    let (code, pdf) = s.get(&format!("/score/{id}.pdf"), "");
+    assert!(code == 200 && pdf.starts_with("%PDF"), "{pdf}");
+    assert_eq!(s.get("/score/999.pdf", "").0, 404);
+}
+
+#[test]
+fn an_import_backs_up_first_and_leaves_edits_alone() {
+    let s = server();
+    let cookie = s.sign_in();
+    let import = || {
+        assert_eq!(s.post("/api/import", &cookie, json!({"run": true})).0, 200);
+        until(|| json_of(&s, "/api/import", &cookie)["running"] == false);
+    };
+    import();
+    let id = json_of(&s, "/api/search?q=7", &cookie)[0]["hymn"]
+        .as_i64()
+        .unwrap();
+    let body = json!({"id": id, "number": 7, "title": "Ours", "lyrics": "1. our own words"});
+    assert_eq!(s.post("/api/hymns", &cookie, body).0, 200);
+    import();
+    let path = format!("/api/hymns/{id}");
+    assert_eq!(json_of(&s, &path, &cookie)["lyrics"], "1. our own words");
+    // the copy is from just before this import, not from the first one of the day
+    let copy = std::fs::read_dir(s._dir.path().join("backups"))
+        .unwrap()
+        .next()
+        .expect("no backup")
+        .unwrap()
+        .path();
+    let copy = Library::open(&copy).unwrap();
+    let lyrics: String = copy
+        .with(|db| {
+            let sql = "SELECT lyrics FROM hymns WHERE id = ?1";
+            Ok(db.query_row(sql, [id], |r| r.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(lyrics, "1. our own words");
+}
+
+#[test]
+fn an_import_does_not_start_without_a_backup() {
+    let s = server();
+    let cookie = s.sign_in();
+    std::fs::write(s._dir.path().join("backups"), "in the way").unwrap();
+    assert_eq!(s.post("/api/import", &cookie, json!({"run": true})).0, 200);
+    until(|| json_of(&s, "/api/import", &cookie)["running"] == false);
+    let status = json_of(&s, "/api/import", &cookie);
+    assert_eq!(status["hymns"], 0, "{status}");
+    let message = status["message"].as_str().unwrap();
+    assert!(message.contains("backed up"), "{message}");
+}
+
+#[test]
+fn stop_ends_an_import_that_is_downloading_the_sound_bank() {
+    static RELEASE: AtomicBool = AtomicBool::new(false);
+    // a download that goes on for up to 20 s
+    let s = server_on(Duration::ZERO, |url| {
+        if url == music::BANK_URL {
+            for _ in 0..400 {
+                if RELEASE.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            return Err("cut off".into());
+        }
+        web(url)
+    });
+    let cookie = s.sign_in();
+    let status = || json_of(&s, "/api/import", &cookie);
+    assert_eq!(s.post("/api/import", &cookie, json!({"run": true})).0, 200);
+    until(|| status()["message"] == "Getting the sound bank");
+    std::thread::sleep(Duration::from_millis(300));
+    let asked = Instant::now();
+    assert_eq!(s.post("/api/import", &cookie, json!({"run": false})).0, 200);
+    until(|| status()["running"] == false);
+    let waited = asked.elapsed();
+    RELEASE.store(true, Ordering::Relaxed);
+    assert!(waited < Duration::from_secs(5), "{waited:?}");
+    assert!(status()["message"].as_str().unwrap().contains("Stopped"));
+    assert!(!music::bank_path(s._dir.path()).exists());
+}
+
+#[test]
+fn music_plays_only_what_was_asked_for() {
+    let s = server();
+    let cookie = s.sign_in();
+    assert_eq!(s.post("/api/import", &cookie, json!({"run": true})).0, 200);
+    until(|| json_of(&s, "/api/import", &cookie)["running"] == false);
+    let id = json_of(&s, "/api/search?q=7", &cookie)[0]["hymn"]
+        .as_i64()
+        .unwrap();
+    let play = json!({"hymn": id, "verses": 2, "instrument": "organ"});
+    assert_eq!(
+        s.post("/api/music", &cookie, play.clone()).0,
+        400,
+        "not on screen"
+    );
+    assert_eq!(s.post("/api/show", &cookie, json!({"hymn": id})).0, 200);
+    for bad in [0, 13] {
+        let body = json!({"hymn": id, "verses": bad, "instrument": "organ"});
+        assert_eq!(s.post("/api/music", &cookie, body).0, 400);
+    }
+    let url = format!("/music/{id}.wav?verses=2&instrument=organ");
+    assert_eq!(s.get(&url, "").0, 404);
+    assert_eq!(s.post("/api/music", &cookie, play).0, 200);
+    until(|| {
+        s.hub
+            .current()
+            .music
+            .is_some_and(|m| m.state == State::Starting)
+    });
+    let mut wav = s.agent.get(format!("{}{url}", s.base)).call().unwrap();
+    assert_eq!(wav.headers()["content-type"], "audio/wav");
+    assert!(wav.body_mut().read_to_vec().unwrap().starts_with(b"RIFF"));
+    for other in [
+        format!("/music/{id}.wav?verses=3&instrument=organ"),
+        format!("/music/{id}.wav?verses=2&instrument=piano"),
+        "/music/999.wav?verses=2&instrument=organ".into(),
+        "/music/..%2Flibrary.db?verses=2&instrument=organ".into(),
+    ] {
+        assert_eq!(s.get(&other, "").0, 404, "{other}");
+    }
+    let serial = s.hub.current().music.unwrap().serial;
+    assert_eq!(
+        s.post(
+            "/api/report",
+            "",
+            json!({"serial": serial, "state": "playing"})
+        )
+        .0,
+        200
+    );
+    assert_eq!(s.hub.current().music.unwrap().state, State::Playing);
+    assert_eq!(s.post("/api/music/stop", &cookie, Value::Null).0, 200);
+    assert_eq!(s.hub.current().music.unwrap().state, State::Stopped);
+    assert_eq!(s.get(&url, "").0, 404);
+}
+
+#[test]
+fn without_the_sound_bank_hymns_still_work() {
+    let s = server_on(Duration::ZERO, |url| {
+        if url == music::BANK_URL {
+            return Ok(b"short".to_vec());
+        }
+        web(url)
+    });
+    let cookie = s.sign_in();
+    assert_eq!(s.post("/api/import", &cookie, json!({"run": true})).0, 200);
+    until(|| json_of(&s, "/api/import", &cookie)["running"] == false);
+    assert_eq!(json_of(&s, "/api/info", &cookie)["sounds"], false);
+    let id = json_of(&s, "/api/search?q=7", &cookie)[0]["hymn"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(s.post("/api/show", &cookie, json!({"hymn": id})).0, 200);
+    let play = json!({"hymn": id, "verses": 1, "instrument": "piano"});
+    assert_eq!(s.post("/api/music", &cookie, play).0, 200);
+    until(|| {
+        s.hub
+            .current()
+            .music
+            .is_some_and(|m| m.state == State::Stopped)
+    });
+    assert!(s.hub.current().music.unwrap().note.contains("sound bank"));
 }

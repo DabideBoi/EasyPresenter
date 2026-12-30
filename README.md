@@ -1,6 +1,6 @@
 # EasyPresenter
 
-Shows Bible verses on the church projector. You control it from a phone, and people can follow along on their own phones.
+Shows Bible verses and hymns on the church projector. You control it from a phone, and people can follow along on their own phones.
 
 It can:
 
@@ -8,6 +8,8 @@ It can:
 - show it on the projector, in English (KJV) and Tagalog (Ang Biblia 1905)
 - be controlled from a phone
 - let others follow along on their phones
+- show hymns, and play their accompaniment on the church computer
+- show musicians the whole song with its chords
 
 ## Before you start
 
@@ -45,6 +47,20 @@ The address can change if the router gives the computer a new one. Reserving the
 2. On your phone, open the saved page. If it does not open, press **Alt+Tab** on the computer before the service to see the program's window and the address.
 3. Give others the **Follow along** address, also shown in that window. They can read but cannot change anything.
 
+## Hymns
+
+**Import them once.** On the control page open **Settings**, then **Import hymns**. It brings in the Baptist Hymnal hymns from HymnSite, and the sounds for the music (32 MB). This needs internet, this once, and takes well over 15 minutes, because HymnSite is asked for one file at a time. You may close the page meanwhile. You can stop it and continue later.
+
+- **Find a hymn:** type its number, its title or some of its words in the search box. Hymns are marked **HYMN**.
+- **Show it:** tap it, then **Show on projector**. **NEXT** and **BACK** move through the stanzas and the refrain. You move the words yourself; they do not follow the music.
+- **Music:** buttons appear below BACK and NEXT for hymns that have music. Choose the number of verses and piano or organ, then **Play**. The sound comes from the church computer. The line above the buttons says whether it is really playing. **BLANK**, **NEXT** and **BACK** leave it running; showing something else stops it.
+- **Your own songs:** **+ New song**, or **Edit song** under a preview. Leave a blank line between stanzas, start each with `1.` `2.` `3.`, and start the refrain with `Refrain:`. Chords go in square brackets: `[G]Amazing [C]grace`.
+- **Numbers:** they are HymnSite's. If your hymn book numbers a hymn differently, edit the number.
+- **Deleting:** an imported hymn that you delete comes back at the next import.
+- **Musicians:** they open the Follow along address with `musicians` added at the end.
+
+Nobody has yet judged how loud the music sounds on church speakers. Try it before a service.
+
 ## To stop
 
 1. Close the projector from the control page's settings.
@@ -69,6 +85,8 @@ It has not been proven on a real Windows computer yet. It was only tried with Wi
 
 ## Credits
 
+- Hymns: [HymnSite](https://www.hymnsite.com), which says its texts and MIDI files are from public-domain sources.
+- Music sounds: [GeneralUser GS](https://github.com/mrbumpy409/GeneralUser-GS) by S. Christian Collins.
 - Search topics: [OpenBible.info](https://www.openbible.info), used under [CC BY](https://creativecommons.org/licenses/by/4.0/).
 - Bible text files: [scrollmapper/bible_databases](https://github.com/scrollmapper/bible_databases).
 

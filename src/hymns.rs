@@ -24,14 +24,14 @@ pub const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS hymns (
 const SITEMAP: &str = "https://www.hymnsite.com/sitemap.xml";
 const HYMN_PAGES: &str = "https://www.hymnsite.com/baptist/tbh";
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct Line {
     pub text: String,
     /// Chord at character position.
     pub chords: Vec<(usize, String)>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct Section {
     /// "1", "2", "Refrain", or empty for a song without numbers.
     pub label: String,

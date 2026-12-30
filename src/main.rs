@@ -2,7 +2,7 @@
 
 use easypresenter::Result;
 use easypresenter::auth::Auth;
-use easypresenter::import::ensure_library;
+use easypresenter::import::{ensure_library, fetch};
 use easypresenter::library::Library;
 use easypresenter::live::Hub;
 use easypresenter::platform::{self, ProjectorHandle};
@@ -12,6 +12,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 const USAGE: &str = "usage: easypresenter [--data DIR] [--port N] [--no-projector]";
 const VERSES: usize = 31_102;
@@ -96,10 +97,7 @@ fn run() -> Result<()> {
         )
     };
     let lib = Arc::new(Library::open(&file).map_err(unusable)?);
-    let today: String =
-        lib
-        .with(|db| Ok(db.query_row("SELECT date('now', 'localtime')", [], |r| r.get(0))?))
-        .map_err(unusable)?;
+    let today = lib.today().map_err(unusable)?;
     // the church service matters more than today's copy
     if let Err(e) = lib.backup(&data.join("backups"), &today) {
         eprintln!("easypresenter: the backup failed: {e}");
@@ -123,6 +121,10 @@ fn run() -> Result<()> {
         hub,
         projector: projector.clone(),
         follow_url: format!("http://{ip}:{port}/"),
+        data: data.clone(),
+        fetch: Arc::new(fetch),
+        // HymnSite is asked for one file at a time, this far apart
+        pause: Duration::from_secs(3),
     };
     let pin_needed = Auth::new(lib.clone()).setup_needed().map_err(unusable)?;
     // outside the runtime: the sleep blocker makes blocking calls of its own

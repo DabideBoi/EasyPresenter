@@ -11,6 +11,17 @@ p { margin: 0; }
 .initials { font-size: 0.7em; font-weight: 700; opacity: 0.75; }
 .reference { font-weight: 700; }
 
+/* hymns, as drawn by drawScreen and drawSong */
+.stanza { border-left: 4px solid transparent; padding: 4px 0 4px 10px; margin-bottom: 0.8em; }
+.stanza.current { border-left-color: #ffd54a; background: rgba(255, 213, 74, 0.16); }
+.label { font-size: 0.7em; font-weight: 700; opacity: 0.75; }
+.line { overflow-wrap: break-word; }
+.chorded .word { display: inline-block; white-space: pre; vertical-align: bottom; }
+.chorded .part { display: inline-block; vertical-align: bottom; }
+.chorded .chord { display: block; font-size: 0.75em; color: #ffd54a; padding-right: 0.3em; }
+.chorded .text { display: block; }
+:root[data-theme="light"] .chorded .chord { color: #7a4f00; }
+
 /* projector: everything stays 5% inside the edges, which some screens crop */
 .projector { background: #000; color: #fff; overflow: hidden; cursor: none; height: 100vh; }
 .projector #screen { position: fixed; top: 5vh; bottom: 5vh; left: 5vw; right: 5vw; display: flex; flex-direction: column; line-height: 1.25; }
@@ -20,6 +31,8 @@ p { margin: 0; }
 /* measured as overflow, so fit() shrinks the text instead of breaking a word */
 .projector .column { overflow-wrap: normal; }
 .projector .initials { display: none; }
+.projector .hymn { text-align: center; }
+.projector .nowrap .line { white-space: nowrap; }
 .projector .n { color: #ffd54a; }
 .projector .reference { flex: none; padding-top: 2vh; font-size: 4.5vmin; font-size: max(24px, 4.5vmin); text-align: center; color: #ffd54a; }
 
@@ -38,10 +51,14 @@ p { margin: 0; }
 .follow .reference { margin-bottom: 0.7em; font-size: 0.7em; font-size: min(0.7em, 10vw); overflow-wrap: break-word; }
 .follow .wait { text-align: center; padding-top: 2em; }
 
+.musicians #screen { font-size: 20px; padding-bottom: 60vh; }
+.musicians h1 { font-size: 1.3em; margin: 0 0 0.5em; }
+.musicians .score { display: inline-block; color: inherit; font-weight: 700; padding: 12px 0; margin-bottom: 8px; }
+
 /* control: a scrolling middle with BACK, BLANK and NEXT always under it */
 .control { position: fixed; top: 0; bottom: 0; left: 0; right: 0; display: flex; flex-direction: column; background: var(--back); color: var(--text); font-size: 18px; line-height: 1.35; }
 .control [hidden] { display: none !important; }
-.control button, .control input, .control select { font: inherit; color: var(--text); background: var(--button); border: 2px solid var(--edge); border-radius: 10px; min-height: 48px; }
+.control button, .control input, .control select, .control textarea { font: inherit; color: var(--text); background: var(--button); border: 2px solid var(--edge); border-radius: 10px; min-height: 48px; }
 .control button { font-weight: 700; padding: 6px 12px; touch-action: manipulation; }
 .control button:active { background: #555; }
 .control button:disabled { opacity: 0.4; }
@@ -75,6 +92,16 @@ p { margin: 0; }
 .control #preview { border-style: dashed; }
 .control #show { display: block; width: 100%; min-height: 56px; margin-bottom: 10px; background: #1b5e20; border-color: #81c784; color: #fff; }
 .control #preview-note, .control #live-note { margin-bottom: 8px; font-weight: 700; }
+.control .mark { display: inline-block; font-style: normal; font-size: 13px; font-weight: 700; background: #ffd54a; color: #000; border-radius: 4px; padding: 0 5px; margin-right: 6px; }
+.control #new, .control #edit { display: block; width: 100%; margin-top: 8px; }
+.control #preview-screen .stanza { overflow-wrap: break-word; }
+.control #editor label { display: block; margin-top: 10px; }
+.control #editor input, .control #editor textarea { display: block; width: 100%; }
+.control #editor textarea { padding: 8px 10px; min-height: 260px; }
+.control #editor .hint { font-size: 15px; opacity: 0.75; margin-top: 4px; }
+.control #editor .row { margin-top: 12px; }
+.control #editor .row > * { flex: 1; }
+.control #import-note:not(:empty) { margin-top: 12px; font-weight: 700; }
 .control .reference { margin-top: 8px; }
 .control #settings { margin-top: 12px; }
 .control summary { min-height: 48px; padding: 12px 0; font-weight: 700; cursor: pointer; }
@@ -96,6 +123,10 @@ p { margin: 0; }
 .control #now { font-weight: 700; }
 .control footer .row { max-width: 720px; margin: 0 auto; }
 .control footer button { flex: 1; min-width: 0; min-height: 68px; padding: 6px 0; font-size: 18px; }
+.control #music { max-width: 720px; margin: 6px auto 0; }
+.control #music .row > * { flex: 1; min-width: 0; }
+.control footer #music button { min-height: 48px; }
+.control #music .row select { flex: 1.7; padding: 6px 2px; }
 .control #blank.on { background: #c62828; border-color: #fff; color: #fff; }
 /* the last known state only: faded, dashed and without the red */
 .control.offline #blank, .control.offline #blank.on { background: var(--button); border-style: dashed; opacity: 0.45; }

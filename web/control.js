@@ -140,6 +140,7 @@ function signedIn() {
   // the search text survives a sign-out, so its results come back
   if ($('q').value.trim()) searchSoon(0);
   if (!$('preview').hidden && !ready) openPreview(picked);
+  checkImport();
 }
 
 // ── Search ──
@@ -164,7 +165,7 @@ async function runSearch(q, mine) {
   let note;
   try {
     found = await call('GET', `/api/search?q=${encodeURIComponent(q)}`);
-    note = found.length ? '' : 'No verses found';
+    note = found.length ? '' : 'No verses or hymns found';
   } catch (error) {
     note = error.message;
   }
@@ -174,15 +175,17 @@ async function runSearch(q, mine) {
   setChildren($('results'), ...found.map(resultButton));
 }
 
-function resultButton({ passage, title, preview }) {
+function resultButton(found) {
+  const { hymn, passage, title, preview } = found;
   const button = make('button', '', 'result');
   button.type = 'button';
+  if (hymn) button.append(make('em', 'HYMN', 'mark'));
   button.append(make('b', title), ' ', make('span', preview));
   button.onclick = () => {
     for (const other of $('results').children) other.classList.remove('picked');
     button.classList.add('picked');
     $('q').blur();
-    openPreview(passage);
+    openPreview(hymn ? { hymn } : { passage });
     $('preview').scrollIntoView(true);
   };
   return button;
@@ -223,13 +226,13 @@ function chosen() {
 for (const id of ['translation', 'second']) {
   $(id).onchange = () => {
     save(id, $(id).value);
-    if (!$('preview').hidden) openPreview(picked);
+    if (!$('preview').hidden && picked.passage) openPreview(picked);
   };
 }
 
 // ── Preview and show ──
 
-let picked; // the passage tapped last
+let picked; // the {passage} or {hymn} tapped last
 let ready; // what Show sends: exactly what the preview displays
 let previews = 0;
 let showing = false; // a Show is on its way
@@ -240,27 +243,43 @@ function closePreview() {
   $('preview').hidden = true;
 }
 
-async function openPreview(passage) {
+async function openPreview(wanted) {
   const mine = ++previews;
-  picked = passage;
+  picked = wanted;
   ready = undefined;
   $('preview').hidden = false;
   $('preview-title').textContent = NOT_SENT;
   $('show').disabled = true;
+  $('edit').hidden = true;
   $('preview-note').textContent = 'Loading…';
   setChildren($('preview-screen'));
   try {
-    // the pickers are empty if the list could not be fetched at sign-in
-    if (!$('translation').value) await loadInfo();
-    const translations = chosen();
-    const query = `book=${passage.book}&chapter=${passage.chapter}&start=${passage.start}&end=${passage.end}`
-      + `&translations=${encodeURIComponent(translations.join(','))}`;
+    const { passage, hymn } = wanted;
+    let query = `hymn=${hymn}`;
+    let sends = wanted;
+    if (passage) {
+      // the pickers are empty if the list could not be fetched at sign-in
+      if (!$('translation').value) await loadInfo();
+      const translations = chosen();
+      query = `book=${passage.book}&chapter=${passage.chapter}&start=${passage.start}&end=${passage.end}`
+        + `&translations=${encodeURIComponent(translations.join(','))}`;
+      sends = { passage, translations };
+    }
     const shown = await call('GET', `/api/preview?${query}`);
     if (mine !== previews) return;
-    drawScreen($('preview-screen'), shown);
-    $('preview-note').textContent = shown.pages > 1
-      ? `Too long for one screen: this is 1 of ${shown.pages}. After Show, NEXT moves on.` : '';
-    ready = { passage, translations };
+    let note = '';
+    if (shown.song) {
+      // the whole song, to check it is the right one
+      drawSong($('preview-screen'), shown.song);
+      $('preview-screen').prepend(make('p', shown.title, 'reference'));
+      note = shown.pages > 1 ? `${shown.pages} screens. After Show, NEXT moves on.` : '';
+      $('edit').hidden = false;
+    } else {
+      drawScreen($('preview-screen'), shown);
+      if (shown.pages > 1) note = `Too long for one screen: this is 1 of ${shown.pages}. After Show, NEXT moves on.`;
+    }
+    $('preview-note').textContent = note;
+    ready = sends;
     $('show').disabled = showing;
   } catch (error) {
     if (mine === previews) $('preview-note').textContent = error.message;
@@ -277,6 +296,146 @@ $('show').onclick = async () => {
   $('show').disabled = !ready;
   if (sent && mine === previews) $('preview-title').textContent = 'Sent to the projector';
 };
+
+// ── Song editor ──
+
+let editing; // the stored song in the editor, {id: 0} for a new one
+
+function showEditor(song) {
+  editing = song;
+  const open = Boolean(song);
+  $('editor').hidden = !open;
+  for (const id of ['search', 'new', 'search-note', 'results']) $(id).hidden = open;
+  if (!open) return;
+  closePreview();
+  $('editor-title').textContent = song.id ? 'Edit song' : 'New song';
+  $('delete').hidden = !song.id;
+  for (const field of ['number', 'title', 'author', 'composer', 'lyrics']) {
+    $(`song-${field}`).value = song[field] === undefined || song[field] === null ? '' : song[field];
+  }
+  $('editor').scrollIntoView(true);
+}
+
+$('new').onclick = () => showEditor({ id: 0 });
+$('cancel').onclick = () => {
+  const { id } = editing;
+  showEditor();
+  if (id) openPreview({ hymn: id });
+};
+$('edit').onclick = async () => {
+  try {
+    showEditor(await call('GET', `/api/hymns/${picked.hymn}`));
+  } catch (error) {
+    $('error').textContent = error.message;
+  }
+};
+$('editor').onsubmit = async (event) => {
+  event.preventDefault();
+  const number = $('song-number').value.trim();
+  if (number && !/^\d+$/.test(number)) {
+    $('error').textContent = 'The hymn number must be a number.';
+    return;
+  }
+  const saved = await command($('save'), '/api/hymns', {
+    id: editing.id,
+    number: number ? Number(number) : null,
+    title: $('song-title').value,
+    author: $('song-author').value,
+    composer: $('song-composer').value,
+    lyrics: $('song-lyrics').value,
+  });
+  if (!saved) return;
+  showEditor();
+  searchSoon(0);
+  openPreview({ hymn: saved.id });
+  $('preview').scrollIntoView(true);
+};
+$('delete').onclick = async () => {
+  const warning = editing.imported
+    ? 'It came from HymnSite, so it will come back at the next import.'
+    : 'This cannot be undone.';
+  if (!confirm(`Delete “${editing.title}”? ${warning}`)) return;
+  if (!await command($('delete'), '/api/hymns/delete', { id: editing.id })) return;
+  showEditor();
+  searchSoon(0);
+};
+
+// ── Hymn import ──
+
+const IMPORT_WARNING = 'Importing the hymns takes well over 15 minutes and needs internet. '
+  + 'You can keep using the program or close this page, and you can stop and continue later. '
+  + 'Hymns you have deleted come back. Start now?';
+let importTimer;
+
+async function checkImport() {
+  clearTimeout(importTimer);
+  if ($('app').hidden) return;
+  let running = true;
+  try {
+    const now = await call('GET', '/api/import');
+    running = now.running;
+    const doing = `${now.message}${now.total ? `: ${now.tried} of ${now.total}` : ''}`;
+    $('import-state').textContent = running ? doing : `${now.hymns} hymns stored. ${now.message}`;
+    $('import-note').textContent = running ? `Hymn import. ${doing}` : '';
+    $('import').disabled = running;
+    $('import-stop').disabled = !running;
+  } catch (error) {
+    $('import-note').textContent = error.message;
+  }
+  clearTimeout(importTimer);
+  if (running) importTimer = setTimeout(checkImport, 2000);
+}
+
+$('import').onclick = async () => {
+  if (!confirm(IMPORT_WARNING)) return;
+  await command($('import'), '/api/import', { run: true });
+  checkImport();
+};
+$('import-stop').onclick = async () => {
+  await command($('import-stop'), '/api/import', { run: false });
+  checkImport();
+};
+
+// ── Music ──
+
+let onNow; // the screen last received
+let versesFor; // the hymn the verses picker was set for
+let sounds = true; // the sound bank is on the church computer
+
+fillSelect($('verses'), Array.from({ length: 12 }, (_, i) => [String(i + 1), i ? `${i + 1} verses` : '1 verse']), '1');
+$('instrument').value = load('instrument') === 'organ' ? 'organ' : 'piano';
+$('instrument').onchange = () => save('instrument', $('instrument').value);
+
+function drawMusic() {
+  const song = onNow && onNow.song;
+  const { music } = onNow || {};
+  $('music').hidden = !(song && song.has_music);
+  if ($('music').hidden) return;
+  const version = `${song.id} ${song.stanzas}`;
+  if (versesFor !== version) {
+    versesFor = version;
+    $('verses').value = String(music ? music.verses : Math.min(12, Math.max(1, song.stanzas)));
+  }
+  let text = sounds ? '' : 'The first Play downloads the sounds (32 MB), which needs internet.';
+  if (music) {
+    text = {
+      preparing: 'Preparing the music…',
+      starting: 'Waiting for the projector to play…',
+      playing: `♪ Music is playing: ${music.verses} × ${music.instrument}`,
+      stopped: music.note || 'Music stopped.',
+    }[music.state];
+    if (music.state === 'starting' || music.state === 'playing') sounds = true;
+  }
+  $('music-state').textContent = text;
+  $('music-state').className = music && music.note ? 'error' : '';
+}
+
+$('play').onclick = () => command($('play'), '/api/music', {
+  hymn: onNow.song.id,
+  verses: Number($('verses').value),
+  instrument: $('instrument').value,
+});
+$('stop').onclick = () => command($('stop'), '/api/music/stop');
 
 // ── Back, blank, next ──
 
@@ -297,6 +456,8 @@ document.addEventListener('keydown', (event) => {
 // ── On screen ──
 
 onScreen((shown) => {
+  onNow = shown;
+  drawMusic();
   const where = shown.pages > 1 ? ` (${shown.page + 1} of ${shown.pages})` : '';
   const title = shown.title ? shown.title + where : '';
   document.body.classList.toggle('blanked', shown.blank);
@@ -304,11 +465,12 @@ onScreen((shown) => {
   $('blank').classList.toggle('on', shown.blank);
   if (shown.blank) {
     $('now').textContent = title ? `PROJECTOR IS BLANK. Hidden: ${title}` : 'PROJECTOR IS BLANK';
-    $('live-note').textContent = title ? 'The projector is blank. These verses are hidden.' : 'The projector is blank.';
+    $('live-note').textContent = title ? `The projector is blank. These ${shown.kind === 'hymn' ? 'words' : 'verses'} are hidden.` : 'The projector is blank.';
   } else {
     $('now').textContent = title ? `On screen: ${title}` : 'Nothing on the projector';
     const screens = shown.pages > 1 ? `Screen ${shown.page + 1} of ${shown.pages}` : '';
-    $('live-note').textContent = title ? screens : 'Nothing on the projector yet.';
+    const words = [shown.note, screens].filter(Boolean).join(' · ');
+    $('live-note').textContent = title ? words : 'Nothing on the projector yet.';
   }
   drawScreen($('live'), shown);
 }, (connected) => {
@@ -330,6 +492,8 @@ function drawInfo(info) {
   const usual = monitors.find((m) => !m.primary) || monitors[0];
   const saved = monitors.some((m) => m.name === info.monitor) ? info.monitor : usual && usual.name;
   fillSelect($('monitor'), monitors.map((m) => [m.name, `${m.name} (${m.width}×${m.height})`]), saved);
+  sounds = info.sounds;
+  drawMusic();
   $('follow-url').textContent = info.follow_url;
   $('qr').src = '/qr.svg';
 }
@@ -339,7 +503,9 @@ async function loadInfo() {
 }
 
 $('settings').addEventListener('toggle', () => {
-  if ($('settings').open) loadInfo().catch((error) => { $('error').textContent = error.message; });
+  if (!$('settings').open) return;
+  loadInfo().catch((error) => { $('error').textContent = error.message; });
+  checkImport();
 });
 
 async function setProjector(control, wanted) {

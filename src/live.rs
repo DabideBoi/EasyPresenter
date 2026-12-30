@@ -1,15 +1,21 @@
 //! What is on the projector: the one record phones change and every page follows.
 
 use crate::Result;
+use crate::hymns::{self, Hymn, Section};
 use crate::library::{Library, Verse};
+use crate::music::Instrument;
 use crate::reference::Passage;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 
 const PAGE_CHARS: usize = 320;
 const SETTING: &str = "live";
+/// A longer section of a hymn takes two screens.
+const SCREEN_LINES: usize = 8;
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
 #[serde(tag = "kind", rename_all = "lowercase")]
@@ -19,6 +25,9 @@ pub enum Item {
     Passage {
         passage: Passage,
         translations: Vec<String>,
+    },
+    Hymn {
+        id: i64,
     },
 }
 
@@ -43,6 +52,70 @@ pub struct Screen {
     pub page: usize,
     pub pages: usize,
     pub columns: Vec<Column>,
+    /// A hymn's words on this screen.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<String>,
+    /// "stanza 2 of 4" or "refrain".
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub song: Option<Song>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub music: Option<Music>,
+}
+
+/// The whole of the hymn on screen, for the musicians.
+#[derive(Serialize, Clone, Debug)]
+pub struct Song {
+    pub id: i64,
+    pub title: String,
+    pub stanzas: u32,
+    pub has_music: bool,
+    pub has_score: bool,
+    pub sections: Vec<Section>,
+    /// The one on screen.
+    pub section: usize,
+}
+
+#[derive(Serialize, Clone, Copy, Debug, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    /// Being rendered.
+    Preparing,
+    /// The projector has been told to play it.
+    Starting,
+    /// The projector says it is sounding.
+    Playing,
+    Stopped,
+}
+
+/// The accompaniment of the hymn on screen. Never saved: nothing starts by itself.
+#[derive(Serialize, Clone, Debug)]
+pub struct Music {
+    pub hymn: i64,
+    pub verses: u32,
+    pub instrument: Instrument,
+    /// New for every Play.
+    pub serial: u64,
+    pub state: State,
+    /// Why it stopped, when that was not asked for.
+    pub note: String,
+    #[serde(skip)]
+    file: PathBuf,
+    #[serde(skip)]
+    heard: Instant,
+}
+
+/// What the projector page says about the music.
+#[derive(Deserialize, Clone, Copy, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum Report {
+    Playing,
+    Ended,
+    /// The browser would not play it.
+    Refused,
+    /// The page was opened again during the music.
+    Reloaded,
 }
 
 /// The screen for `live`; a page past the end shows the last one.
@@ -55,7 +128,16 @@ pub fn render(lib: &Library, live: &Live) -> Result<Screen> {
             page: 0,
             pages: 1,
             columns: Vec::new(),
+            lines: Vec::new(),
+            note: String::new(),
+            song: None,
+            music: None,
         }),
+        Item::Hymn { id } => {
+            let hymn = lib.with(|db| hymns::get(db, *id))?;
+            let hymn = hymn.ok_or("that hymn no longer exists")?;
+            render_hymn(&hymn, live.page, live.blank)
+        }
         Item::Passage {
             passage,
             translations,
@@ -121,6 +203,84 @@ fn render_passage(
         page,
         pages: starts.len(),
         columns,
+        lines: Vec::new(),
+        note: String::new(),
+        song: None,
+        music: None,
+    })
+}
+
+/// A hymn's title with its number.
+pub fn hymn_title(hymn: &Hymn) -> String {
+    match hymn.number {
+        Some(n) => format!("Hymn {n} · {}", hymn.title),
+        None => hymn.title.clone(),
+    }
+}
+
+/// Cut in half until every part fits a screen.
+fn screens(section: usize, from: usize, to: usize, out: &mut Vec<(usize, usize, usize)>) {
+    if to - from <= SCREEN_LINES {
+        out.push((section, from, to));
+        return;
+    }
+    let half = from + (to - from).div_ceil(2);
+    screens(section, from, half, out);
+    screens(section, half, to, out);
+}
+
+fn render_hymn(hymn: &Hymn, page: usize, blank: bool) -> Result<Screen> {
+    let mut sections = hymns::sections(&hymn.lyrics);
+    // a label with no words would be a black screen in the middle of singing
+    sections.retain(|s| !s.lines.is_empty());
+    let mut pages = Vec::new();
+    // each section's stanza number; 0 for the refrain
+    let mut numbers = Vec::new();
+    let (mut stanzas, mut last) = (0, "");
+    for (i, section) in sections.iter().enumerate() {
+        screens(i, 0, section.lines.len(), &mut pages);
+        if section.label == "Refrain" {
+            numbers.push(0);
+            continue;
+        }
+        // a stanza cut by its refrain keeps one number
+        if section.label.is_empty() || section.label != last {
+            stanzas += 1;
+        }
+        last = &section.label;
+        numbers.push(stanzas);
+    }
+    if pages.is_empty() {
+        return Err("that song has no words".into());
+    }
+    let page = page.min(pages.len() - 1);
+    let (section, from, to) = pages[page];
+    let note = match numbers[section] {
+        0 => "refrain".to_string(),
+        n => format!("stanza {n} of {stanzas}"),
+    };
+    Ok(Screen {
+        kind: "hymn".into(),
+        title: hymn_title(hymn),
+        blank,
+        page,
+        pages: pages.len(),
+        columns: Vec::new(),
+        lines: sections[section].lines[from..to]
+            .iter()
+            .map(|l| l.text.clone())
+            .collect(),
+        note,
+        song: Some(Song {
+            id: hymn.id,
+            title: hymn_title(hymn),
+            stanzas,
+            has_music: hymn.has_music,
+            has_score: hymn.has_score,
+            sections,
+            section,
+        }),
+        music: None,
     })
 }
 
@@ -132,9 +292,15 @@ pub enum Command {
     Blank,
 }
 
+struct Inner {
+    live: Live,
+    music: Option<Music>,
+    serial: u64,
+}
+
 pub struct Hub {
     lib: Arc<Library>,
-    live: Mutex<Live>,
+    live: Mutex<Inner>,
     screen: watch::Sender<Screen>,
 }
 
@@ -151,18 +317,30 @@ impl Hub {
         };
         // the library may have shrunk since the save
         live.page = screen.page;
+        // from the clock, so a projector page open across a restart sees new numbers
+        let serial = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
         Ok(Hub {
             lib,
-            live: Mutex::new(live),
+            live: Mutex::new(Inner {
+                live,
+                music: None,
+                serial,
+            }),
             screen: watch::Sender::new(screen),
         })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.live.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// On error nothing changes. A failed save is not an error: the screen still changes.
     pub fn apply(&self, command: Command) -> Result<Screen> {
         // held until the screen is sent, so two phones cannot interleave
-        let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut next = live.clone();
+        let mut inner = self.lock();
+        let mut next = inner.live.clone();
         match command {
             Command::Show(item) => {
                 next = Live {
@@ -174,16 +352,165 @@ impl Hub {
             Command::Back => next.page = next.page.saturating_sub(1),
             Command::Blank => next.blank = !next.blank,
         }
-        let screen = render(&self.lib, &next)?;
+        let mut screen = render(&self.lib, &next)?;
         next.page = screen.page;
-        *live = next;
+        if next.item != inner.live.item {
+            inner.music = None;
+        }
+        inner.live = next;
+        screen.music = inner.music.clone();
         // never waits for listeners: each one reads only the latest screen
         self.screen.send_replace(screen.clone());
         // after the send, so a locked database does not hold up this change
-        if let Err(e) = self.save(&live) {
+        if let Err(e) = self.save(&inner.live) {
             eprintln!("could not save the screen: {e}");
         }
         Ok(screen)
+    }
+
+    /// Draws the screen again after a hymn was edited or deleted.
+    pub fn refresh(&self) {
+        let mut inner = self.lock();
+        let mut screen = match render(&self.lib, &inner.live) {
+            Ok(screen) => screen,
+            Err(_) => {
+                inner.live = Live {
+                    blank: inner.live.blank,
+                    ..Live::default()
+                };
+                inner.music = None;
+                if let Err(e) = self.save(&inner.live) {
+                    eprintln!("could not save the screen: {e}");
+                }
+                match render(&self.lib, &inner.live) {
+                    Ok(screen) => screen,
+                    Err(e) => return eprintln!("could not draw the screen: {e}"),
+                }
+            }
+        };
+        inner.live.page = screen.page;
+        screen.music = inner.music.clone();
+        self.screen.send_replace(screen);
+    }
+
+    fn send_music(&self, inner: &Inner) {
+        self.screen
+            .send_modify(|screen| screen.music = inner.music.clone());
+    }
+
+    /// A Play was asked for. Returns its number, for [`Hub::ready`].
+    pub fn prepare(&self, hymn: i64, verses: u32, instrument: Instrument) -> Result<u64> {
+        let mut inner = self.lock();
+        if inner.live.item != (Item::Hymn { id: hymn }) {
+            return Err("show the hymn before playing its music".into());
+        }
+        inner.serial += 1;
+        let serial = inner.serial;
+        inner.music = Some(Music {
+            hymn,
+            verses,
+            instrument,
+            serial,
+            state: State::Preparing,
+            note: String::new(),
+            file: PathBuf::new(),
+            heard: Instant::now(),
+        });
+        self.send_music(&inner);
+        Ok(serial)
+    }
+
+    /// Changes the music numbered `serial`, if it is still wanted.
+    fn music(&self, serial: u64, change: impl FnOnce(&mut Music)) {
+        let mut inner = self.lock();
+        let Some(music) = &mut inner.music else {
+            return;
+        };
+        if music.serial != serial || music.state == State::Stopped {
+            return;
+        }
+        let before = (music.state, music.note.clone());
+        music.heard = Instant::now();
+        change(music);
+        if (music.state, &music.note) != (before.0, &before.1) {
+            self.send_music(&inner);
+        }
+    }
+
+    /// Whether the music numbered `serial` is still waited for.
+    pub fn wanted(&self, serial: u64) -> bool {
+        let inner = self.lock();
+        let music = inner.music.as_ref();
+        music.is_some_and(|m| m.serial == serial && m.state != State::Stopped)
+    }
+
+    /// The rendered file, or the sentence that says why there is none.
+    pub fn ready(&self, serial: u64, file: std::result::Result<PathBuf, String>) {
+        self.music(serial, |music| match file {
+            Ok(file) => (music.state, music.file) = (State::Starting, file),
+            Err(why) => (music.state, music.note) = (State::Stopped, why),
+        });
+    }
+
+    pub fn stop(&self) {
+        let mut inner = self.lock();
+        if let Some(music) = &mut inner.music {
+            music.state = State::Stopped;
+            music.note.clear();
+            self.send_music(&inner);
+        }
+    }
+
+    pub fn report(&self, serial: u64, report: Report) {
+        self.music(serial, |music| {
+            if music.state == State::Preparing {
+                return;
+            }
+            let (state, note) = match report {
+                Report::Playing => (State::Playing, ""),
+                Report::Ended => (State::Stopped, ""),
+                Report::Refused => (
+                    State::Stopped,
+                    "The projector's browser would not play. Click the projector screen \
+                     once, then press Play again.",
+                ),
+                Report::Reloaded => (
+                    State::Stopped,
+                    "The music stopped because the projector page was opened again.",
+                ),
+            };
+            music.state = state;
+            music.note = note.into();
+        });
+    }
+
+    /// Stops music the projector has been silent about for `limit`. False once there is
+    /// nothing left to watch.
+    pub fn watch(&self, serial: u64, limit: Duration) -> bool {
+        let mut inner = self.lock();
+        let Some(music) = &mut inner.music else {
+            return false;
+        };
+        if music.serial != serial || music.state == State::Stopped {
+            return false;
+        }
+        if music.state == State::Preparing || music.heard.elapsed() < limit {
+            return true;
+        }
+        music.state = State::Stopped;
+        music.note = "Nothing is being heard from the projector. Is it open?".into();
+        self.send_music(&inner);
+        false
+    }
+
+    /// The file the projector may fetch: only that of the music asked for now.
+    pub fn music_file(&self, hymn: i64, verses: u32, instrument: Instrument) -> Option<PathBuf> {
+        let inner = self.lock();
+        let music = inner.music.as_ref()?;
+        let wanted = (hymn, verses, instrument);
+        (matches!(music.state, State::Starting | State::Playing)
+            && (music.hymn, music.verses, music.instrument) == wanted)
+            .then(|| music.file.clone())
     }
 
     fn save(&self, live: &Live) -> Result<()> {
@@ -205,6 +532,7 @@ impl Hub {
 mod tests {
     use super::*;
     use crate::import::import_bible;
+    use std::time::Duration;
 
     /// John 3 with verses of the given lengths; a length of 0 leaves that verse out.
     fn bible(lib: &Library, translation: &str, lengths: &[usize]) {
@@ -445,5 +773,173 @@ mod tests {
             );
             assert!(screen.columns.is_empty());
         }
+    }
+
+    fn song(lib: &Library, title: &str, lyrics: &str) -> i64 {
+        let hymn = crate::hymns::Hymn {
+            number: Some(7),
+            title: title.into(),
+            lyrics: lyrics.into(),
+            ..Default::default()
+        };
+        lib.with(|db| crate::hymns::save(db, &hymn)).unwrap()
+    }
+
+    fn lines(n: usize) -> String {
+        (1..=n).map(|i| format!("[G]line {i}\n")).collect()
+    }
+
+    fn hymn_hub(lyrics: &str) -> (tempfile::TempDir, Arc<Library>, Hub, i64) {
+        let (dir, lib) = library(&[10]);
+        let id = song(&lib, "Joyful", lyrics);
+        let hub = Hub::load(lib.clone()).unwrap();
+        hub.apply(Command::Show(Item::Hymn { id })).unwrap();
+        (dir, lib, hub, id)
+    }
+
+    const REFRAINED: &str = "1. one\n\nRefrain:\nsing\n\n2. two";
+
+    #[test]
+    fn hymn_pages_are_its_sections() {
+        let (_dir, _lib, hub, id) = hymn_hub(REFRAINED);
+        let mut screen = hub.current();
+        for (note, line, section) in [
+            ("stanza 1 of 2", "one", 0),
+            ("refrain", "sing", 1),
+            ("stanza 2 of 2", "two", 2),
+            ("refrain", "sing", 3),
+        ] {
+            assert_eq!(screen.kind, "hymn");
+            assert_eq!(screen.title, "Hymn 7 · Joyful");
+            assert_eq!((screen.note.as_str(), screen.pages), (note, 4));
+            assert_eq!(screen.lines, [line]);
+            let song = screen.song.as_ref().unwrap();
+            assert_eq!((song.id, song.section, song.stanzas), (id, section, 2));
+            assert_eq!(song.sections.len(), 4);
+            screen = hub.apply(Command::Next).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_section_over_eight_lines_is_split_in_half() {
+        let (_dir, _lib, hub, _) = hymn_hub(&format!("1. {}\n\n2. {}", lines(8), lines(9)));
+        let mut screen = hub.current();
+        assert_eq!((screen.pages, screen.lines.len()), (3, 8));
+        assert_eq!(screen.lines[0], "line 1", "chords are not on the projector");
+        for count in [5, 4] {
+            screen = hub.apply(Command::Next).unwrap();
+            assert_eq!(screen.lines.len(), count);
+            assert_eq!(screen.note, "stanza 2 of 2");
+            assert_eq!(screen.song.as_ref().unwrap().section, 1);
+        }
+        let (_dir, _lib, hub, _) = hymn_hub(&lines(40));
+        assert!(hub.current().pages >= 5);
+        assert!(hub.current().lines.len() <= 8);
+    }
+
+    #[test]
+    fn a_section_without_words_takes_no_screen() {
+        let (_dir, lib, hub, _) = hymn_hub("1. one\n\nRefrain:\n\n2. two");
+        let mut screen = hub.current();
+        for (note, line) in [("stanza 1 of 2", "one"), ("stanza 2 of 2", "two")] {
+            assert_eq!((screen.note.as_str(), screen.pages), (note, 2));
+            assert_eq!(screen.lines, [line]);
+            screen = hub.apply(Command::Next).unwrap();
+        }
+        // the words after a blank line are not lost
+        let id = song(&lib, "Apart", "Refrain:\n\nsing");
+        let screen = hub.apply(Command::Show(Item::Hymn { id })).unwrap();
+        assert_eq!((screen.pages, screen.lines), (1, vec!["sing".to_string()]));
+        // and a song of labels only is refused, leaving what was on screen
+        let id = song(&lib, "Nothing", "Refrain:");
+        let error = hub.apply(Command::Show(Item::Hymn { id })).unwrap_err();
+        assert!(error.to_string().contains("no words"), "{error}");
+        assert_eq!(hub.current().title, "Hymn 7 · Apart");
+    }
+
+    #[test]
+    fn a_passage_screen_has_no_hymn_fields() {
+        let (_dir, _lib, hub) = two_pages();
+        let text = json(&hub.current());
+        for key in ["\"lines\"", "\"note\"", "\"song\"", "\"music\""] {
+            assert!(!text.contains(key), "{key} in {text}");
+        }
+    }
+
+    #[test]
+    fn music_stops_for_another_item_only() {
+        let (_dir, _lib, hub, id) = hymn_hub(REFRAINED);
+        let serial = hub.prepare(id, 2, Instrument::Organ).unwrap();
+        let state = || hub.current().music.unwrap().state;
+        assert_eq!(state(), State::Preparing);
+        assert!(hub.music_file(id, 2, Instrument::Organ).is_none());
+        hub.ready(serial, Ok("a.wav".into()));
+        assert_eq!(state(), State::Starting);
+        assert!(hub.music_file(id, 2, Instrument::Organ).is_some());
+        assert!(hub.music_file(id, 3, Instrument::Organ).is_none());
+        assert!(hub.music_file(id, 2, Instrument::Piano).is_none());
+        hub.report(serial, Report::Playing);
+        assert_eq!(state(), State::Playing);
+        for command in [Command::Next, Command::Back, Command::Blank] {
+            hub.apply(command).unwrap();
+            assert_eq!(state(), State::Playing);
+        }
+        hub.apply(Command::Show(Item::Hymn { id })).unwrap();
+        assert_eq!(state(), State::Playing, "the same hymn again");
+        let screen = hub.apply(show(1, 1, &["KJV"])).unwrap();
+        assert!(screen.music.is_none());
+        assert!(hub.music_file(id, 2, Instrument::Organ).is_none());
+        // a render that finishes late must not start anything
+        hub.ready(serial, Ok("a.wav".into()));
+        assert!(hub.current().music.is_none());
+        assert!(
+            hub.prepare(id, 2, Instrument::Organ).is_err(),
+            "not on screen"
+        );
+    }
+
+    #[test]
+    fn music_that_is_not_heard_from_is_stopped() {
+        let (_dir, _lib, hub, id) = hymn_hub(REFRAINED);
+        let serial = hub.prepare(id, 1, Instrument::Piano).unwrap();
+        hub.ready(serial, Ok("a.wav".into()));
+        assert!(hub.watch(serial, Duration::from_secs(60)));
+        hub.report(serial + 1, Report::Playing);
+        assert_eq!(hub.current().music.unwrap().state, State::Starting);
+        assert!(!hub.watch(serial, Duration::ZERO));
+        let music = hub.current().music.unwrap();
+        assert_eq!(music.state, State::Stopped);
+        assert!(music.note.contains("projector"), "{}", music.note);
+        // and a late report does not bring it back
+        hub.report(serial, Report::Playing);
+        assert_eq!(hub.current().music.unwrap().state, State::Stopped);
+    }
+
+    #[test]
+    fn restart_restores_the_hymn_but_no_music_and_edits_refresh() {
+        let (_dir, lib, hub, id) = hymn_hub(REFRAINED);
+        let serial = hub.prepare(id, 1, Instrument::Piano).unwrap();
+        hub.ready(serial, Ok("a.wav".into()));
+        hub.apply(Command::Next).unwrap();
+        assert!(!lib.setting("live").unwrap().unwrap().contains("music"));
+        let again = Hub::load(lib.clone()).unwrap().current();
+        assert_eq!((again.kind.as_str(), again.page), ("hymn", 1));
+        assert!(again.music.is_none());
+
+        song(&lib, "Other", "1. x");
+        lib.with(|db| {
+            let mut hymn = crate::hymns::get(db, id)?.unwrap();
+            hymn.title = "Renamed".into();
+            crate::hymns::save(db, &hymn)
+        })
+        .unwrap();
+        hub.refresh();
+        assert_eq!(hub.current().title, "Hymn 7 · Renamed");
+        assert!(hub.current().music.is_some());
+        lib.with(|db| crate::hymns::delete(db, id)).unwrap();
+        hub.refresh();
+        assert_eq!(hub.current().kind, "empty");
+        assert!(hub.current().music.is_none());
+        assert_eq!(Hub::load(lib).unwrap().current().kind, "empty");
     }
 }
