@@ -1,0 +1,197 @@
+# EasyPresenter design
+
+Status: draft, waiting for approval
+Date: 2026-12-30
+
+Items marked **(call)** were chosen by the designer, not stated by the church. They can be changed.
+
+## Why
+
+The church currently juggles several applications during a service. EasyPresenter is one program that runs hymns, Bible passages, Canva slides and YouTube videos from one control page, on the computer or a phone. Members who cannot read the main screen follow along on their own device.
+
+## Goals
+
+- One control page for everything shown in a service.
+- Hymns, Bible, search and word definitions work with no internet. Only Canva and YouTube are online features.
+- Control the whole service from a phone on the church network.
+- Readable follow-along view for the elderly, and a view for musicians.
+- Typing a loose phrase finds the verse: "God loves the world" shows John 3:16.
+- Hymn accompaniment from MIDI when no musicians are available.
+
+## Non-goals
+
+- Selling or distributing the program, user accounts, cloud sync.
+- Editing Canva designs, or running Canva or YouTube offline.
+- Slide design tools, themes beyond text size and background colour, recording or streaming.
+- MIDI tempo or key changes.
+- hymnal.net and hymnary.org (they refuse automated tools) and HymnCharts (signup required, copyrighted arrangements).
+
+## What would make it a failure
+
+- The congregation sees a desktop, an error or the wrong text during a service.
+- Losing Wi-Fi internet stops hymns or saved verses from showing.
+- An elderly member needs instructions beyond "scan this code".
+- A member on the church Wi-Fi can change the screen without the PIN.
+
+## Constraints
+
+- Written in Rust.
+- First target is Linux (Debian 13, Hyprland, Chromium 143). The church computer's system is not confirmed. Nothing in the server may depend on Hyprland; only window placement may.
+- **Copyrighted translations** (AMP, ESV, NASB, LSB, MBBTAG): Bible Gateway's terms forbid downloading or archiving, and allow quoting up to 250 verses, never a complete book. The app enforces this limit (see Bible).
+- Bible Gateway's crawl rules ask for 15 seconds between automated requests.
+
+## Approaches considered
+
+**Application shape**
+
+1. **Rust server plus web pages, with Chromium as the projector (picked).** One set of pages serves the computer, phones and projector. Canva and YouTube run in a full browser.
+2. Desktop app with an embedded web view (Tauri). One window to install, but on Linux it uses WebKit, where Canva login and video are the likeliest to fail, and phones still need the web pages.
+3. Native Rust interface. Needs a separate browser for Canva and a second interface for phones.
+
+**Copyrighted translations offline**
+
+1. **Save passages as they are used (picked by the church).** Works within the 250-verse limit. An unplanned verse needs internet.
+2. Leave them out until publishers give permission.
+
+## Parts
+
+One Rust program, one SQLite file, and a handful of plain HTML/CSS/JS pages built into the program with no front-end build step.
+
+| Part | Does | Depends on |
+|---|---|---|
+| Library | Stores and searches Bibles, words, hymns, service plans | SQLite with FTS5 |
+| Importers | Fill the library from outside sources | Library, internet once |
+| Live state | The one record of what is on screen; tells every page when it changes | none |
+| Web server | Pages, commands, PIN | Library, live state |
+| Browser control | Starts Chromium, switches tabs, sends keys | Chromium |
+
+### Live state
+
+One item is live at a time: blank, hymn (stanza n), passage (page n), Canva or YouTube. Commands arrive as HTTP POSTs, and changes go out over Server-Sent Events. A page that reconnects gets the full current state, so a dropped connection recovers without operator action. The state is saved, so restarting the program restores the last screen.
+
+### Pages
+
+**Control** (`/control`, PIN required) works at phone and desktop size:
+
+```
++--------------------------------------+
+| Search: God loves the world       [x]|
+|  John 3:16   For God so loved the... |
+|  1 John 2:15 Love not the world...   |
++--------------------------------------+
+| SERVICE           | NEXT             |
+| > Hymn 7 Joyful   | 2. All Thy works |
+|   John 3:16-18    |    with joy ...  |
+|   Canva: Sermon   |                  |
+|   YouTube: Video  | ON SCREEN        |
+|   + add           | 1. Joyful, joyful|
++--------------------------------------+
+|  [ BACK ]   [ BLANK ]   [  NEXT  ]   |
+|  Music: [play] [stop]  verses: 3     |
++--------------------------------------+
+```
+
+- One search box covers references ("John 3:16-18", "Jn 3 16"), phrases, hymn numbers and hymn titles.
+- Tapping a result previews it. A second tap on **Show** puts it live. Nothing goes live from search alone.
+- A translation picker holds the seven translations. Up to two can be shown together. **(call)**
+- Tapping a verse opens its Greek or Hebrew words with definitions. A definition can also be put on screen.
+- Keyboard: arrows for back/next, B for blank.
+
+**Projector** (`/projector`) is full screen, with text sized to fit. Long passages split into pages between verses. Every passage shows its reference and translation initials; the publishers require the initials.
+
+**Follow-along** (`/`, no PIN) shows the live text with large A-/A+ buttons and a dark/light switch, remembered on that device. During Canva it shows a still picture of the current slide, refreshed on each slide change. **(call)** During YouTube it says "Watch the main screen". The control page shows a QR code for this address.
+
+**Musicians** (`/musicians`, no PIN) shows the whole hymn with the current stanza marked, chords when the song has them, and the HymnSite PDF score when there is one.
+
+Known limit: browsers only let a page keep a phone awake over a secure connection, which a local address does not have. Members may need to lengthen their own screen timeout.
+
+### Bible
+
+**Fully stored, public domain:** KJV and Ang Dating Biblia (1905, ADB1905), from the `scrollmapper/bible_databases` repository. Its database files repeat verses, so import exactly one row per book, chapter and verse. Expect 31,102 verses in each.
+
+**Saved when used:** AMP, ESV, NASB, LSB, MBBTAG, from Bible Gateway passage pages.
+
+- Showing a passage while online fetches only the verses requested, and saves them.
+- Adding a passage to a service plan saves it ahead of time, in the background, 15 seconds apart. The plan marks each item "ready offline" or "needs internet".
+- At most 250 verses are stored per translation. When full, the least recently used verses that are not in an upcoming plan are removed. If a plan alone needs more than 250, the extra passages stay marked "needs internet".
+- A complete book is never stored. For very short books the verse that would complete it is shown but not saved.
+- Offline and not saved: the control page says so and offers KJV or ADB1905. It never switches translation silently.
+- **Permitted full copies:** a file import accepts a full translation the church has the publisher's permission to store. Importing asks for a note of that permission, and the 250-verse limit then no longer applies to that translation. Format: a JSON list of `{book, chapter, verse, text}`. **(call)**
+
+Permission contacts found: Lockman Foundation for NASB, AMP and LSB; Crossway for ESV; Philippine Bible Society for MBBTAG.
+
+Parsing notes from tested pages: each translation is in a `version-CODE` block; verses are spans with a class such as `John-3-16`; headings, footnotes, cross-references and verse numbers must be removed. A verse can span several elements (poetry), so join them. If a requested verse is missing after parsing, report an error and save nothing.
+
+**Greek and Hebrew:** STEPBible data (CC BY 4.0, credited on an About page). The tagged Greek New Testament (TAGNT) and Hebrew Old Testament (TAHOT) give the words of each verse, and the TBESG and TBESH lexicons give definitions. This replaces copying Bible Hub.
+
+### Search
+
+Search text is KJV and ADB1905, which are always complete. Results open in the selected translation. Three signals are added together:
+
+1. Full-text match on verse words (FTS5, porter stemming), with a bonus for the exact phrase and a short modern-to-KJV word list (armor/armour, love/charity).
+2. How well the phrase matches an OpenBible.info topic (CC BY), times that topic's votes for the verse.
+3. The verse's overall popularity across topics.
+
+A throwaway test of this formula put the expected verse in the top 10 for 20 of 22 phrases, first for 14, within about 15 ms each. John 3:16 came second for "God loves the world". The two misses were nicknames that do not occur in the text ("golden rule", "the great commission"), so add a small nickname table.
+
+Topics are English only, so Tagalog phrases rely on the full-text signal. Tagalog ranking was not tested.
+
+### Hymns
+
+- **Source:** the Baptist Hymnal section of HymnSite: 333 hymns with plain-text lyrics, plus title, author, composer, tune and meter from each hymn page. HymnSite says its text and MIDI files were prepared from public-domain sources and may be downloaded.
+- 172 hymns have a PDF score. MIDI is linked from the hymn page; not every hymn has it (2 of 4 sampled pages did).
+- One-time import, one request every 3 seconds, resumable: a restart skips what is already stored.
+- Lyrics parse into numbered stanzas and a refrain. A `(Refrain)` marker expands to the refrain on screen.
+- **Other songs:** paste or edit on the control page, including Tagalog hymns, for which no free collection was found. Chords use ChordPro brackets, such as `[G]Amazing [C]grace`.
+
+**Accompaniment:** the program turns MIDI into audio with a Rust synthesizer (`rustysynth`) and a General MIDI sound bank, and the projector page plays it, so sound comes from the church computer. The operator sets the number of verses, starting at the hymn's stanza count, and the tune repeats that many times. Lyrics still advance by hand. **(call)** Hymns without MIDI show no music buttons. In the hymn tested, the file is one verse (32 seconds) and HymnSite's instrument versions have identical notes, so import only the default file and let the operator choose piano or organ. **(call)**
+
+### Canva and YouTube
+
+One dedicated Chromium window runs full screen on the projector with its own profile, which keeps the Canva login. It has two tabs: the projector page, and the Canva or YouTube tab. Switching tabs keeps full screen and avoids a second window.
+
+- **Setup:** the operator signs in to Canva once, in that window, using a "Sign in to Canva" button.
+- **Canva:** opens a design's view link. Next and back send the right and left arrow keys. Past the last slide Canva shows a "Thanks for viewing!" overlay; read the slide counter and stop at the last slide.
+- **YouTube:** a local page holds YouTube's embedded player, because opening an embed address directly fails with error 153. The control page offers play, pause and seek. Videos whose owner forbids embedding open as the normal watch page.
+- **Leaving:** pause any video before switching away, because background tabs keep playing. Load the new item before switching to it, so the congregation never sees it loading.
+- **No internet:** the control page says so and the projector stays on the current item.
+- **Only** `https` links to Canva and YouTube are accepted.
+
+Launch with `--kiosk --class=ep-proj --autoplay-policy=no-user-gesture-required --remote-debugging-port=0` and the dedicated `--user-data-dir`. Hyprland window rules matching `ep-proj` choose the monitor. Other desktops use `--ozone-platform=x11 --window-position`. The program prevents screen sleep while running.
+
+If Chromium closes, the program restarts it and restores the live item.
+
+## Safety
+
+- Every command and the control page need the PIN, chosen on first run. Five wrong tries from one device cause a one-minute wait. The follow-along and musicians pages can only read.
+- Song text, pasted text and fetched pages are treated as plain text and never inserted as HTML.
+- The browser-control port listens only on the computer itself. Any program running on that computer could still drive the signed-in browser, which is acceptable for a dedicated church computer.
+- The database is backed up to a dated file before each import and at most once a day; the last seven are kept. **(call)**
+
+## Testing
+
+Automated:
+
+- Reference parsing, including abbreviations, ranges and Tagalog book names.
+- Search: the 22 tested phrases as a regression list, with "God loves the world" required to be first and at least 20 in the top 10.
+- Verse counts after import; the 250-verse limit, removal order and complete-book rule.
+- Bible Gateway and HymnSite parsers against small saved samples, using public-domain text where possible.
+- Commands without a PIN are refused; read-only pages cannot change state.
+- A full service with the network off: hymn, saved verse, unsaved verse, blank.
+
+By hand, on the church's equipment: second-monitor placement, flashes when switching tabs, sound, a real Canva login and private design, animations and videos inside slides, several phones at once.
+
+## Build order
+
+Each stage is usable on its own.
+
+1. **Bible and projector:** library, KJV and ADB1905, search, control page, projector page.
+2. **Phones:** PIN, follow-along, QR code.
+3. **Canva and YouTube:** moved ahead of hymns because it carries the most risk. **(call)**
+4. **Hymns:** import, song editor, musicians page, accompaniment.
+5. **Service plans and saved translations:** the plan, saving ahead, the 250-verse limit, permitted-copy import.
+6. **Greek and Hebrew.**
+
+## Left to the builder
+
+Crate choices beyond those named, table layout, module boundaries, page styling, search weights (as long as the search test passes), and which sound bank ships with the program (check its licence).
