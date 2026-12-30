@@ -188,7 +188,9 @@ pub fn stored(c: &Connection, translation: &str, p: &Passage, now: i64) -> Resul
         |r| r.get(0),
     )?;
     let end = last.map_or(end, |last| last.max(end));
-    let range = params![translation, p.book, p.chapter, start, end];
+    // the KJV length only tests completeness: a whole chapter may run past it
+    let upper = if p.end >= WHOLE { p.end } else { end };
+    let range = params![translation, p.book, p.chapter, start, upper];
     let verses = c
         .prepare(
             "SELECT verse, text FROM saved_verse WHERE translation=?1 AND book=?2
@@ -209,7 +211,7 @@ pub fn stored(c: &Connection, translation: &str, p: &Passage, now: i64) -> Resul
     c.execute(
         "UPDATE saved_verse SET used=?6 WHERE translation=?1 AND book=?2
          AND chapter=?3 AND verse BETWEEN ?4 AND ?5",
-        params![translation, p.book, p.chapter, start, end, now],
+        params![translation, p.book, p.chapter, start, upper, now],
     )?;
     Ok(Found::Ready(verses))
 }
@@ -843,5 +845,19 @@ mod tests {
             let e = parse_page(&html, "KJV", &p(43, 3, 16, 16)).unwrap_err();
             assert!(e.to_string().contains("verse number"), "{bad}: {e}");
         }
+    }
+
+    #[test]
+    fn whole_chapter_longer_than_the_kjvs() {
+        let mut c = db();
+        // the test KJV's John 3 has 36 verses
+        let whole = p(43, 3, 1, 999);
+        save(&mut c, "ESV", &whole, &verses(1, 37), &[], 1).unwrap();
+        assert_eq!(
+            stored(&c, "ESV", &whole, 2).unwrap(),
+            Found::Ready(verses(1, 37))
+        );
+        let sql = "SELECT count(*) FROM saved_verse WHERE used=2";
+        assert_eq!(count(&c, sql, []).unwrap(), 37);
     }
 }
