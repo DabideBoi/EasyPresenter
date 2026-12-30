@@ -1,8 +1,9 @@
 //! The one way to Bible Gateway: one request at a time, well apart. A Show goes first, then the
-//! newest preview still looked at, then what was asked to be saved ahead.
+//! newest preview still looked at, then what is in the queue.
 
 use crate::library::Library;
 use crate::live::{Command, Hub, Item};
+use crate::plan;
 use crate::reference::Passage;
 use crate::saved;
 use crate::server::Fetch;
@@ -17,8 +18,6 @@ use tokio::sync::Notify;
 /// A translation and a passage.
 pub type Key = (String, Passage);
 
-/// The setting that holds what is to be saved ahead.
-const AHEAD: &str = "saved_ahead";
 /// A preview its phone has not asked about for this long is not fetched.
 const ABANDONED: Duration = Duration::from_secs(4);
 /// After a failed request, how long saving ahead rests.
@@ -46,6 +45,8 @@ struct Wish {
     translations: Vec<String>,
     /// Of a Show: [`Hub::mark`] when it was asked.
     mark: u64,
+    /// Of a Show: the queue entry it was pressed on, or 0.
+    queued: i64,
     /// Of a preview: when its phone last asked.
     asked: Instant,
 }
@@ -59,7 +60,7 @@ struct State {
     tickets: u64,
     /// When the last request ended.
     last: Option<Instant>,
-    /// Saved ahead without success: over the limit, or a page that could not be read.
+    /// Fetched and still not stored: over the limit, or a page that could not be read.
     tried: Vec<Key>,
     ahead_after: Option<Instant>,
 }
@@ -143,13 +144,13 @@ impl Gateway {
         Ok(None)
     }
 
-    fn ask(&self, passage: Passage, translations: Vec<String>, show: bool) -> u64 {
+    fn ask(&self, passage: Passage, translations: Vec<String>, show: bool, queued: i64) -> u64 {
         // a Show counts as doing something, so an older one is not shown after it
         let mark = if show { self.hub.act() } else { 0 };
         let mut state = self.lock();
         state.tickets += 1;
         let ticket = state.tickets;
-        let wish = Wish { ticket, passage, translations, mark, asked: Instant::now() };
+        let wish = Wish { ticket, passage, translations, mark, queued, asked: Instant::now() };
         if !show {
             state.previews.push(wish);
         } else if let Some(old) = state.show.replace(wish) {
@@ -161,13 +162,13 @@ impl Gateway {
     }
 
     /// Fetches what is missing, then shows the passage unless something else was done meanwhile.
-    pub fn show(&self, passage: Passage, translations: Vec<String>) -> u64 {
-        self.ask(passage, translations, true)
+    pub fn show(&self, passage: Passage, translations: Vec<String>, queued: i64) -> u64 {
+        self.ask(passage, translations, true, queued)
     }
 
     /// Fetches what is missing for as long as [`Gateway::status`] is asked for it.
     pub fn preview(&self, passage: Passage, translations: Vec<String>) -> u64 {
-        self.ask(passage, translations, false)
+        self.ask(passage, translations, false, 0)
     }
 
     pub fn status(&self, ticket: u64) -> Status {
@@ -202,31 +203,44 @@ impl Gateway {
 
     // ── Saving ahead ──
 
+    /// What is saved ahead, and never removed to make room: the passages of the queue, in its
+    /// order, each in its translations.
     fn list(&self) -> Result<Vec<Key>> {
-        let json = self.lib.setting(AHEAD)?;
-        Ok(json.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default())
+        let mut list = Vec::new();
+        for entry in self.lib.with(|db| plan::list(db))? {
+            if let Some(Item::Passage {
+                passage,
+                translations,
+            }) = entry.item
+            {
+                let wide = self.lib.widened_stored(&passage, &translations)?;
+                list.extend(translations.into_iter().map(|t| (t, wide)));
+            }
+        }
+        Ok(list)
     }
 
-    /// The whole of what is coming up: fetched in the background, in this order, and not removed
-    /// to make room while it is listed. Replaces the list given before.
-    pub fn save_ahead(&self, passages: &[Key]) -> Result<()> {
-        self.lib.set_setting(AHEAD, &serde_json::to_string(passages)?)?;
+    /// Whether a queued passage can be shown offline, by the database alone.
+    pub fn ready_offline(&self, passage: &Passage, translations: &[String]) -> Result<bool> {
+        let wide = self.lib.widened_stored(passage, translations)?;
+        for t in translations.iter().filter(|t| is_saved(t)) {
+            if !self.lib.ready(t, &wide)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Passages were added to the queue, moved in it, or `removed` from it.
+    pub fn queue_changed(&self, added_or_removed: bool) {
         let mut state = self.lock();
-        state.tried.clear();
+        // what did not fit may fit now
+        if added_or_removed {
+            state.tried.clear();
+        }
         state.ahead_after = None;
         drop(state);
         self.wake.notify_one();
-        Ok(())
-    }
-
-    /// Each passage saved ahead, and whether it is ready offline.
-    pub fn ahead(&self) -> Result<Vec<(Key, bool)>> {
-        let mut list = Vec::new();
-        for (translation, passage) in self.list()? {
-            let ready = self.lib.ready(&translation, &passage)?;
-            list.push(((translation, passage), ready));
-        }
-        Ok(list)
     }
 
     // ── The worker ──
@@ -275,7 +289,7 @@ impl Gateway {
                             passage: wish.passage,
                             translations: wish.translations,
                         };
-                        let status = match self.hub.apply_if(wish.mark, Command::Show(item), 0) {
+                        let status = match self.hub.apply_if(wish.mark, Command::Show(item), wish.queued) {
                             Ok(Some(_)) => Status::Shown(true),
                             Ok(None) => something_else(),
                             Err(e) => Status::Dropped(sentence(e)),
@@ -363,10 +377,13 @@ impl Gateway {
                 Err(format!("{status}This passage isn't saved in {translation}."))
             }
         };
+        // the queue's rows may be ready now
+        self.hub.queue_changed();
+        let stored = self.lib.ready(translation, &key.1).unwrap_or(false);
         let mut state = self.lock();
         state.ahead_after = rest.then(|| Instant::now() + RETRY);
         // saved ahead: a page that cannot be read or kept is not asked for again and again
-        if !rest {
+        if !rest && !stored {
             state.tried.push(key.clone());
         }
         let Err(why) = done else {
@@ -474,8 +491,25 @@ mod tests {
         }
     }
 
+    /// Lines up `keys`, one passage each, in place of what was queued.
+    fn save_ahead(gateway: &Gateway, keys: &[Key]) {
+        gateway
+            .lib
+            .with(|db| {
+                db.execute("DELETE FROM queue", [])?;
+                for (translation, passage) in keys {
+                    let translations = vec![translation.clone()];
+                    plan::add(db, &Item::Passage { passage: *passage, translations }, "x")?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        gateway.queue_changed(true);
+    }
+
     fn ready(gateway: &Gateway) -> Vec<bool> {
-        gateway.ahead().unwrap().into_iter().map(|a| a.1).collect()
+        let list = gateway.list().unwrap();
+        list.iter().map(|(t, p)| gateway.lib.ready(t, p).unwrap()).collect()
     }
 
     fn wanted() -> Vec<Key> {
@@ -490,7 +524,7 @@ mod tests {
         {
             // offline: listed, and needing internet
             let (first, calls) = gateway(&lib, Duration::from_millis(100), true);
-            first.save_ahead(&wanted()).unwrap();
+            save_ahead(&first, &wanted());
             until(|| calls.lock().unwrap().len() == 1).await;
             tokio::time::sleep(Duration::from_millis(300)).await;
             assert_eq!(calls.lock().unwrap().len(), 1, "a failure rests, it is not repeated");
@@ -519,7 +553,7 @@ mod tests {
         .unwrap();
         let kept = ("ESV".to_string(), Passage { book: 19, chapter: 119, start: 1, end: 1 });
         let (gateway, _) = gateway(&lib, Duration::ZERO, false);
-        gateway.save_ahead(&[kept.clone(), ("ESV".to_string(), john(1))]).unwrap();
+        save_ahead(&gateway, &[kept.clone(), ("ESV".to_string(), john(1))]);
         until(|| ready(&gateway) == [true, true]).await;
         assert!(lib.verses("ESV", &Passage { start: 2, end: 2, ..kept.1 }).unwrap().is_empty());
     }
@@ -546,7 +580,7 @@ mod tests {
         assert!(!lib.verses("ESV", &john(1)).unwrap().is_empty(), "held in memory");
         let list = [("ESV".to_string(), john(1)), kept];
         let (first, _) = gateway_stopped(&lib, Duration::ZERO);
-        first.save_ahead(&list).unwrap();
+        save_ahead(&first, &list);
         assert_eq!(ready(&first), [false, true]);
         drop((first, lib));
         let (again, _) = gateway_stopped(&library(dir.path()), Duration::ZERO);
@@ -559,7 +593,7 @@ mod tests {
         let lib = library(dir.path());
         let kept = full(&lib);
         let (gateway, _) = gateway(&lib, Duration::ZERO, false);
-        gateway.save_ahead(&[kept]).unwrap();
+        save_ahead(&gateway, &[kept]);
         let changes = || lib.with(|db| Ok(db.total_changes())).unwrap();
         let before = changes();
         tokio::time::sleep(Duration::from_millis(1300)).await;
@@ -574,7 +608,7 @@ mod tests {
         let pause = Duration::from_millis(500);
         let started = Instant::now();
         let (gateway, calls) = gateway(&lib, pause, false);
-        gateway.save_ahead(&[("ESV".to_string(), john(1))]).unwrap();
+        save_ahead(&gateway, &[("ESV".to_string(), john(1))]);
         until(|| !calls.lock().unwrap().is_empty()).await;
         assert!(calls.lock().unwrap()[0] - started >= pause);
     }
@@ -592,7 +626,7 @@ mod tests {
         let hub = Arc::new(Hub::load(lib.clone()).unwrap());
         let gateway = Gateway::new(lib.clone(), hub.clone(), fetch, Duration::from_millis(50));
         gateway.start(&Stage::new(hub, None, Duration::ZERO));
-        gateway.save_ahead(&wanted()).unwrap();
+        save_ahead(&gateway, &wanted());
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert_eq!(*count.lock().unwrap(), 1);
     }
@@ -603,7 +637,7 @@ mod tests {
         let lib = library(dir.path());
         let (gateway, _) = gateway(&lib, Duration::ZERO, false);
         let nowhere = Passage { chapter: 4, ..john(1) };
-        let ticket = gateway.show(nowhere, vec!["ESV".into()]);
+        let ticket = gateway.show(nowhere, vec!["ESV".into()], 0);
         let why = Status::Dropped("There are no verses in that passage.".into());
         until(|| gateway.status(ticket) == why).await;
     }
@@ -620,7 +654,7 @@ mod tests {
         let older = gateway.preview(john(1), vec!["ESV".into()]);
         let newer = gateway.preview(john(2), vec!["ESV".into()]);
         assert_eq!((seconds(newer), seconds(older)), (10, 20));
-        let show = gateway.show(john(3), vec!["ESV".into()]);
+        let show = gateway.show(john(3), vec!["ESV".into()], 0);
         assert_eq!((seconds(show), seconds(newer), seconds(older)), (10, 20, 30));
     }
 
@@ -681,7 +715,7 @@ mod tests {
         let gateway = Gateway::new(lib, hub.clone(), fetch, Duration::from_millis(20));
         gateway.start(&Stage::new(hub.clone(), None, Duration::ZERO));
         let kept = ("ESV".to_string(), kept);
-        gateway.save_ahead(std::slice::from_ref(&kept)).unwrap();
+        save_ahead(&gateway, std::slice::from_ref(&kept));
         (gateway, hub, calls, kept)
     }
 
@@ -692,7 +726,7 @@ mod tests {
         for (has, free) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
             let dir = tempfile::tempdir().unwrap();
             let (gateway, hub, calls, _) = full_of_kept(dir.path(), has, free);
-            let ticket = gateway.show(FIVE_FOUR, vec!["ESV".into()]);
+            let ticket = gateway.show(FIVE_FOUR, vec!["ESV".into()], 0);
             until(|| !matches!(gateway.status(ticket), Status::Waiting { .. })).await;
             tokio::time::sleep(Duration::from_millis(200)).await;
             assert_eq!(calls.lock().unwrap().len(), 1, "{has} {free}");
@@ -715,7 +749,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let (gateway, _, calls, kept) = full_of_kept(dir.path(), has, free);
             let esv = |p| ("ESV".to_string(), p);
-            gateway.save_ahead(&[kept, esv(FIVE_FOUR), esv(john(1))]).unwrap();
+            save_ahead(&gateway, &[kept, esv(FIVE_FOUR), esv(john(1))]);
             until(|| calls.lock().unwrap().len() >= 2).await;
             tokio::time::sleep(Duration::from_millis(1300)).await;
             let calls = calls.lock().unwrap();

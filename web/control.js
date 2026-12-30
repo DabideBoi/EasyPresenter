@@ -318,6 +318,9 @@ async function openPreview(wanted) {
       query = `book=${passage.book}&chapter=${passage.chapter}&start=${passage.start}&end=${passage.end}`
         + `&translations=${encodeURIComponent(translations.join(','))}`;
       sends = { passage, translations };
+      // queuing needs no text, so it does not wait for the preview, or for internet
+      ready = sends;
+      $('queue-add').disabled = false;
     }
     let shown = await call('GET', `/api/preview?${query}`);
     // a saved translation that has to be fetched first; Show need not wait for the preview
@@ -333,7 +336,6 @@ async function openPreview(wanted) {
     }
     if (mine !== previews) return;
     if (shown.unsaved || shown.dropped) {
-      ready = undefined;
       $('show').disabled = true;
       $('preview-note').textContent = shown.dropped || shown.unsaved.sentence;
       if (shown.unsaved) offer($('preview-choice'), shown.unsaved, sends, openPreview);
@@ -398,14 +400,17 @@ function offer(box, unsaved, sends, chose) {
 }
 
 let shows = 0; // only the last Show is followed
+let fetching = 0; // the queue entry being fetched
 let fetchDone;
 
 // a Show that has to be fetched first: the server puts it up, this only says how it goes
-async function followShow(answer, sends) {
+async function followShow(answer, sends, queueId) {
   const mine = ++shows;
   clearTimeout(fetchDone);
   $('fetch-choice').hidden = true;
   $('fetch').hidden = !answer.waiting;
+  fetching = answer.waiting ? queueId : 0;
+  markQueue();
   if (!answer.waiting) return;
   while (answer.waiting && mine === shows) {
     $('fetch-note').textContent = fetchingText(answer.waiting.seconds);
@@ -419,6 +424,8 @@ async function followShow(answer, sends) {
     }
   }
   if (mine !== shows) return;
+  fetching = 0;
+  markQueue();
   if (answer.unsaved) {
     $('fetch-note').textContent = answer.unsaved.sentence;
     // the choice was made after pressing Show, so it shows; Show itself may be disabled by now
@@ -428,8 +435,10 @@ async function followShow(answer, sends) {
     });
     return;
   }
-  $('fetch-note').textContent = answer.dropped || 'Sent to the projector';
-  if (answer.shown) $('preview-title').textContent = 'Sent to the projector';
+  // a verse the edition leaves out is said here too
+  $('fetch-note').textContent = answer.dropped || (answer.shown && onNow && onNow.warning) || 'Sent to the projector';
+  // a queued passage is not the one in the preview
+  if (answer.shown && !queueId) $('preview-title').textContent = 'Sent to the projector';
   fetchDone = setTimeout(() => { $('fetch').hidden = true; }, 8000);
 }
 
@@ -901,12 +910,17 @@ $('queue-add').onclick = async () => {
   }, 100);
 };
 
+let presses = 0; // only the last press in the queue is followed
 // Buttons here are not disabled while on their way: that would dim them and lose the focus.
 const busy = new Set();
 async function queueCommand(path, body, key = path + JSON.stringify(body)) {
   if (busy.has(key)) return;
   busy.add(key);
+  const shows = path === '/api/queue/show';
+  const mine = shows ? ++presses : 0;
   const data = await command({}, path, body);
+  // fetched first: the line above BACK and NEXT says so
+  if (shows && data && mine === presses) followShow(data, data.sends, body.id);
   // the message is up, so the retry must count: it cannot wait for the list
   if (!data) {
     busy.delete(key);
@@ -991,7 +1005,7 @@ function markQueue() {
   for (const row of $('queue-items').children) {
     const id = Number(row.dataset.id);
     let mark = '';
-    if (media.queue === id) mark = 'Getting ready…';
+    if (media.queue === id || fetching === id) mark = 'Getting ready…';
     else if (id === queued.on && onNow) {
       if (onNow.blank) mark = 'Hidden: the projector is blank';
       else mark = onNow.kind === 'media' && !media.up ? 'Chosen, not on screen' : 'On screen';

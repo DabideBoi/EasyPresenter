@@ -96,6 +96,8 @@ Press **Add to queue** beside **Show**, under a verse preview, a hymn preview, a
 
 Two hymns with the same title are shown with the name of their tune.
 
+**Before church, with internet:** add the passages in AMP, ESV, NASB, LSB or MBBTAG to the queue at home. The program saves them in queue order, one request at a time, and each row changes from **needs internet** to **ready offline**. Leave it running until they all have. The limit still holds: at most 250 verses of each translation are saved, however long the queue is, so a passage that does not fit stays **needs internet**.
+
 ## Your own pictures and videos
 
 Under **Add media**, press **Local file**, choose a picture or video on the phone or computer you are holding, give it a name if you like, and press **Add**. It is copied to the church computer, so showing it later needs no internet. Keep the page open until the copy is finished. **Cancel** stops it.

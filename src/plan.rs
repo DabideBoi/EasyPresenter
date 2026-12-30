@@ -5,6 +5,7 @@ use crate::files;
 use crate::library::Library;
 use crate::live::{Item, Live, render};
 use crate::media::Media;
+use crate::saved;
 use rusqlite::{Connection, OptionalExtension, params};
 
 // ids are never used twice, so a tap on an outdated list cannot reach another item
@@ -30,11 +31,12 @@ pub struct Entry {
     pub gone: String,
 }
 
-/// The line under a queued item's name.
-pub fn about(item: Option<&Item>) -> &'static str {
+/// The line under a queued item's name. `saved`: a passage needs no internet.
+pub fn about(item: Option<&Item>, saved: bool) -> &'static str {
     match item {
         None => "Unknown kind",
-        Some(Item::Passage { .. }) => "Verses · ready offline",
+        Some(Item::Passage { .. }) if saved => "Verses · ready offline",
+        Some(Item::Passage { .. }) => "Verses · needs internet",
         Some(Item::Hymn { .. }) => "Hymn · ready offline",
         Some(Item::Definition { .. }) => "Word · ready offline",
         Some(Item::File { file }) if files::is_video(file) => "Video · ready offline",
@@ -47,11 +49,26 @@ pub fn about(item: Option<&Item>) -> &'static str {
 
 /// What the queue calls an item; an error when it cannot be drawn.
 pub fn name_of(lib: &Library, item: &Item) -> Result<String> {
-    let live = Live {
-        item: item.clone(),
-        ..Live::default()
+    let mut name = match item {
+        // from the reference: a saved translation's text may not be here yet
+        Item::Passage {
+            passage,
+            translations,
+        } if translations.iter().any(|t| saved::TRANSLATIONS.contains(&t.as_str())) => {
+            if passage.start > passage.end || lib.verses("KJV", passage)?.is_empty() {
+                return Err("there are no verses in that passage".into());
+            }
+            let tagalog = ["ADB1905", "MBBTAG"].contains(&translations[0].as_str());
+            lib.clamped(passage)?.display(tagalog)
+        }
+        _ => {
+            let live = Live {
+                item: item.clone(),
+                ..Live::default()
+            };
+            render(lib, &live)?.title
+        }
     };
-    let mut name = render(lib, &live)?.title;
     if let Item::Passage { translations, .. } = item {
         name = format!("{name} · {}", translations.join(" + "));
     }
@@ -250,7 +267,7 @@ mod tests {
             let entries = list(db)?;
             assert_eq!(entries.len(), 3);
             assert!(entries[1].item.is_none());
-            assert_eq!(about(entries[1].item.as_ref()), "Unknown kind");
+            assert_eq!(about(entries[1].item.as_ref(), true), "Unknown kind");
             step(db, 2, true)?;
             let sql = "SELECT item FROM queue WHERE id = 2";
             let kept: String = db.query_row(sql, [], |r| r.get(0))?;

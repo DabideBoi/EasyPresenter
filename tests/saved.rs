@@ -637,3 +637,164 @@ fn play_cancels_a_pending_show() {
         assert_eq!(s.hub.current().kind, "hymn", "{path}");
     }
 }
+
+// ── The queue ──
+
+fn add(s: &Server, p: Value, translations: &[&str]) {
+    let (status, body) = s.post("/api/queue/add", json!({"passage": p, "translations": translations}));
+    assert_eq!(status, 200, "{body}");
+}
+
+fn queue(s: &Server) -> Value {
+    s.get("/api/queue").1
+}
+
+fn id(s: &Server, row: usize) -> i64 {
+    queue(s)["items"][row]["id"].as_i64().unwrap()
+}
+
+fn press(s: &Server, row: usize) -> (u16, Value) {
+    s.post("/api/queue/show", json!({"id": id(s, row)}))
+}
+
+fn rows(s: &Server) -> Vec<String> {
+    let items = queue(s)["items"].as_array().unwrap().clone();
+    let of = |i: &Value| format!("{} | {}", i["name"].as_str().unwrap(), i["about"].as_str().unwrap());
+    items.iter().map(of).collect()
+}
+
+fn asked(s: &Server) -> Vec<String> {
+    let calls = s.fake.calls.lock().unwrap();
+    calls.iter().map(|c| c.1.split_once("?search=").unwrap().1.to_string()).collect()
+}
+
+#[test]
+fn an_unsaved_passage_is_queued_offline_and_saved_when_it_can_be() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let s = server(dir.path(), Duration::ZERO);
+        s.fake.offline.store(true, Ordering::SeqCst);
+        add(&s, john(16, 18), &["ESV", "AMP"]);
+        add(&s, john(1, 2), &["KJV"]);
+        assert_eq!(rows(&s), [
+            "John 3:16-18 · ESV + AMP | Verses · needs internet",
+            "John 3:1-2 · KJV | Verses · ready offline",
+        ]);
+    }
+    // after a restart it is saved by itself, and pages are told
+    let s = server(dir.path(), Duration::ZERO);
+    let told = s.hub.queue_number();
+    add(&s, passage(43, 5, 1, 2), &["LSB"]);
+    until(|| rows(&s).iter().all(|r| r.ends_with("ready offline")));
+    assert!(s.hub.queue_number() >= told + 4, "one for the add and one for each download");
+    // in queue order
+    assert_eq!(asked(&s), ["John+3%3A16-18&version=ESV", "John+3%3A16-18&version=AMP", "John+5%3A1-2&version=LSB"]);
+}
+
+#[test]
+fn a_queued_passage_is_shown_fetched_first_or_offered_in_kjv() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = server(dir.path(), Duration::ZERO);
+    add(&s, john(16, 16), &["ESV"]);
+    until(|| rows(&s)[0].ends_with("ready offline"));
+    s.fake.offline.store(true, Ordering::SeqCst);
+    add(&s, john(17, 17), &["ESV"]);
+    add(&s, john(18, 18), &["ESV"]);
+    add(&s, john(19, 19), &["KJV"]);
+    until(|| s.fake.calls() == 2);
+
+    let (status, shown) = press(&s, 0);
+    assert_eq!((status, shown["title"].as_str()), (200, Some("John 3:16")), "{shown}");
+    assert_eq!(queue(&s)["on"], id(&s, 0));
+
+    let (status, body) = press(&s, 1);
+    assert_eq!(status, 200);
+    assert_eq!(body["sends"]["translations"], json!(["ESV"]), "{body}");
+    assert_eq!(queue(&s)["next"]["id"], id(&s, 2), "the place moves at once");
+    let end = s.wait(&body);
+    assert_eq!(end["unsaved"]["sentence"], "This passage isn't saved in ESV. Show it in KJV or ADB1905?");
+    assert_eq!(s.hub.current().title, "John 3:16");
+    assert_eq!(queue(&s)["on"], id(&s, 0));
+
+    s.fake.offline.store(false, Ordering::SeqCst);
+    let (_, body) = press(&s, 2);
+    assert_eq!(s.wait(&body)["shown"], true);
+    assert_eq!(s.hub.current().title, "John 3:18");
+    assert_eq!(queue(&s)["on"], id(&s, 2));
+    assert_eq!(queue(&s)["next"]["id"], id(&s, 3));
+}
+
+#[test]
+fn every_press_in_the_queue_beats_an_earlier_fetch() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = server(dir.path(), Duration::ZERO);
+    add(&s, john(1, 1), &["KJV"]);
+    let gone = json!({"id": 999});
+    let held = s.fake.hang.lock().unwrap();
+    let body = s.show(john(2, 2), &["ESV"]);
+    until(|| s.fake.calls() == 1);
+    assert_eq!(s.post("/api/queue/show", gone).0, 400);
+    drop(held);
+    assert!(s.wait(&body)["dropped"].is_string());
+    assert_eq!(s.hub.current().kind, "empty");
+
+    let held = s.fake.hang.lock().unwrap();
+    let body = s.show(john(3, 3), &["ESV"]);
+    until(|| s.fake.calls() == 2);
+    assert_eq!(press(&s, 0).0, 200);
+    drop(held);
+    assert!(s.wait(&body)["dropped"].is_string());
+    assert_eq!(s.hub.current().title, "John 3:1");
+}
+
+#[test]
+fn a_long_queue_does_not_get_around_the_250() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = server(dir.path(), Duration::ZERO);
+    add(&s, passage(19, 119, 1, 150), &["ESV"]);
+    add(&s, passage(19, 78, 1, 72), &["ESV"]);
+    add(&s, passage(19, 89, 1, 52), &["ESV"]);
+    add(&s, john(1, 1), &["ESV"]);
+    until(|| s.fake.calls() == 4);
+    std::thread::sleep(Duration::from_millis(200));
+    // the third takes what room is left without fitting, so the fourth has none
+    let ends: Vec<_> = rows(&s).iter().map(|r| r.ends_with("ready offline")).collect();
+    assert_eq!(ends, [true, true, false, false]);
+    assert!(s.held("ESV") <= 250);
+    // a move asks for nothing again
+    let third = id(&s, 2);
+    assert_eq!(s.post("/api/queue/move", json!({"id": third, "up": true})).0, 200);
+    std::thread::sleep(Duration::from_millis(1300));
+    assert_eq!(s.fake.calls(), 4);
+    // removed from the queue, the first makes room for the one that did not fit
+    let first = id(&s, 0);
+    assert_eq!(s.post("/api/queue/remove", json!({"ids": [first]})).0, 200);
+    until(|| rows(&s).iter().all(|r| r.ends_with("ready offline")));
+    assert!(s.held("ESV") <= 250);
+}
+
+#[test]
+fn a_side_by_side_row_is_ready_when_both_have_the_joined_verses() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = server(dir.path(), Duration::ZERO);
+    add(&s, john(16, 16), &["ESV", "NASB"]);
+    until(|| rows(&s)[0].ends_with("ready offline"));
+    assert_eq!(asked(&s), [
+        "John+3%3A16&version=ESV",
+        "John+3%3A16&version=NASB",
+        "John+3%3A16-17&version=ESV",
+    ]);
+    s.fake.offline.store(true, Ordering::SeqCst);
+    let (status, shown) = press(&s, 0);
+    assert_eq!((status, numbers(&shown, 0)), (200, vec![16, 17]), "{shown}");
+}
+
+#[test]
+fn a_left_out_verse_is_said_when_pressed_in_the_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = server(dir.path(), Duration::ZERO);
+    add(&s, passage(43, 5, 3, 5), &["ESV"]);
+    until(|| rows(&s)[0].ends_with("ready offline"));
+    let (status, shown) = press(&s, 0);
+    assert_eq!((status, shown["warning"].as_str()), (200, Some("The ESV leaves out John 5:4.")));
+}

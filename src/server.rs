@@ -669,29 +669,34 @@ async fn show(State(shared): S, body: Body<Show>) -> Answer<Response> {
     put_up(shared_after, item, 0).await
 }
 
-/// Shows an item. A passage not saved yet is fetched first, and shown unless the operator does
-/// something else meanwhile.
+/// Shows an item.
 async fn put_up(shared: Arc<Shared>, item: Item, queued: i64) -> Answer<Response> {
-    if let Item::Passage {
-        passage,
-        translations,
-    } = &item
-    {
-        let (passage, translations) = (*passage, translations.clone());
-        shared.gateway.start(&shared.stage);
-        let waiting = blocking(shared.clone(), move |s| {
-            if s.gateway.missing(&passage, &translations)?.is_none() {
-                return Ok(None);
-            }
-            let ticket = s.gateway.show(passage, translations);
-            Ok(Some(s.gateway.status(ticket)))
-        })
-        .await?;
-        if let Some(status) = waiting {
-            return Ok(Json(status).into_response());
-        }
+    if let Some(status) = fetch_first(&shared, &item, queued).await? {
+        return Ok(Json(status).into_response());
     }
     Ok(changed(shared, Command::Show(item), queued).await?.into_response())
+}
+
+/// A passage not saved yet is fetched first, and shown unless the operator does something else
+/// meanwhile. None: there is nothing to fetch.
+async fn fetch_first(shared: &Arc<Shared>, item: &Item, queued: i64) -> Answer<Option<Status>> {
+    let Item::Passage {
+        passage,
+        translations,
+    } = item
+    else {
+        return Ok(None);
+    };
+    let (passage, translations) = (*passage, translations.clone());
+    shared.gateway.start(&shared.stage);
+    blocking(shared.clone(), move |s| {
+        if s.gateway.missing(&passage, &translations)?.is_none() {
+            return Ok(None);
+        }
+        let ticket = s.gateway.show(passage, translations, queued);
+        Ok(Some(s.gateway.status(ticket)))
+    })
+    .await
 }
 
 fn wanted_item(s: &Shared, wanted: Show) -> Answer<Item> {
@@ -860,6 +865,13 @@ struct Remove {
     ids: Vec<i64>,
 }
 
+/// The queue's list changed: pages fetch it again, and what is saved ahead follows it.
+fn listed(s: &Shared, added_or_removed: bool) {
+    s.gateway.start(&s.stage);
+    s.gateway.queue_changed(added_or_removed);
+    s.app.hub.queue_changed();
+}
+
 /// The id last shown from the queue.
 fn place(s: &Shared, db: &rusqlite::Connection) -> crate::Result<i64> {
     match *s.unsaved.lock().unwrap_or_else(PoisonError::into_inner) {
@@ -889,13 +901,18 @@ async fn queue(State(shared): S) -> Answer<Json<serde_json::Value>> {
             Some(item @ Item::File { .. }) => current(item).unwrap_or_else(|| e.name.clone()),
             _ => e.name.clone(),
         };
-        let items: Vec<_> = entries
-            .iter()
-            .map(|e| {
-                let about = plan::about(e.item.as_ref());
-                json!({"id": e.id, "name": name(e), "about": about, "note": e.gone})
-            })
-            .collect();
+        let mut items = Vec::new();
+        for e in &entries {
+            let saved = match &e.item {
+                Some(Item::Passage {
+                    passage,
+                    translations,
+                }) => s.gateway.ready_offline(passage, translations)?,
+                _ => true,
+            };
+            let about = plan::about(e.item.as_ref(), saved);
+            items.push(json!({"id": e.id, "name": name(e), "about": about, "note": e.gone}));
+        }
         let last = entries.iter().position(|e| e.id == at);
         let on = entries
             .iter()
@@ -920,7 +937,7 @@ async fn queue_add(State(shared): S, body: Body<Add>) -> Answer<Json<serde_json:
         };
         let name = plan::name_of(&s.app.lib, &item)?;
         s.app.lib.with(|db| plan::add(db, &item, &name))?;
-        s.app.hub.queue_changed();
+        listed(s, true);
         Ok(Json(json!({})))
     })
     .await
@@ -929,6 +946,8 @@ async fn queue_add(State(shared): S, body: Body<Add>) -> Answer<Json<serde_json:
 /// Shows one item. The place moves to it even when it fails, so Next item goes on from there.
 async fn queue_show(State(shared): S, body: Body<Entry>) -> Answer<Json<serde_json::Value>> {
     let Json(Entry { id }) = body?;
+    // a press, even one that ends in an error: a passage still being fetched must not replace it
+    shared.app.hub.act();
     let entry = blocking(shared.clone(), move |s| {
         let entry = s.app.lib.with(|db| {
             let entry = plan::list(db)?.into_iter().find(|e| e.id == id);
@@ -952,25 +971,32 @@ async fn queue_show(State(shared): S, body: Body<Entry>) -> Answer<Json<serde_js
     if !entry.gone.is_empty() {
         return Err(bad(&entry.gone));
     }
-    let Json(screen) = match entry.item {
+    let mut answer = match entry.item {
         None => return Err(bad("A newer version of the program added this, so it cannot be shown here.")),
         Some(Item::Media { media, name }) => {
             shared.stage.show(media, name, id)?;
-            Json(shared.app.hub.current())
+            json!(shared.app.hub.current())
         }
         Some(Item::File { file }) => {
             // a file gone from the disk is said, and the projector keeps what it had
             let item = blocking(shared.clone(), move |s| file_item(&s.app, file)).await?;
-            changed(shared.clone(), Command::Show(item), id).await?
+            json!(changed(shared.clone(), Command::Show(item), id).await?.0)
         }
-        Some(item) => changed(shared.clone(), Command::Show(item), id).await?,
+        Some(item) => match fetch_first(&shared, &item, id).await? {
+            Some(status) => {
+                let mut answer = json!(status);
+                // what the page needs to offer KJV or ADB1905 instead
+                answer["sends"] = json!(item);
+                answer
+            }
+            None => json!(changed(shared.clone(), Command::Show(item), id).await?.0),
+        },
     };
-    let mut answer = serde_json::to_value(screen).map_err(broken)?;
     let unsaved = shared.unsaved.lock().unwrap_or_else(PoisonError::into_inner).is_some();
     if unsaved && !shared.told_unsaved.swap(true, Ordering::SeqCst) {
-        answer["warning"] = json!(
-            "Shown, but the place in the queue is not saved. Check that the disk is not full."
-        );
+        let said = answer["warning"].as_str().unwrap_or_default();
+        let warning = "Shown, but the place in the queue is not saved. Check that the disk is not full.";
+        answer["warning"] = json!(format!("{said} {warning}").trim());
     }
     Ok(Json(answer))
 }
@@ -979,7 +1005,7 @@ async fn queue_move(State(shared): S, body: Body<Move>) -> Answer<Json<serde_jso
     let Json(Move { id, up }) = body?;
     blocking(shared, move |s| {
         s.app.lib.with(|db| plan::step(db, id, up))?;
-        s.app.hub.queue_changed();
+        listed(s, false);
         Ok(Json(json!({})))
     })
     .await
@@ -996,7 +1022,7 @@ async fn queue_remove(State(shared): S, body: Body<Remove>) -> Answer<Json<serde
             }
             Ok(())
         })?;
-        s.app.hub.queue_changed();
+        listed(s, true);
         Ok(Json(json!({})))
     })
     .await
@@ -1364,6 +1390,7 @@ async fn import_copy(State(shared): S, body: Body<Copy>) -> Answer<impl IntoResp
             }
         })?;
         s.app.hub.refresh();
+        s.app.hub.queue_changed();
         Ok(Json(json!({"verses": verses})))
     })
     .await

@@ -212,6 +212,12 @@ pub fn has(c: &Connection, translation: &str, p: &Passage) -> Result<bool> {
     Ok(find(c, translation, p)?.is_some())
 }
 
+/// The first and last verse numbers [`stored`] would give for `p`, without counting as a use.
+pub fn span(c: &Connection, translation: &str, p: &Passage) -> Result<Option<(u16, u16)>> {
+    let found = find(c, translation, p)?;
+    Ok(found.and_then(|(_, _, verses)| Some((verses.first()?.n, verses.last()?.n))))
+}
+
 /// The first and last number asked of the store, and the verses, if all are there.
 fn find(c: &Connection, translation: &str, p: &Passage) -> Result<Option<(u16, u16, Vec<Verse>)>> {
     // shortcut: a whole chapter is as long as in the KJV; a translation with an

@@ -157,6 +157,29 @@ impl Library {
         }
     }
 
+    /// [`Library::widened`] by what is in the database, changing nothing.
+    pub fn widened_stored(&self, p: &Passage, translations: &[String]) -> Result<Passage> {
+        let mut wide = *p;
+        loop {
+            let before = wide;
+            for t in translations {
+                if !crate::saved::TRANSLATIONS.contains(&t.as_str()) {
+                    continue;
+                }
+                let asked = self.clamped(&before)?;
+                if let Some((first, last)) = self.with(|db| crate::saved::span(db, t, &asked))? {
+                    wide.start = wide.start.min(first);
+                    if wide.end < 999 {
+                        wide.end = wide.end.max(last);
+                    }
+                }
+            }
+            if wide == before {
+                return Ok(wide);
+            }
+        }
+    }
+
     /// Whether `p` can be had offline, after a restart too. Changes nothing.
     pub fn ready(&self, translation: &str, p: &Passage) -> Result<bool> {
         if !crate::saved::TRANSLATIONS.contains(&translation) {
