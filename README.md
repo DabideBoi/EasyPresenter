@@ -62,6 +62,12 @@ The address can change if the router gives the computer a new one. Reserving the
 
 Nobody has yet judged how loud the music sounds on church speakers. Try it before a service.
 
+## Other translations
+
+The **Bible** and **Also show** lists also have AMP, ESV, NASB, LSB and MBBTAG. A passage in one of these is fetched from Bible Gateway the first time you preview or show it, which needs internet, and is then saved on the church computer. The program asks for at most one page every 15 seconds, and says how long you are waiting. Without internet, an unsaved passage is not shown: you are asked whether to use KJV or ADB1905 instead. Searching by words still looks in KJV and ADB1905.
+
+**At most 250 verses of each are saved, and never a whole book.** These translations are copyrighted, and their publishers allow only limited quotation without written permission. When the 250 are full, the verses used longest ago make room for new ones. If a publisher permits your church to keep a full copy, import it under **Settings**, **Saved translations**, and write down who gave the permission. The file is a JSON list like `[{"book": 43, "chapter": 3, "verse": 16, "text": "..."}]`, with books numbered 1 to 66.
+
 ## Greek and Hebrew
 
 After the first start the program downloads the Greek and Hebrew words (about 110 MB) by itself, while you use it. The control page shows how far it is. If it does not finish, it tries again at the next start.

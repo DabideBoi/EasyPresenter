@@ -4,6 +4,8 @@
 //! lockout need each connection's real address.
 
 use crate::auth::{Auth, Refused, is_this_computer};
+use crate::gateway::{Gateway, Status};
+use crate::saved;
 use crate::hymns::{self, Hymn};
 use crate::import::WordsImport;
 use crate::library::Library;
@@ -15,7 +17,7 @@ use crate::search::search;
 use crate::words;
 use crate::stage::{self, Player, Stage};
 use axum::extract::rejection::{JsonRejection, QueryRejection};
-use axum::extract::{ConnectInfo, Path, Query, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, Uri, header, uri::Authority};
 use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -60,6 +62,12 @@ pub struct App {
     pub player: Option<Arc<dyn Player>>,
     /// How long a loaded video page is left alone before it is shown.
     pub settle: Duration,
+
+    // ── Saved translations ──
+    /// Gets a passage page from Bible Gateway.
+    pub pages: Fetch,
+    /// Between two such requests.
+    pub page_pause: Duration,
 }
 
 struct Shared {
@@ -68,6 +76,8 @@ struct Shared {
     import: Mutex<Import>,
     stop_import: AtomicBool,
     stage: Arc<Stage>,
+    /// The only way to Bible Gateway.
+    gateway: Arc<Gateway>,
 }
 
 /// The one hymn import there may be, and how it is going.
@@ -84,7 +94,11 @@ type S = State<Arc<Shared>>;
 pub fn router(app: App) -> Router {
     let auth = Auth::new(app.lib.clone());
     let stage = Stage::new(app.hub.clone(), app.player.clone(), app.settle);
+    let gateway = Gateway::new(app.lib.clone(), app.hub.clone(), app.pages.clone(), app.page_pause);
+    // resumes what was waiting to be saved; without a runtime yet, the first request starts it
+    gateway.start(&stage);
     let shared = Arc::new(Shared {
+        gateway,
         stage,
         app,
         auth,
@@ -120,6 +134,14 @@ pub fn router(app: App) -> Router {
                     Ok(Json(json!({})))
                 })
             }),
+        )
+        // Saved translations
+        .route("/api/saved", get(saved_list))
+        .route("/api/saved/wait", get(saved_wait))
+        .route(
+            "/api/saved/import",
+            // a whole Bible is a few megabytes
+            post(import_copy).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
         )
         // Greek and Hebrew
         .route("/api/words", get(verse_words))
@@ -402,7 +424,8 @@ fn stored(lib: &Library) -> Answer<Vec<String>> {
 
 fn item(lib: &Library, passage: Passage, translations: Vec<String>) -> Answer<Item> {
     let known = stored(lib)?;
-    if !(1..=2).contains(&translations.len()) || !translations.iter().all(|t| known.contains(t)) {
+    let offered = |t: &String| known.contains(t) || saved::TRANSLATIONS.contains(&t.as_str());
+    if !(1..=2).contains(&translations.len()) || !translations.iter().all(offered) {
         return Err(bad("Choose one or two of the stored translations."));
     }
     Ok(Item::Passage {
@@ -538,13 +561,16 @@ struct Preview {
     end: Option<u16>,
     #[serde(default)]
     translations: String,
+    /// From the answer that said to wait.
+    ticket: Option<u64>,
 }
 
 async fn preview(
     State(shared): S,
     query: Result<Query<Preview>, QueryRejection>,
-) -> Answer<Json<Screen>> {
+) -> Answer<Response> {
     let Query(p) = query?;
+    shared.gateway.start(&shared.stage);
     blocking(shared, move |s| {
         let item = match (p.hymn, p.book, p.chapter, p.start, p.end) {
             (Some(id), ..) => Item::Hymn { id },
@@ -560,11 +586,26 @@ async fn preview(
             }
             _ => return Err(bad("The request could not be read.")),
         };
+        if let Item::Passage {
+            passage,
+            translations,
+        } = &item
+            && s.gateway.missing(passage, translations)?.is_some()
+        {
+            let status = match p.ticket {
+                Some(ticket) => s.gateway.status(ticket),
+                None => {
+                    let ticket = s.gateway.preview(*passage, translations.clone());
+                    s.gateway.status(ticket)
+                }
+            };
+            return Ok(Json(status).into_response());
+        }
         let live = Live {
             item,
             ..Live::default()
         };
-        Ok(Json(render(&s.app.lib, &live)?))
+        Ok(Json(render(&s.app.lib, &live)?).into_response())
     })
     .await
 }
@@ -579,7 +620,7 @@ struct Show {
     definition: Option<String>,
 }
 
-async fn show(State(shared): S, body: Body<Show>) -> Answer<Json<Screen>> {
+async fn show(State(shared): S, body: Body<Show>) -> Answer<Response> {
     let Json(Show {
         hymn,
         passage,
@@ -600,7 +641,27 @@ async fn show(State(shared): S, body: Body<Show>) -> Answer<Json<Screen>> {
         Ok(item)
     })
     .await?;
-    changed(shared_after, Command::Show(item)).await
+    // not saved yet: fetched, then shown, unless the operator does something else meanwhile
+    if let Item::Passage {
+        passage,
+        translations,
+    } = &item
+    {
+        let (passage, translations) = (*passage, translations.clone());
+        shared_after.gateway.start(&shared_after.stage);
+        let waiting = blocking(shared_after.clone(), move |s| {
+            if s.gateway.missing(&passage, &translations)?.is_none() {
+                return Ok(None);
+            }
+            let ticket = s.gateway.show(passage, translations);
+            Ok(Some(s.gateway.status(ticket)))
+        })
+        .await?;
+        if let Some(status) = waiting {
+            return Ok(Json(status).into_response());
+        }
+    }
+    Ok(changed(shared_after, Command::Show(item)).await?.into_response())
 }
 
 async fn apply(State(shared): S, command: Command) -> Answer<Json<Screen>> {
@@ -625,6 +686,7 @@ async fn turn(State(shared): S, command: Command) -> Answer<Response> {
         return Ok(changed(shared, command).await?.into_response());
     }
     let forward = matches!(command, Command::Next);
+    shared.app.hub.act();
     shared.stage.turn(forward).await?;
     Ok(Json(shared.app.hub.current()).into_response())
 }
@@ -691,6 +753,7 @@ async fn media_seek(State(shared): S, body: Body<Press>) -> Answer<Json<Screen>>
 
 async fn press(shared: Arc<Shared>, body: Body<Press>, what: stage::Press) -> Answer<Json<Screen>> {
     let Json(Press { serial, .. }) = body?;
+    shared.app.hub.act();
     shared.stage.press(serial, what).await?;
     Ok(Json(shared.app.hub.current()))
 }
@@ -716,6 +779,8 @@ struct Info {
     monitors: Vec<Monitor>,
     monitor: Option<String>,
     projector_open: bool,
+    /// The translations that are saved as they are used.
+    saved: [&'static str; 5],
     /// The sound bank is here.
     sounds: bool,
 }
@@ -727,6 +792,7 @@ fn read_info(app: &App) -> Answer<Json<Info>> {
         monitors: platform::monitors(),
         monitor: app.lib.setting(MONITOR)?,
         projector_open: app.projector.as_ref().is_some_and(|p| p.is_open()),
+        saved: saved::TRANSLATIONS,
         sounds: music::has_bank(&app.data),
     }))
 }
@@ -997,6 +1063,70 @@ async fn import(State(shared): S, body: Body<Run>) -> Answer<impl IntoResponse> 
     Ok(Json(json!({})))
 }
 
+// ── Saved translations ───────────────────────────────────────────────────────
+
+async fn saved_list(State(shared): S) -> Answer<Response> {
+    shared.gateway.start(&shared.stage);
+    blocking(shared, |s| {
+        let list = s.app.lib.with(|db| {
+            let mut list = Vec::new();
+            for translation in saved::TRANSLATIONS {
+                let sql = "SELECT count(*) FROM saved_verse WHERE translation=?1";
+                let used: i64 = db.query_row(sql, [translation], |r| r.get(0))?;
+                list.push(json!({
+                    "translation": translation,
+                    "used": used,
+                    "limit": saved::LIMIT,
+                    "permitted": saved::is_permitted(db, translation)?,
+                }));
+            }
+            Ok(list)
+        })?;
+        Ok(Json(list).into_response())
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct Ticket {
+    ticket: u64,
+}
+
+async fn saved_wait(
+    State(shared): S,
+    query: Result<Query<Ticket>, QueryRejection>,
+) -> Answer<Json<Status>> {
+    let Query(Ticket { ticket }) = query?;
+    blocking(shared, move |s| Ok(Json(s.gateway.status(ticket)))).await
+}
+
+#[derive(Deserialize)]
+struct Copy {
+    translation: String,
+    permission: String,
+    /// The file's text.
+    json: String,
+}
+
+async fn import_copy(State(shared): S, body: Body<Copy>) -> Answer<impl IntoResponse> {
+    let Json(copy) = body?;
+    blocking(shared, move |s| {
+        let verses = s.app.lib.with(|db| {
+            saved::import_permitted(db, &copy.translation, &copy.json, &copy.permission)
+        });
+        let verses = verses.map_err(|e| {
+            if e.is::<serde_json::Error>() {
+                bad("That file is not a list of book, chapter, verse and text.")
+            } else {
+                Fail::from(e)
+            }
+        })?;
+        s.app.hub.refresh();
+        Ok(Json(json!({"verses": verses})))
+    })
+    .await
+}
+
 // ── Greek and Hebrew ─────────────────────────────────────────────────────────
 
 fn words_progress(shared: &Shared) -> WordsImport {
@@ -1122,6 +1252,7 @@ async fn play(State(shared): S, body: Body<Play>) -> Answer<impl IntoResponse> {
             return Err(bad("The projector window is closed, so nothing can play."));
         }
         let serial = s.app.hub.prepare(play.hymn, play.verses, play.instrument)?;
+        s.app.hub.act();
         // the first time takes a download, so the answer does not wait for it
         tokio::task::spawn_blocking(move || {
             let file = rendered(&renderer.app, &midi, &play, serial);
@@ -1229,9 +1360,12 @@ mod tests {
             words: Arc::default(),
             player: None,
             settle: Duration::ZERO,
+            pages: Arc::new(|_| Err("no network".into())),
+            page_pause: Duration::ZERO,
         };
         Arc::new(Shared {
             stage: Stage::new(app.hub.clone(), None, Duration::ZERO),
+            gateway: Gateway::new(lib.clone(), app.hub.clone(), app.pages.clone(), Duration::ZERO),
             auth: Auth::new(lib),
             app,
             import: Mutex::default(),

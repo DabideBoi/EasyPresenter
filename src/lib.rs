@@ -5,6 +5,7 @@ pub mod hymns;
 pub mod media;
 pub mod auth;
 pub mod books;
+pub mod gateway;
 pub mod import;
 pub mod library;
 pub mod live;

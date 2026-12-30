@@ -50,6 +50,8 @@ fn server_on(pause: Duration, fetch: fn(&str) -> easypresenter::Result<Vec<u8>>)
         pause,
         player: None,
         settle: Duration::ZERO,
+        pages: Arc::new(|_| Err("no network".into())),
+        page_pause: Duration::ZERO,
     };
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let listener = runtime

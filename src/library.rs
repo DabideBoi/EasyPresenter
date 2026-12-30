@@ -24,7 +24,14 @@ CREATE TABLE IF NOT EXISTS setting(key TEXT PRIMARY KEY, value TEXT NOT NULL) WI
 ";
 
 /// Every module's tables; at each start these must be safe to run and, once made, write nothing.
-const SCHEMAS: &[&str] = &[SCHEMA, crate::hymns::SCHEMA, crate::words::SCHEMA];
+const SCHEMAS: &[&str] = &[
+    SCHEMA,
+    crate::hymns::SCHEMA,
+    crate::words::SCHEMA,
+    crate::saved::SCHEMA,
+];
+/// Fetched passages that may not be stored whole, held while the program runs.
+const UNSTORED: usize = 4;
 
 const BACKUPS_KEPT: usize = 7;
 
@@ -47,6 +54,8 @@ pub struct Library {
     // shortcut: one connection, so reads wait for an import; add a read connection if that shows
     db: Mutex<Connection>,
     pub(crate) dictionary: crate::words::Cache,
+    /// The last few passages the limits kept out of the store; the latest used is last.
+    unstored: Mutex<Vec<(String, Passage, Vec<Verse>)>>,
 }
 
 impl Library {
@@ -65,6 +74,7 @@ impl Library {
         Ok(Library {
             db: Mutex::new(db),
             dictionary: Default::default(),
+            unstored: Default::default(),
         })
     }
 
@@ -79,7 +89,12 @@ impl Library {
         &self.db
     }
 
+    /// A saved translation gives nothing for a passage it does not have, and may give the
+    /// rest of a joined group around `p`.
     pub fn verses(&self, translation: &str, p: &Passage) -> Result<Vec<Verse>> {
+        if crate::saved::TRANSLATIONS.contains(&translation) {
+            return self.saved_verses(translation, p);
+        }
         self.with(|db| {
             let mut query = db.prepare_cached(
                 "SELECT verse, text FROM verse WHERE translation = ?1 AND book = ?2
@@ -96,6 +111,133 @@ impl Library {
             )?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
+    }
+
+    // ── Saved translations ──
+
+    /// `p` ending no later than the KJV chapter does; a whole chapter stays one.
+    pub fn clamped(&self, p: &Passage) -> Result<Passage> {
+        let mut p = *p;
+        if p.end < 999 {
+            let last: Option<u16> = self.with(|db| {
+                Ok(db.query_row(
+                    "SELECT max(verse) FROM verse WHERE translation='KJV' AND book=?1 AND chapter=?2",
+                    params![p.book, p.chapter],
+                    |r| r.get(0),
+                )?)
+            })?;
+            p.end = last.map_or(p.end, |last| p.end.min(last));
+        }
+        Ok(p)
+    }
+
+    /// `p` grown to take in every joined verse the saved translations have around it, so
+    /// columns side by side hold the same verses.
+    pub fn widened(&self, p: &Passage, translations: &[String]) -> Result<Passage> {
+        let mut wide = *p;
+        loop {
+            let before = wide;
+            for t in translations {
+                if !crate::saved::TRANSLATIONS.contains(&t.as_str()) {
+                    continue;
+                }
+                let verses = self.verses(t, &before)?;
+                if let (Some(first), Some(last)) = (verses.first(), verses.last()) {
+                    wide.start = wide.start.min(first.n);
+                    if wide.end < 999 {
+                        wide.end = wide.end.max(last.n);
+                    }
+                }
+            }
+            if wide == before {
+                return Ok(wide);
+            }
+        }
+    }
+
+    fn saved_verses(&self, translation: &str, p: &Passage) -> Result<Vec<Verse>> {
+        let p = self.clamped(p)?;
+        let held = {
+            let mut held = self.unstored.lock().unwrap_or_else(PoisonError::into_inner);
+            let found = held.iter().position(|(t, q, _)| t == translation && *q == p);
+            found.map(|i| {
+                let entry = held.remove(i);
+                let verses = entry.2.clone();
+                held.push(entry);
+                verses
+            })
+        };
+        if let Some(verses) = held {
+            return Ok(verses);
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        self.with(|db| {
+            // shortcut: a permitted copy is taken as it is, so a partial one shows the verses it
+            // has; check against the KJV's numbers if churches import partial files
+            if crate::saved::is_permitted(db, translation)? {
+                let mut query = db.prepare_cached(
+                    "SELECT verse, text FROM saved_verse WHERE translation = ?1 AND book = ?2
+                     AND chapter = ?3 AND verse BETWEEN ?4 AND ?5 ORDER BY verse",
+                )?;
+                let rows = query.query_map(
+                    params![translation, p.book, p.chapter, p.start, p.end],
+                    |r| {
+                        Ok(Verse {
+                            n: r.get(0)?,
+                            text: r.get(1)?,
+                        })
+                    },
+                )?;
+                let verses = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+                if !verses.is_empty() {
+                    return Ok(verses);
+                }
+            }
+            Ok(match crate::saved::stored(db, translation, &p, now)? {
+                crate::saved::Found::Ready(verses) => {
+                    let verses = verses.into_iter();
+                    verses.map(|v| Verse { n: v.n, text: v.text }).collect()
+                }
+                crate::saved::Found::NeedsInternet => Vec::new(),
+            })
+        })
+    }
+
+    /// Saves a fetched passage as far as the limits allow; what is left out stays at hand.
+    pub fn keep_fetched(
+        &self,
+        translation: &str,
+        p: &Passage,
+        verses: &[crate::saved::Verse],
+        keep: &[(String, Passage)],
+    ) -> Result<()> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        let whole = self.with(|db| {
+            crate::saved::save(db, translation, p, verses, keep, now)?;
+            // the last verse fetched, so a chapter shorter than the KJV's counts as stored
+            let p = Passage {
+                end: verses.last().map_or(p.end, |v| v.n),
+                ..*p
+            };
+            Ok(matches!(
+                crate::saved::stored(db, translation, &p, now)?,
+                crate::saved::Found::Ready(_)
+            ))
+        })?;
+        let stored = whole && !self.saved_verses(translation, p)?.is_empty();
+        if !stored {
+            let verses = verses.iter().map(|v| Verse { n: v.n, text: v.text.clone() });
+            let mut held = self.unstored.lock().unwrap_or_else(PoisonError::into_inner);
+            held.push((translation.into(), *p, verses.collect()));
+            if held.len() > UNSTORED {
+                held.remove(0);
+            }
+        }
+        Ok(())
     }
 
     pub fn verse_count(&self, translation: &str) -> Result<usize> {

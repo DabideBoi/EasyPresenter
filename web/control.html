@@ -80,6 +80,7 @@
           <h2><span id="preview-title" role="status"></span></h2>
           <button type="button" id="show">Show on projector</button>
           <p id="preview-note" role="status"></p>
+          <div id="preview-choice" class="row" hidden></div>
           <button type="button" id="words-open" hidden></button>
           <div id="words" hidden></div>
           <div id="preview-screen"></div>
@@ -113,6 +114,17 @@
             <button type="button" id="import">Import hymns</button>
             <button type="button" id="import-stop">Stop import</button>
           </div>
+          <h3>Saved translations</h3>
+          <div id="saved-list"></div>
+          <p class="hint">Verses of these are saved for use without internet as they are shown: at most 250 of each, never a whole book, as the publishers allow.</p>
+          <form id="copy" aria-label="Import a permitted copy" novalidate>
+            <p>A full copy that the publisher permits you to keep:</p>
+            <label>Translation <select id="copy-translation"></select></label>
+            <label>File (JSON) <input id="copy-file" type="file" accept=".json,application/json"></label>
+            <label>The publisher’s permission <input id="copy-note" type="text" placeholder="Who gave it, and when" autocomplete="off"></label>
+            <button id="copy-go">Import copy</button>
+            <p id="copy-state" role="status"></p>
+          </form>
           <h3>Follow along on a phone</h3>
           <p id="follow-url"></p>
           <img id="qr" alt="QR code for the follow-along page" width="240" height="240">
@@ -125,6 +137,10 @@
       <p id="link" role="status">Connecting…</p>
       <p id="now" role="status"></p>
       <p id="error" class="error" role="alert"></p>
+      <div id="fetch" hidden>
+        <p id="fetch-note" role="status"></p>
+        <div id="fetch-choice" class="row" hidden></div>
+      </div>
       <div class="row">
         <button type="button" id="back">◀&#xFE0E; BACK</button>
         <button type="button" id="blank">BLANK</button>

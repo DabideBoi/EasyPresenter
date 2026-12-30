@@ -210,6 +210,8 @@ fn server() -> Server {
         player: Some(fake.clone()),
         settle: Duration::from_millis(50),
         words: Default::default(),
+        pages: Arc::new(|_| Err("no network".into())),
+        page_pause: Duration::ZERO,
     };
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();

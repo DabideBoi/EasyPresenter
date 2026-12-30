@@ -6,9 +6,10 @@ use crate::library::{Library, Verse};
 use crate::media::{Media, Slide, Video};
 use crate::music::Instrument;
 use crate::reference::Passage;
+use crate::saved;
 use crate::words;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -75,6 +76,9 @@ pub struct Screen {
     /// The Greek or Hebrew word whose definition is in `lines`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub word: Option<Headword>,
+    /// Something the operator should check before showing; not for the projector.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub warning: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub song: Option<Song>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -159,6 +163,7 @@ pub fn render(lib: &Library, live: &Live) -> Result<Screen> {
             lines: Vec::new(),
             note: String::new(),
             word: None,
+            warning: String::new(),
             song: None,
             music: None,
             media: None,
@@ -173,6 +178,7 @@ pub fn render(lib: &Library, live: &Live) -> Result<Screen> {
             lines: Vec::new(),
             note: String::new(),
             word: None,
+            warning: String::new(),
             song: None,
             music: None,
             media: None,
@@ -197,13 +203,27 @@ fn render_passage(
     page: usize,
     blank: bool,
 ) -> Result<Screen> {
+    let passage = &lib.widened(passage, translations)?;
     let mut columns = Vec::new();
     for translation in translations {
+        let verses = lib.verses(translation, passage)?;
+        // a saved translation must have all of it, or an empty column would go unnoticed
+        if verses.is_empty() && saved::TRANSLATIONS.contains(&translation.as_str()) {
+            return Err(format!("this passage isn't saved in {translation}").into());
+        }
         columns.push(Column {
             translation: translation.clone(),
-            verses: lib.verses(translation, passage)?,
+            verses,
         });
     }
+    let warning = verse_count_warning(lib, passage, &columns)?;
+    // a joined verse has no text of its own: no screen may start at one
+    let joined: BTreeSet<u16> = columns
+        .iter()
+        .flat_map(|c| &c.verses)
+        .filter(|v| v.text.is_empty())
+        .map(|v| v.n)
+        .collect();
 
     // each verse number's length in every column, so all columns break at the same numbers
     let mut lengths = BTreeMap::new();
@@ -225,7 +245,7 @@ fn render_passage(
     let mut used = vec![0; columns.len()];
     for (n, verse) in lengths {
         let full = used.iter().zip(&verse).any(|(u, l)| u + l > PAGE_CHARS);
-        if starts.is_empty() || full {
+        if starts.is_empty() || (full && !joined.contains(&n)) {
             starts.push(n);
             used = verse;
         } else {
@@ -243,7 +263,7 @@ fn render_passage(
     }
     Ok(Screen {
         kind: "passage".into(),
-        title: shown.display(translations[0] == "ADB1905"),
+        title: shown.display(["ADB1905", "MBBTAG"].contains(&translations[0].as_str())),
         blank,
         page,
         pages: starts.len(),
@@ -251,9 +271,32 @@ fn render_passage(
         lines: Vec::new(),
         note: String::new(),
         word: None,
+        warning,
         song: None,
         music: None,
         media: None,
+    })
+}
+
+/// A whole chapter in a saved translation is checked against the KJV's length.
+fn verse_count_warning(lib: &Library, passage: &Passage, columns: &[Column]) -> Result<String> {
+    if passage.start != 1 || passage.end < 999 {
+        return Ok(String::new());
+    }
+    let kjv = lib.verses("KJV", passage)?.len();
+    let off: Vec<String> = columns
+        .iter()
+        .filter(|c| saved::TRANSLATIONS.contains(&c.translation.as_str()))
+        .filter(|c| kjv > 0 && c.verses.len() != kjv)
+        .map(|c| format!("{} has {} verses", c.translation, c.verses.len()))
+        .collect();
+    Ok(if off.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "{} in this chapter and KJV has {kjv}: check it before showing.",
+            off.join(", ")
+        )
     })
 }
 
@@ -311,6 +354,7 @@ fn render_hymn(hymn: &Hymn, page: usize, blank: bool) -> Result<Screen> {
             .collect(),
         note,
         word: None,
+        warning: String::new(),
         song: Some(Song {
             id: hymn.id,
             title: hymn.title.clone(),
@@ -393,6 +437,7 @@ fn render_definition(lib: &Library, strongs: &str, page: usize, blank: bool) -> 
             translit: d.translit,
             gloss: d.gloss,
         }),
+        warning: String::new(),
         song: None,
         music: None,
         media: None,
@@ -497,6 +542,13 @@ struct Inner {
     music: Option<Music>,
     serial: u64,
     staged: Staged,
+    /// Counts what the operator did to the screen.
+    acted: u64,
+}
+
+// both numbers only grow, so their sum changes whenever either does
+fn mark_of(inner: &Inner) -> u64 {
+    inner.acted + inner.staged.serial
 }
 
 pub struct Hub {
@@ -535,6 +587,7 @@ impl Hub {
                 music: None,
                 serial,
                 staged,
+                acted: 0,
             }),
             screen: watch::Sender::new(screen),
         })
@@ -547,7 +600,32 @@ impl Hub {
     /// On error nothing changes. A failed save is not an error: the screen still changes.
     pub fn apply(&self, command: Command) -> Result<Screen> {
         // held until the screen is sent, so two phones cannot interleave
+        self.apply_to(&mut self.lock(), command)
+    }
+
+    /// Like [`Hub::apply`], unless the operator has done something since [`Hub::act`] gave `mark`.
+    pub fn apply_if(&self, mark: u64, command: Command) -> Result<Option<Screen>> {
         let mut inner = self.lock();
+        if mark_of(&inner) != mark {
+            return Ok(None);
+        }
+        self.apply_to(&mut inner, command).map(Some)
+    }
+
+    /// The operator did something: a passage still being fetched must not replace it.
+    pub fn act(&self) -> u64 {
+        let mut inner = self.lock();
+        inner.acted += 1;
+        mark_of(&inner)
+    }
+
+    /// Changes with every [`Hub::act`], command, and new Canva or YouTube request.
+    pub fn mark(&self) -> u64 {
+        mark_of(&self.lock())
+    }
+
+    fn apply_to(&self, inner: &mut Inner, command: Command) -> Result<Screen> {
+        inner.acted += 1;
         let mut next = inner.live.clone();
         let interrupts = matches!(command, Command::Show(_) | Command::Blank);
         match command {

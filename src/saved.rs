@@ -208,11 +208,12 @@ pub fn stored(c: &Connection, translation: &str, p: &Passage, now: i64) -> Resul
     if !complete {
         return Ok(Found::NeedsInternet);
     }
-    c.execute(
+    // a full disk must not keep a saved verse off the screen
+    let _ = c.execute(
         "UPDATE saved_verse SET used=?6 WHERE translation=?1 AND book=?2
          AND chapter=?3 AND verse BETWEEN ?4 AND ?5",
         params![translation, p.book, p.chapter, start, upper, now],
-    )?;
+    );
     Ok(Found::Ready(verses))
 }
 

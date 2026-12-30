@@ -2,7 +2,7 @@
 
 use easypresenter::Result;
 use easypresenter::auth::Auth;
-use easypresenter::import::{WordsImport, ensure_library, ensure_words, fetch};
+use easypresenter::import::{WordsImport, ensure_library, ensure_words, fetch, fetch_page};
 use easypresenter::library::Library;
 use easypresenter::live::Hub;
 use easypresenter::platform::{self, ProjectorHandle};
@@ -159,6 +159,9 @@ fn run() -> Result<()> {
         words,
         player,
         settle: Duration::from_secs(5),
+        pages: Arc::new(fetch_page),
+        // Bible Gateway is asked at most this often
+        page_pause: Duration::from_secs(15),
     };
     let pin_needed = Auth::new(lib.clone()).setup_needed().map_err(unusable)?;
     // outside the runtime: the sleep blocker makes blocking calls of its own

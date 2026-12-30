@@ -265,7 +265,8 @@ function chosen() {
 for (const id of ['translation', 'second']) {
   $(id).onchange = () => {
     save(id, $(id).value);
-    if (!$('preview').hidden && picked.passage) openPreview(picked);
+    // a choice made for one unsaved passage does not outlast a new choice here
+    if (!$('preview').hidden && picked.passage) openPreview({ passage: picked.passage });
   };
 }
 
@@ -291,6 +292,7 @@ async function openPreview(wanted) {
   $('show').disabled = true;
   $('edit').hidden = true;
   $('preview-note').textContent = 'Loading…';
+  $('preview-choice').hidden = true;
   setChildren($('preview-screen'));
   resetWords(wanted.passage);
   $('show').hidden = Boolean(wanted.definition);
@@ -308,13 +310,31 @@ async function openPreview(wanted) {
     if (passage) {
       // the pickers are empty if the list could not be fetched at sign-in
       if (!$('translation').value) await loadInfo();
-      const translations = chosen();
+      const translations = wanted.translations || chosen();
       query = `book=${passage.book}&chapter=${passage.chapter}&start=${passage.start}&end=${passage.end}`
         + `&translations=${encodeURIComponent(translations.join(','))}`;
       sends = { passage, translations };
     }
-    const shown = await call('GET', `/api/preview?${query}`);
+    let shown = await call('GET', `/api/preview?${query}`);
+    // a saved translation that has to be fetched first; Show need not wait for the preview
+    if (shown.waiting && mine === previews) {
+      ready = sends;
+      $('show').disabled = showing;
+    }
+    while (shown.waiting && mine === previews) {
+      $('preview-note').textContent = fetchingText(shown.waiting.seconds);
+      await oneSecond();
+      // asking keeps it wanted: a preview left behind is not fetched
+      if (mine === previews) shown = await call('GET', `/api/preview?${query}&ticket=${shown.waiting.ticket}`);
+    }
     if (mine !== previews) return;
+    if (shown.unsaved || shown.dropped) {
+      ready = undefined;
+      $('show').disabled = true;
+      $('preview-note').textContent = shown.dropped || shown.unsaved.sentence;
+      if (shown.unsaved) offer($('preview-choice'), shown.unsaved, sends, openPreview);
+      return;
+    }
     let note = '';
     if (shown.song) {
       // the whole song, to check it is the right one
@@ -326,7 +346,7 @@ async function openPreview(wanted) {
       drawScreen($('preview-screen'), shown);
       if (shown.pages > 1) note = `Too long for one screen: this is 1 of ${shown.pages}. After Show, NEXT moves on.`;
     }
-    $('preview-note').textContent = note;
+    $('preview-note').textContent = [shown.warning, note].filter(Boolean).join(' ');
     ready = sends;
     $('show').disabled = showing;
   } catch (error) {
@@ -337,12 +357,104 @@ async function openPreview(wanted) {
 $('show').onclick = async () => {
   if (!ready || showing) return;
   const mine = previews;
+  const sends = ready;
   showing = true;
-  const sent = await command($('show'), '/api/show', ready);
+  const sent = await command($('show'), '/api/show', sends);
   showing = false;
   // another result may have been tapped while this one was on its way
   $('show').disabled = !ready;
-  if (sent && mine === previews) $('preview-title').textContent = 'Sent to the projector';
+  if (!sent) return;
+  followShow(sent, sends);
+  if (!sent.waiting && mine === previews) $('preview-title').textContent = 'Sent to the projector';
+};
+
+// ── Saved translations ──
+
+const oneSecond = () => new Promise((done) => setTimeout(done, 1000));
+const fetchingText = (seconds) => (seconds
+  ? `Getting it from Bible Gateway in ${seconds} seconds…`
+  : 'Getting it from Bible Gateway…');
+
+// "Show it in KJV or ADB1905?": the operator chooses, nothing is switched by itself
+function offer(box, unsaved, sends, chose) {
+  setChildren(box, ...['KJV', 'ADB1905'].map((name) => {
+    const button = make('button', name);
+    button.type = 'button';
+    button.onclick = () => {
+      const translations = sends.translations
+        .map((t) => (t === unsaved.translation ? name : t))
+        .filter((t, i, all) => all.indexOf(t) === i);
+      box.hidden = true;
+      chose({ passage: sends.passage, translations }, button);
+    };
+    return button;
+  }));
+  box.hidden = false;
+}
+
+let shows = 0; // only the last Show is followed
+let fetchDone;
+
+// a Show that has to be fetched first: the server puts it up, this only says how it goes
+async function followShow(answer, sends) {
+  const mine = ++shows;
+  clearTimeout(fetchDone);
+  $('fetch-choice').hidden = true;
+  $('fetch').hidden = !answer.waiting;
+  if (!answer.waiting) return;
+  while (answer.waiting && mine === shows) {
+    $('fetch-note').textContent = fetchingText(answer.waiting.seconds);
+    await oneSecond();
+    try {
+      if (mine === shows) answer = await call('GET', `/api/saved/wait?ticket=${answer.waiting.ticket}`);
+    } catch (error) {
+      // the server still has the Show: keep asking
+      $('fetch-note').textContent = error.message;
+      if ($('app').hidden) return;
+    }
+  }
+  if (mine !== shows) return;
+  if (answer.unsaved) {
+    $('fetch-note').textContent = answer.unsaved.sentence;
+    // the choice was made after pressing Show, so it shows; Show itself may be disabled by now
+    offer($('fetch-choice'), answer.unsaved, sends, async (next, button) => {
+      const sent = await command(button, '/api/show', next);
+      if (sent) followShow(sent, next);
+    });
+    return;
+  }
+  $('fetch-note').textContent = answer.dropped || 'Sent to the projector';
+  if (answer.shown) $('preview-title').textContent = 'Sent to the projector';
+  fetchDone = setTimeout(() => { $('fetch').hidden = true; }, 8000);
+}
+
+async function loadSaved() {
+  const list = await call('GET', '/api/saved');
+  setChildren($('saved-list'), ...list.map((t) => make('p', t.permitted
+    ? `${t.translation}: ${t.used} verses, permitted copy`
+    : `${t.translation}: ${t.used} of ${t.limit} verses saved`)));
+}
+
+$('copy').onsubmit = (event) => {
+  event.preventDefault();
+  const file = $('copy-file').files[0];
+  if (!file) {
+    $('copy-state').textContent = 'Choose the file first.';
+    return;
+  }
+  const reader = new FileReader();
+  reader.onload = async () => {
+    $('copy-state').textContent = 'Importing…';
+    const done = await command($('copy-go'), '/api/saved/import', {
+      translation: $('copy-translation').value,
+      permission: $('copy-note').value,
+      json: reader.result,
+    });
+    // the reason for a refusal is in the bottom bar
+    $('copy-state').textContent = done ? `Imported ${done.verses} verses.` : $('error').textContent;
+    if (done) loadSaved().catch((error) => { $('error').textContent = error.message; });
+  };
+  reader.readAsText(file);
 };
 
 // ── Song editor ──
@@ -598,7 +710,7 @@ onScreen((shown) => {
     const off = shown.kind === 'media' && !shown.media.up;
     $('now').textContent = title ? `${off ? 'Not on screen' : 'On screen'}: ${title}` : 'Nothing on the projector';
     const screens = shown.pages > 1 ? `Screen ${shown.page + 1} of ${shown.pages}` : '';
-    const words = [shown.word ? '' : shown.note, screens].filter(Boolean).join(' · ');
+    const words = [shown.word ? '' : shown.note, screens, shown.warning].filter(Boolean).join(' · ');
     // a definition's note only repeats the screen number
     // Canva and YouTube have no words to draw here, only their name
     $('live-note').textContent = shown.kind === 'media' ? title : title ? words : 'Nothing on the projector yet.';
@@ -612,7 +724,8 @@ onScreen((shown) => {
 // ── Settings ──
 
 function drawInfo(info) {
-  const names = info.translations.map((name) => [name, name]);
+  const names = info.translations.concat(info.saved).map((name) => [name, name]);
+  fillSelect($('copy-translation'), info.saved.map((name) => [name, name]), $('copy-translation').value);
   // the picker's own value first: storage may be blocked. An empty "second" is a chosen None.
   const second = $('second').options.length ? $('second').value : load('second') || '';
   fillSelect($('translation'), names, $('translation').value || load('translation') || 'KJV');
@@ -636,6 +749,7 @@ async function loadInfo() {
 $('settings').addEventListener('toggle', () => {
   if (!$('settings').open) return;
   loadInfo().catch((error) => { $('error').textContent = error.message; });
+  loadSaved().catch((error) => { $('error').textContent = error.message; });
   checkImport();
 });
 

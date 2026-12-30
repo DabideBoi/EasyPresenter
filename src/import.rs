@@ -97,6 +97,11 @@ pub fn fetch(url: &str) -> Result<Vec<u8>> {
     fetch_within(url, Duration::from_secs(600))
 }
 
+/// For one passage page: a hanging request would keep every other one waiting.
+pub fn fetch_page(url: &str) -> Result<Vec<u8>> {
+    fetch_within(url, Duration::from_secs(30))
+}
+
 /// `limit` covers the whole request, the body included.
 fn fetch_within(url: &str, limit: Duration) -> Result<Vec<u8>> {
     let mut response = ureq::get(url)
