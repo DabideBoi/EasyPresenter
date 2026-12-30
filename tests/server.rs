@@ -1641,3 +1641,22 @@ fn an_old_editor_does_not_overwrite_or_delete_another_phones_song() {
     assert_eq!(s.post("/api/hymns/delete", &cookie, now).0, 200);
 }
 
+#[test]
+fn hymnsite_gets_its_pause_after_the_sound_bank_too() {
+    static ASKED: AtomicBool = AtomicBool::new(false);
+    let s = server_on(Duration::from_secs(30), |url| {
+        if url == SITEMAP {
+            ASKED.store(true, Ordering::SeqCst);
+        }
+        web(url)
+    });
+    let cookie = s.sign_in();
+    let status = || json_of(&s, "/api/import", &cookie);
+    // Stop and Import again, as often as anyone likes
+    assert_eq!(s.post("/api/import", &cookie, json!({"run": true})).0, 200);
+    until(|| status()["message"] == "Importing hymns");
+    std::thread::sleep(Duration::from_millis(300));
+    s.post("/api/import", &cookie, json!({"run": false}));
+    until(|| status()["running"] == false);
+    assert!(!ASKED.load(Ordering::SeqCst), "asked without the pause");
+}

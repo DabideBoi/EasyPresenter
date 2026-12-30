@@ -1333,6 +1333,10 @@ fn run_import(shared: &Arc<Shared>) -> String {
     };
     // these are tried again, and filling one in adds no hymn
     let refills = incomplete();
+    // the sound bank came from HymnSite too, and a run stopped just now may have asked
+    if !wait() {
+        return STOPPED.into();
+    }
     let done = hymns::import(app.lib.connection(), &*app.fetch, &wait, &|tried, total| {
         if !stopped() {
             let mut now = progress(shared);
