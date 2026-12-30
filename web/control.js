@@ -137,8 +137,10 @@ function signedIn() {
   clearTimeout(again);
   $('gate').hidden = true;
   $('app').hidden = false;
+  arrange();
   $('error').textContent = '';
   loadInfo().catch((error) => { $('error').textContent = error.message; });
+  if (section === 'local') loadFiles();
   // the search text survives a sign-out, so its results come back
   if ($('q').value.trim()) searchSoon(0);
   if (!$('preview').hidden && !toShow) openPreview(picked);
@@ -146,6 +148,113 @@ function signedIn() {
   checkWords();
   loadQueue();
 }
+
+// ── Docks ──
+
+const wide = window.matchMedia('(min-width: 900px)');
+
+// one set of buttons: on a desktop beside what they move, on a phone always at hand
+function arrange() {
+  if (wide.matches) {
+    $('live-tools').append($('controls'));
+    $('service-tools').prepend($('queue-next'));
+  } else {
+    document.querySelector('.control footer').append($('controls'));
+    $('next-slot').append($('queue-next'));
+  }
+  fitThumbs();
+}
+
+// The small black screens: drawn at 640x360 like a projector, then scaled to the dock.
+function fitThumbs() {
+  for (const stage of document.querySelectorAll('.stage')) {
+    const width = stage.parentNode.clientWidth;
+    if (!width) continue;
+    stage.style.transform = `scale(${width / 640})`;
+    const area = stage.querySelector('.area');
+    if (!area) continue;
+    const columns = area.firstElementChild;
+    const fits = () => columns.offsetHeight <= area.clientHeight
+      && Array.from(columns.children).every((column) => column.scrollWidth <= column.clientWidth);
+    const largest = () => {
+      let low = 8;
+      let high = 80;
+      while (low < high) {
+        const middle = Math.ceil((low + high) / 2);
+        columns.style.fontSize = `${middle}px`;
+        if (fits()) low = middle;
+        else high = middle - 1;
+      }
+      columns.style.fontSize = `${low}px`;
+      return low;
+    };
+    // as on the projector: a lyric line stays whole, unless that takes very small text
+    columns.classList.toggle('nowrap', Boolean(columns.querySelector('.line')));
+    if (largest() < 18 && columns.classList.contains('nowrap')) {
+      columns.classList.remove('nowrap');
+      largest();
+    }
+  }
+}
+
+// scrollIntoView would also push the fixed layout around it
+function reveal(node, atTop) {
+  let box = node.parentNode;
+  while (box && box !== document.body && getComputedStyle(box).overflowY !== 'auto') box = box.parentNode;
+  if (!box || box === document.body || !box.clientHeight) return;
+  const at = node.getBoundingClientRect();
+  const seen = box.getBoundingClientRect();
+  if (atTop || at.top < seen.top || at.bottom > seen.bottom) {
+    box.scrollTop += at.top - seen.top - (atTop ? 0 : seen.height / 3);
+  }
+}
+
+// The list of slides; `press` makes the rows buttons. Redrawn only when its words change.
+function drawRows(box, rows, current, title, press) {
+  const key = JSON.stringify([title, rows]);
+  if (box.dataset.key !== key) {
+    box.dataset.key = key;
+    box.dataset.current = '';
+    setChildren(box, ...rows.map(({ label, text }, i) => {
+      const row = el(press ? 'button' : 'div', 'slide', make('b', label), make('span', text));
+      if (press) {
+        row.type = 'button';
+        row.onclick = () => press(i);
+      }
+      return row;
+    }));
+  }
+  Array.from(box.children).forEach((row, i) => {
+    if (i === current) row.setAttribute('aria-current', 'true');
+    else row.removeAttribute('aria-current');
+  });
+  // only when it moves, and only once it can be seen
+  if (box.children[current] && box.clientHeight && box.dataset.current !== String(current)) {
+    box.dataset.current = String(current);
+    reveal(box.children[current]);
+  }
+}
+
+// phones show one dock at a time
+function showTab(name) {
+  const app = $('app');
+  const hidden = !wide.matches && app.dataset.tab !== name && app.contains(document.activeElement)
+    && $('docks').contains(document.activeElement);
+  app.dataset.tab = name;
+  for (const button of $('tabs').children) {
+    button.setAttribute('aria-pressed', String(button.dataset.tab === name));
+    // the focus must not stay on a button that is now out of sight
+    if (hidden && button.dataset.tab === name) button.focus();
+  }
+  fitThumbs();
+  if (name === 'live' && onNow) {
+    $('live-rows').dataset.current = '';
+    drawLiveRows(onNow);
+  }
+}
+for (const button of $('tabs').children) button.onclick = () => showTab(button.dataset.tab);
+wide.addListener(arrange);
+addEventListener('resize', fitThumbs);
 
 // ── Search ──
 
@@ -168,19 +277,40 @@ function searchSoon(delay) {
 const CATEGORIES = {
   bible: ['John 3:16 or words', 'No verses found'],
   dictionary: ['love, agape or G26', 'No dictionary words found'],
-  hymn: ['Hymn title', 'No hymns found. Try Lyrics.'],
+  hymn: ['Song title', 'No songs found. Try Lyrics.'],
 };
-let filter = load('filter');
+// the Library's sections: three search, three add media
+const SECTIONS = ['hymn', 'bible', 'dictionary', 'canva', 'youtube', 'local'];
+let section = load('filter');
+if (SECTIONS.indexOf(section) === -1) section = 'bible';
+let filter = Object.prototype.hasOwnProperty.call(CATEGORIES, section) ? section : 'bible';
 let lyrics = load('lyrics') === '1';
-if (!Object.prototype.hasOwnProperty.call(CATEGORIES, filter)) filter = 'bible';
 
 function drawFilter() {
-  for (const button of $('filters').children) button.setAttribute('aria-pressed', String(button.dataset.in === filter));
-  $('q').placeholder = filter === 'hymn' && lyrics ? 'Hymn title or lyrics' : CATEGORIES[filter][0];
+  for (const name of SECTIONS) {
+    const open = name === section;
+    document.querySelector(`[data-section="${name}"]`).setAttribute('aria-expanded', String(open));
+    $(`body-${name}`).hidden = !open;
+  }
+  for (const kind of ['canva', 'youtube', 'local']) $(`${kind}-form`).hidden = kind !== section;
+  // one search box, under whichever header is open
+  if (section === filter && $('finder').parentNode !== $(`body-${filter}`)) $(`body-${filter}`).append($('finder'));
+  $('q').placeholder = filter === 'hymn' && lyrics ? 'Song title or lyrics' : CATEGORIES[filter][0];
   $('lyrics').hidden = filter !== 'hymn';
   $('pickers').hidden = filter !== 'bible';
   $('new').hidden = filter !== 'hymn';
   $('lyrics').setAttribute('aria-pressed', String(lyrics));
+}
+function openSection(name) {
+  section = name;
+  save('filter', name);
+  const changed = Object.prototype.hasOwnProperty.call(CATEGORIES, name) && filter !== name;
+  if (changed) filter = name;
+  $('media-error').textContent = '';
+  drawFilter();
+  if (!changed) return;
+  closePreview();
+  searchSoon(0);
 }
 $('lyrics').onclick = () => {
   lyrics = !lyrics;
@@ -189,15 +319,7 @@ $('lyrics').onclick = () => {
   closePreview();
   searchSoon(0);
 };
-for (const button of $('filters').children) {
-  button.onclick = () => {
-    filter = button.dataset.in;
-    save('filter', filter);
-    drawFilter();
-    closePreview();
-    searchSoon(0);
-  };
-}
+for (const name of ['hymn', 'bible', 'dictionary']) $(`tool-${name}`).onclick = () => openSection(name);
 drawFilter();
 
 async function runSearch(q, mine) {
@@ -205,7 +327,7 @@ async function runSearch(q, mine) {
   let note;
   try {
     found = await call('GET', `/api/search?q=${encodeURIComponent(q)}&in=${filter}${filter === 'hymn' && lyrics ? '&lyrics=1' : ''}`);
-    const nothing = filter === 'hymn' && lyrics ? 'No hymns found' : CATEGORIES[filter][1];
+    const nothing = filter === 'hymn' && lyrics ? 'No songs found' : CATEGORIES[filter][1];
     note = found.length ? '' : nothing;
   } catch (error) {
     note = error.message;
@@ -220,7 +342,7 @@ function resultButton(found) {
   const { hymn, passage, definition, lemma, title, preview } = found;
   const button = make('button', '', 'result');
   button.type = 'button';
-  if (hymn) button.append(make('em', 'HYMN', 'mark'));
+  if (hymn) button.append(make('em', 'SONG', 'mark'));
   if (definition) {
     button.append(make('em', 'WORD', 'mark'), original('span', 'original', lemma, definition[0] === 'H'), ' ');
   }
@@ -230,7 +352,9 @@ function resultButton(found) {
     button.classList.add('picked');
     $('q').blur();
     openPreview((hymn && { hymn }) || (definition && { definition }) || { passage });
-    $('preview').scrollIntoView(true);
+    showTab('preview');
+    $('preview-rows').parentNode.scrollTop = 0;
+    $('preview').scrollTop = 0; // the one that scrolls on a phone
   };
   return button;
 }
@@ -288,6 +412,7 @@ function closePreview() {
   toShow = undefined;
   toQueue = undefined;
   $('preview').hidden = true;
+  $('preview-name').textContent = '';
 }
 
 async function openPreview(wanted) {
@@ -303,10 +428,15 @@ async function openPreview(wanted) {
   $('preview-note').textContent = 'Loading…';
   $('preview-choice').hidden = true;
   setChildren($('preview-screen'));
+  drawRows($('preview-rows'), [], 0, '');
+  $('preview-name').textContent = '';
+  $('preview-thumb').hidden = Boolean(wanted.definition);
   resetWords(wanted.passage);
-  $('show-row').hidden = Boolean(wanted.definition);
   if (wanted.definition) {
-    // the definition view has its own Show
+    toShow = { definition: wanted.definition };
+    toQueue = toShow;
+    $('show').disabled = showing;
+    $('queue-add').disabled = false;
     $('preview-note').textContent = '';
     $('words').hidden = false;
     openDefinition(wanted.definition);
@@ -349,15 +479,15 @@ async function openPreview(wanted) {
       return;
     }
     let note = '';
+    $('preview-name').textContent = titled(shown);
+    drawScreen($('preview-screen'), shown);
+    drawRows($('preview-rows'), shown.rows || [], shown.page, shown.title);
+    fitThumbs();
     if (shown.song) {
-      // the whole song, to check it is the right one
-      drawSong($('preview-screen'), shown.song);
-      $('preview-screen').prepend(make('p', titled(shown), 'reference'));
-      note = shown.pages > 1 ? `${shown.pages} screens. After Show, NEXT moves on.` : '';
+      note = shown.pages > 1 ? `${shown.pages} screens. After Go Live, Next moves on.` : '';
       $('edit').hidden = false;
-    } else {
-      drawScreen($('preview-screen'), shown);
-      if (shown.pages > 1) note = `Too long for one screen: this is 1 of ${shown.pages}. After Show, NEXT moves on.`;
+    } else if (shown.pages > 1) {
+      note = `Too long for one screen: ${shown.pages} screens. After Go Live, Next moves on.`;
     }
     $('preview-note').textContent = [shown.warning, note].filter(Boolean).join(' ');
     toShow = sends;
@@ -380,7 +510,10 @@ $('show').onclick = async () => {
   $('show').disabled = !toShow;
   if (!sent) return;
   followShow(sent, sends);
-  if (!sent.waiting && mine === previews) $('preview-title').textContent = 'Sent to the projector';
+  if (!sent.waiting && mine === previews) {
+    $('preview-title').textContent = 'Sent to the projector';
+    showTab('live');
+  }
 };
 
 // ── Saved translations ──
@@ -504,10 +637,8 @@ function showEditor(song) {
   editing = song;
   const open = Boolean(song);
   $('editor').hidden = !open;
-  for (const id of ['search', 'new', 'add-media', 'search-note', 'results']) $(id).hidden = open;
-  // "New song" is for Hymns only
-  drawFilter();
-  if (open) $('new').hidden = true;
+  // the docks under it are out of reach of the keyboard too
+  $('docks').classList.toggle('editing', open);
   if (!open) return;
   closePreview();
   $('editor-title').textContent = song.id ? 'Edit song' : 'New song';
@@ -515,7 +646,7 @@ function showEditor(song) {
   for (const field of ['title', 'author', 'composer', 'lyrics']) {
     $(`song-${field}`).value = song[field] === undefined || song[field] === null ? '' : song[field];
   }
-  $('editor').scrollIntoView(true);
+  $('editor').scrollTop = 0;
 }
 
 $('new').onclick = () => showEditor({ id: 0 });
@@ -546,7 +677,6 @@ $('editor').onsubmit = async (event) => {
   showEditor();
   searchSoon(0);
   openPreview({ hymn: saved.id });
-  $('preview').scrollIntoView(true);
 };
 $('delete').onclick = async () => {
   const warning = editing.imported
@@ -574,8 +704,8 @@ async function checkImport() {
     const now = await call('GET', '/api/import');
     running = now.running;
     const doing = `${now.message}${now.total ? `: ${now.tried} of ${now.total}` : ''}`;
-    $('import-state').textContent = running ? doing : `${now.hymns} hymns stored. ${now.message}`;
-    $('import-note').textContent = running ? `Hymn import. ${doing}` : '';
+    $('import-state').textContent = running ? doing : `${now.hymns} songs stored. ${now.message}`;
+    $('import-note').textContent = running ? `Song import. ${doing}` : '';
     $('import').disabled = running;
     $('import-stop').disabled = !running;
   } catch (error) {
@@ -651,7 +781,10 @@ function mediaItem(form) {
   return { link: form.querySelector('.link').value, name: form.querySelector('.name').value };
 }
 function showItem(button, item) {
-  return sendMedia(button, '/api/media', item);
+  return sendMedia(button, '/api/media', item).then((sent) => {
+    if (sent) showTab('live');
+    return sent;
+  });
 }
 
 const KINDS = ['canva', 'youtube', 'local'];
@@ -664,14 +797,9 @@ for (const kind of KINDS) {
     event.target.blur();
   };
   $(`add-${kind}`).onclick = () => {
-    const open = form.hidden;
-    $('media-error').textContent = '';
-    for (const other of KINDS) {
-      $(`${other}-form`).hidden = !(open && other === kind);
-      $(`add-${other}`).setAttribute('aria-expanded', String(open && other === kind));
-    }
-    if (open && kind === 'local') loadFiles();
-    else if (open) form.querySelector('.link').focus();
+    openSection(kind);
+    if (kind === 'local') loadFiles();
+    else form.querySelector('.link').focus();
   };
   if (kind === 'local') continue;
   form.onsubmit = async (event) => {
@@ -685,7 +813,7 @@ for (const kind of KINDS) {
     $('media-added').textContent = '';
     if (!await sendMedia(form.querySelector('.queue'), '/api/queue/add', mediaItem(form))) return;
     form.reset();
-    $('media-added').textContent = 'Added to the queue';
+    $('media-added').textContent = 'Added to the service';
   };
 }
 $('sign-in').onclick = () => {
@@ -727,16 +855,21 @@ function fileRow({ file, name, video, size, missing }) {
     loadFiles();
   };
   const what = `${video ? 'Video' : 'Picture'}, ${missing ? 'missing from the church computer' : sized(size)}`;
-  const show = button('Show', (node) => change(node, '/api/show', { file }));
+  const show = button('Go Live', async (node) => {
+    $('local-error').textContent = '';
+    if (await command(node, '/api/show', { file })) showTab('live');
+    else $('local-error').textContent = $('error').textContent;
+    loadFiles();
+  });
   show.disabled = missing;
   const row = make('div', '', 'file');
   // said in the row itself: the list can be longer than the screen
   const added = make('p', '');
   added.setAttribute('role', 'status');
-  const queue = button('Add to queue', async (node) => {
+  const queue = button('Add to Service', async (node) => {
     added.textContent = '';
     $('local-error').textContent = '';
-    if (await command(node, '/api/queue/add', { file })) added.textContent = 'Added to the queue';
+    if (await command(node, '/api/queue/add', { file })) added.textContent = 'Added to the service';
     else $('local-error').textContent = $('error').textContent;
   });
   queue.disabled = missing;
@@ -936,7 +1069,7 @@ $('queue-add').onclick = async () => {
   // emptied first, or a screen reader says nothing the second time
   $('preview-title').textContent = '';
   setTimeout(() => {
-    if (mine === previews) $('preview-title').textContent = 'Added to the queue, not on the projector yet';
+    if (mine === previews) $('preview-title').textContent = 'Added to the service, not on the projector yet';
   }, 100);
 };
 
@@ -976,8 +1109,15 @@ function movedAnother(id) {
   return false;
 }
 
+// the Library's own icons
+const ICONS = { Verses: 'bible', Song: 'hymn', Word: 'dictionary', Canva: 'canva', YouTube: 'youtube' };
+function icon(about) {
+  const name = ICONS[about.split(' ')[0]] || 'local';
+  return document.querySelector(`[data-section="${name}"] .icon`).cloneNode(true);
+}
+
 function queueRow(item) {
-  const open = el('button', 'qshow',
+  const open = el('button', 'qshow', icon(item.about),
     make('b', item.name), make('span', item.about), make('span', item.note, 'qnote'), make('span', '', 'qmark'));
   open.type = 'button';
   open.onclick = () => queueCommand('/api/queue/show', { id: item.id }, undefined, true);
@@ -1018,7 +1158,7 @@ function drawQueue() {
   $('queue-resting').hidden = !queued.resting;
   $('queue-empty').hidden = items.length > 0;
   $('queue-clear').hidden = !items.length;
-  $('queue-jump').textContent = `Queue (${items.length})`;
+  $('tab-service').textContent = `Service (${items.length})`;
   drawNext();
   markQueue();
 }
@@ -1027,7 +1167,7 @@ function drawNext() {
   const { items, next } = queued;
   $('queue-next').disabled = !next;
   $('queue-next').textContent = next ? `Next: ${next.name} ▶\uFE0E`
-    : items.length ? 'End of the queue' : 'Next item';
+    : items.length ? 'End of the service' : 'Next item';
 }
 
 // which one is on the projector, or on its way there
@@ -1053,12 +1193,10 @@ $('queue-next').onclick = () => {
 };
 $('queue-clear').onclick = () => {
   const ids = queued.items.map((item) => item.id);
-  if (confirm(`Remove all ${ids.length} items from the queue?`)) {
+  if (confirm(`Remove all ${ids.length} items from the service?`)) {
     queueCommand('/api/queue/remove', { ids });
   }
 };
-$('queue-jump').onclick = () => $('queue').scrollIntoView(true);
-$('queue-top').onclick = () => document.querySelector('.find').scrollIntoView(true);
 
 // ── Back, blank, next ──
 
@@ -1123,6 +1261,11 @@ document.addEventListener('click', () => {
   drawNow();
 }, true);
 
+function drawLiveRows(shown) {
+  drawRows($('live-rows'), shown.rows || [], shown.page, shown.title,
+    (page) => command({}, '/api/page', { page, title: onNow.title }));
+}
+
 onScreen((shown) => {
   onNow = shown;
   drawMusic();
@@ -1150,6 +1293,9 @@ onScreen((shown) => {
     $('live-note').textContent = shown.kind === 'media' || shown.kind === 'file' ? title : title ? words : 'Nothing on the projector yet.';
   }
   drawScreen($('live'), shown);
+  $('live-name').textContent = shown.title ? titled(shown) : '';
+  drawLiveRows(shown);
+  fitThumbs();
 }, (connected) => {
   document.body.classList.toggle('offline', !connected);
   $('link').textContent = connected ? '' : 'No connection. The projector may have changed.';
@@ -1182,11 +1328,27 @@ async function loadInfo() {
   drawInfo(await call('GET', '/api/info'));
 }
 
-$('settings').addEventListener('toggle', () => {
-  if (!$('settings').open) return;
+function openSettings(open) {
+  $('settings').hidden = !open;
+  if (!open) {
+    $('settings-open').focus();
+    return;
+  }
+  $('settings-close').focus();
   loadInfo().catch((error) => { $('error').textContent = error.message; });
   loadSaved().catch((error) => { $('error').textContent = error.message; });
   checkImport();
+}
+$('settings-open').onclick = () => openSettings(true);
+$('settings-close').onclick = () => openSettings(false);
+document.addEventListener('keydown', (event) => {
+  if ((event.key === 'Escape' || event.key === 'Esc') && !$('settings').hidden) openSettings(false);
+});
+// the docks behind it stay out of the keyboard's reach
+document.addEventListener('focusin', (event) => {
+  if (!$('settings').hidden && $('docks').contains(event.target) && !$('settings').contains(event.target)) {
+    $('settings-close').focus();
+  }
 });
 
 async function setProjector(control, wanted) {
@@ -1225,6 +1387,7 @@ async function openWords() {
   const { book, chapter, start, end } = picked.passage;
   $('words').hidden = false;
   setChildren($('words'), make('p', 'Loading…'));
+  reveal($('words'), true);
   try {
     const found = await call('GET', `/api/words?book=${book}&chapter=${chapter}&start=${start}&end=${end}`);
     if (mine === wordsAsked) drawWords(found, book < 40);
@@ -1264,11 +1427,11 @@ async function openDefinition(strongs, list) {
     back.push(button);
   }
   setChildren($('words'), ...back, make('p', 'Loading…'));
-  if (list) $('words').scrollIntoView(true);
+  if (list) reveal($('words'), true);
   try {
     const found = await call('GET', `/api/definition?strongs=${encodeURIComponent(strongs)}`);
     if (mine !== wordsAsked) return;
-    const show = make('button', 'Show on projector');
+    const show = make('button', 'Go Live');
     show.type = 'button';
     show.id = 'definition-show';
     const sent = make('p', '');
@@ -1277,19 +1440,21 @@ async function openDefinition(strongs, list) {
       sent.textContent = '';
       if (!await command(show, '/api/show', { definition: found.strongs })) return;
       sent.textContent = 'Sent to the projector';
-      if (!list) $('preview-title').textContent = sent.textContent;
+      showTab('live');
     };
-    const queue = make('button', 'Add to queue');
+    const queue = make('button', 'Add to Service');
     queue.type = 'button';
     queue.id = 'definition-queue';
     queue.onclick = async () => {
       sent.textContent = '';
-      if (await command(queue, '/api/queue/add', { definition: found.strongs })) sent.textContent = 'Added to the queue';
+      if (await command(queue, '/api/queue/add', { definition: found.strongs })) sent.textContent = 'Added to the service';
     };
+    // a definition searched for has the toolbar's buttons; one opened from a verse needs its own
+    if (!list) $('preview-name').textContent = found.lemma;
     setChildren($('words'), ...back,
       original('p', 'lemma', found.lemma, found.strongs[0] === 'H'),
       make('p', `${found.translit} · ${found.gloss} · ${found.strongs}`, 'sounds'),
-      el('div', 'row', show, queue), sent,
+      ...(list ? [el('div', 'row', show, queue), sent] : []),
       ...found.meaning.split('\n').map((line) => make('p', line, 'meaning')));
   } catch (error) {
     if (mine === wordsAsked) setChildren($('words'), ...back, make('p', error.message));
@@ -1327,6 +1492,8 @@ if (window.visualViewport) {
   const fit = () => {
     const view = window.visualViewport;
     const covered = view.scale < 1.01 && innerHeight - view.height > 100;
+    // the menu and tabs make room for what is being typed
+    document.body.classList.toggle('typing', covered);
     document.body.style.top = covered ? `${view.offsetTop}px` : '';
     document.body.style.height = covered ? `${view.height}px` : '';
   };

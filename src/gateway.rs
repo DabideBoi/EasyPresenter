@@ -493,7 +493,7 @@ fn sentence(e: Box<dyn std::error::Error + Send + Sync>) -> String {
 }
 
 fn taken_off() -> Status {
-    Status::Dropped("Not shown: it was removed from the queue.".into())
+    Status::Dropped("Not shown: it was removed from the service.".into())
 }
 
 fn something_else() -> Status {

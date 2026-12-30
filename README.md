@@ -9,7 +9,7 @@ It can:
 - show the Greek or Hebrew words behind a verse, and their meanings
 - show hymns, play their accompaniment, and give musicians the whole song with its chords
 - show your own pictures and videos, Canva designs and YouTube videos
-- line up a whole service in a queue
+- line up a whole service in advance
 
 It runs on one computer connected to the projector (the "church computer"). The first start needs internet, once, to download the Bible. After that verses work without internet. Phones only need to be on the same Wi-Fi as the computer.
 
@@ -38,22 +38,22 @@ To change the PIN, or if it is forgotten, stop the program and start it once wit
 
 The address can change if the router gives the computer a new one. Reserving the computer's address in the router prevents this.
 
-Meanwhile the program downloads the Greek and Hebrew words (about 110 MB) by itself. The control page shows how far it is. If it does not finish, it tries again at the next start. Then import the hymns, if you want them (see [Hymns](#hymns)).
+Meanwhile the program downloads the Greek and Hebrew words (about 110 MB) by itself. The control page shows how far it is. If it does not finish, it tries again at the next start. Then import the hymns, if you want them (see [Songs](#songs)).
 
 ## A normal service
 
 1. Start the program. The projector window opens by itself.
 2. On your phone, open the saved page. If it does not open, press **Alt+Tab** on the computer until you see the program's window and the address.
 3. Give others the **Follow along** address, also shown under **Settings** with a QR code.
-4. Find a verse or hymn, tap it, and press **Show on projector**. A tap alone only shows a preview on your phone.
-5. **NEXT** and **BACK** move on and back. **BLANK** makes the screen black; **UNBLANK** brings it back.
+4. Find a verse or song in the **Library**, tap it, and press **Go Live**. A tap alone only shows it in **Preview**.
+5. **NEXT** and **BACK** move on and back, and tapping a line under **Live** jumps to it. **BLANK** makes the screen black; **UNBLANK** brings it back.
 6. To stop, press **Ctrl+C** in the program's window. The projector closes with it. Do not just close the program's window: on Windows the projector can then stay open (click it and press **Alt+F4**).
 
 If the projector window is covered or stuck, press **Close projector**, then **Open projector**, under **Settings**. Closing it shows the desktop on every screen.
 
 ## Finding verses
 
-The search box looks in one place at a time: the buttons under it choose **Bible**, **Dictionary** or **Hymns**. In **Bible**, type a reference (John 3:16-21) or words. Choose the translation under **Bible**, and a second one under **Also show**. A long passage is split into several screens.
+The search box looks in one place at a time: open **Songs**, **Bibles** or **Dictionary** in the **Library**. In **Bibles**, type a reference (John 3:16-21) or words. Choose the translation under **Bible**, and a second one under **Also show**. A long passage is split into several screens.
 
 ## Following along, and musicians
 
@@ -61,14 +61,14 @@ Anyone on the church Wi-Fi can open the **Follow along** address. No PIN is need
 
 Musicians open the same address with `musicians` added at the end, and see the whole hymn with its chords.
 
-## Hymns
+## Songs
 
 **Import them once.** Under **Settings** press **Import hymns**. It brings in the Baptist Hymnal hymns from HymnSite, and the sounds for the music (32 MB). This needs internet and takes an hour or more, because HymnSite is asked for one file at a time. You may close the page meanwhile. You can stop it and continue later. Do not start it during a service: **BLANK** may answer late while the library is being copied.
 
-- **Find a hymn:** choose **Hymns** and type words from its title. To search the words of the hymns too, press **Lyrics**. Two hymns with the same title are told apart by the name of their tune.
-- **Show it:** tap it, then **Show on projector**. **NEXT** and **BACK** move through the stanzas and the refrain. You move the words yourself; they do not follow the music.
-- **Music:** hymns that have music get buttons below BACK and NEXT. Choose the number of verses and piano or organ, then **Play**. Nothing plays before that. The sound comes from the church computer, and the line above the buttons says whether it is really playing. **BLANK**, **NEXT** and **BACK** leave it running; showing something else stops it. Try how loud it is before a service.
-- **Your own songs:** **+ New song** (with **Hymns** chosen), or **Edit song** under a preview. Leave a blank line between stanzas, start each with `1.` `2.` `3.`, and start the refrain with `Refrain:`. Chords go in square brackets: `[G]Amazing [C]grace`.
+- **Find a hymn:** open **Songs** and type words from its title. To search the words of the hymns too, press **Lyrics**. Two hymns with the same title are told apart by the name of their tune.
+- **Show it:** tap it, then **Go Live**. **NEXT** and **BACK** move through the stanzas and the refrain. You move the words yourself; they do not follow the music.
+- **Music:** hymns that have music get buttons below BACK and NEXT (on a computer screen, under them in **Live**). Choose the number of verses and piano or organ, then **Play**. Nothing plays before that. The sound comes from the church computer, and the line above the buttons says whether it is really playing. **BLANK**, **NEXT** and **BACK** leave it running; showing something else stops it. Try how loud it is before a service.
+- **Your own songs:** **+ New** (in **Songs**), or **Edit** in **Preview**. Leave a blank line between stanzas, start each with `1.` `2.` `3.`, and start the refrain with `Refrain:`. Chords go in square brackets: `[G]Amazing [C]grace`.
 - **Changed on two phones:** if the song was changed on another phone meanwhile, saving is refused and your words stay in the editor.
 - **Deleting:** an imported hymn that you delete comes back at the next import.
 
@@ -82,30 +82,30 @@ If a publisher permits your church to keep a full copy, import it under **Settin
 
 ## Greek and Hebrew
 
-Tap a verse, then **Greek words** or **Hebrew words**. Tap a word to read its meaning, and **Show on projector** to put it on screen. **NEXT** and **BACK** move through a long meaning. To look a word up, choose **Dictionary** and type an English word (love), the Greek or Hebrew word in English letters (agape) or a Strong's number (G26).
+Tap a verse, then **Greek words** or **Hebrew words**. Tap a word to read its meaning, and **Go Live** to put it on screen. **NEXT** and **BACK** move through a long meaning. To look a word up, open **Dictionary** and type an English word (love), the Greek or Hebrew word in English letters (agape) or a Strong's number (G26).
 
-## The queue
+## The service
 
-Press **Add to queue** beside **Show**, under a verse, hymn or definition, a Canva or YouTube link, or a file. The queue can be prepared before the service and is still there after a restart. It holds 200 items.
+Press **Add to Service** beside **Go Live**, for a verse, song or definition, a Canva or YouTube link, or a file. The service can be prepared beforehand and is still there after a restart. It holds 200 items.
 
-- Press **Queue** at the top of the control page to see it. **▲** and **▼** change the order, **✕** removes one item, **Clear all** empties it, and **▲ Search** takes you back.
-- During the service, the **Next** button at the top names what it will show: the item after the one you last showed from the queue. **NEXT** and **BACK** at the bottom still move inside what is on screen. You can also tap any item.
+- It is the **Service** panel on the right (on a phone, the **Service** tab). **▲** and **▼** change the order, **✕** removes one item, and **Clear all** empties it.
+- During the service, the **Next** button (on a phone, at the top) names what it will show: the item after the one you last showed from the service. **NEXT** and **BACK** still move inside what is on screen. You can also tap any item.
 - A video still waits for **Play**, and hymn music never starts by itself.
 - If an item cannot be shown (a deleted song, no internet), the page says why. Press **Next** again to go on.
 
-**At home, with internet:** add the passages in AMP, ESV, NASB, LSB or MBBTAG to the queue. The program saves them in queue order, and each row changes from **needs internet** to **ready offline**. Leave it running until they all have. The limit of 250 still holds, so a passage that does not fit stays **needs internet**.
+**At home, with internet:** add the passages in AMP, ESV, NASB, LSB or MBBTAG to the service. The program saves them in service order, and each row changes from **needs internet** to **ready offline**. Leave it running until they all have. The limit of 250 still holds, so a passage that does not fit stays **needs internet**.
 
 ## Your own pictures and videos
 
-Under **Add media**, press **Local file**, choose a picture or video on the phone or computer you are holding, give it a name if you like, and press **Add**. It is copied to the church computer, so showing it needs no internet. Keep the page open until the copy is finished; **Cancel** stops it.
+In the **Library**, open **Pictures & Videos**, choose a picture or video on the phone or computer you are holding, give it a name if you like, and press **Add**. It is copied to the church computer, so showing it needs no internet. Keep the page open until the copy is finished; **Cancel** stops it.
 
 - **What is accepted:** JPG and PNG pictures, MP4 and WebM videos, up to 4 GB each, as long as 1 GB stays free on the disk. iPhone HEIC pictures and MOV videos are not accepted: send pictures as JPG (on the iPhone: Settings, Camera, Formats, Most Compatible), and convert videos to MP4 first.
-- **Show:** the files already copied are listed there, and can be renamed. A video waits until you press **Play**; **Pause** and **Go to** work too, and the screen turns black when it ends. **BLANK** pauses it where it is. The line under "On screen" says whether it is really playing, and if the projector cannot play it.
-- **Delete** removes the copy from the church computer. The file on the projector cannot be deleted. A deleted file stays in the queue, marked as deleted.
+- **Go Live:** the files already copied are listed there, and can be renamed. A video waits until you press **Play**; **Pause** and **Go to** work too, and the screen turns black when it ends. **BLANK** pauses it where it is. The line under **Live** says whether it is really playing, and if the projector cannot play it.
+- **Delete** removes the copy from the church computer. The file on the projector cannot be deleted. A deleted file stays in the service, marked as deleted.
 
 ## Canva and YouTube
 
-These two need internet. Under **Add media**, press **Canva** or **YouTube**, paste the link, give it a name if you like, and press **Show**. The screen changes only when the page is ready; if it cannot be loaded, the screen keeps what it was showing and the control page says why.
+These two need internet. In the **Library**, open **Canva** or **YouTube**, paste the link, give it a name if you like, and press **Go Live**. The screen changes only when the page is ready; if it cannot be loaded, the screen keeps what it was showing and the control page says why.
 
 - **Canva:** **NEXT** and **BACK** move the slides. For a private design press **Sign in to Canva** first, before the service, because the sign-in page appears on the church screens. Then type your login on the church computer. Phones following along see the slide.
 - **YouTube:** nothing plays until you press **Play**. **Pause** and **Go to** (for example `1:30`) work too. Adverts may appear. When the video ends, the screen turns black.
@@ -154,4 +154,4 @@ The Windows version has not been proven on a real Windows computer. It was only 
 - Greek and Hebrew: [STEPBible.org](https://STEPBible.github.io/STEPBible-Data), Tyndale House Cambridge, used under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 - Hebrew meanings: Strong's dictionary, data by [Open Scriptures](https://github.com/openscriptures/strongs), [CC BY-SA](https://creativecommons.org/licenses/by-sa/4.0/).
 
-The same list is on the control page under **Settings**, **About and credits**.
+The same list is on the control page under **About**.

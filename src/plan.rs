@@ -37,7 +37,7 @@ pub fn about(item: Option<&Item>, saved: bool) -> &'static str {
         None => "Unknown kind",
         Some(Item::Passage { .. }) if saved => "Verses · ready offline",
         Some(Item::Passage { .. }) => "Verses · needs internet",
-        Some(Item::Hymn { .. }) => "Hymn · ready offline",
+        Some(Item::Hymn { .. }) => "Song · ready offline",
         Some(Item::Definition { .. }) => "Word · ready offline",
         Some(Item::File { file }) if files::is_video(file) => "Video · ready offline",
         Some(Item::File { .. }) => "Picture · ready offline",
@@ -81,7 +81,7 @@ pub fn name_of(lib: &Library, item: &Item) -> Result<String> {
 pub fn add(db: &Connection, item: &Item, name: &str) -> Result<i64> {
     let count: i64 = db.query_row("SELECT count(*) FROM queue", [], |r| r.get(0))?;
     if count >= MOST {
-        return Err(format!("the queue is full: it holds {MOST} items").into());
+        return Err(format!("the service is full: it holds {MOST} items").into());
     }
     db.execute(
         "INSERT INTO queue(place, name, item)

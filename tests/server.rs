@@ -1107,7 +1107,7 @@ fn a_service_is_queued_reordered_shown_and_cleared() {
     let names: Vec<_> = queued(&s, &cookie).into_iter().map(|(_, n)| n).collect();
     assert_eq!(names, ["John 3:16 · KJV", "Joyful", "to love · G0025", "Welcome", "Canva"]);
     let list = queue(&s, &cookie);
-    assert_eq!(list["items"][1]["about"], "Hymn · ready offline");
+    assert_eq!(list["items"][1]["about"], "Song · ready offline");
     assert_eq!(list["items"][4]["about"], "Canva · needs internet");
     assert_eq!((&list["on"], &list["next"]["name"]), (&Value::Null, &json!("John 3:16 · KJV")));
 

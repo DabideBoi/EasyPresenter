@@ -1020,7 +1020,7 @@ async fn queue_show(State(shared): S, body: Body<Entry>) -> Answer<Json<serde_js
             Ok(entry)
         })?;
         s.app.hub.queue_changed();
-        entry.ok_or_else(|| bad("That is no longer in the queue."))
+        entry.ok_or_else(|| bad("That is no longer in the service."))
     })
     .await?;
     if !entry.gone.is_empty() {
@@ -1050,7 +1050,7 @@ async fn queue_show(State(shared): S, body: Body<Entry>) -> Answer<Json<serde_js
     let unsaved = shared.unsaved.lock().unwrap_or_else(PoisonError::into_inner).is_some();
     if unsaved && !shared.told_unsaved.swap(true, Ordering::SeqCst) {
         let said = answer["warning"].as_str().unwrap_or_default();
-        let warning = "Shown, but the place in the queue is not saved. Check that the disk is not full.";
+        let warning = "Shown, but the place in the service is not saved. Check that the disk is not full.";
         answer["warning"] = json!(format!("{said} {warning}").trim());
     }
     Ok(Json(answer))
@@ -1164,7 +1164,7 @@ async fn qr(State(shared): S) -> Answer<impl IntoResponse> {
 
 fn stored_hymn(lib: &Library, id: i64) -> Answer<Hymn> {
     let hymn = lib.with(|db| hymns::get(db, id))?;
-    hymn.ok_or_else(|| Fail(StatusCode::NOT_FOUND, "That hymn no longer exists.".into()))
+    hymn.ok_or_else(|| Fail(StatusCode::NOT_FOUND, "That song no longer exists.".into()))
 }
 
 async fn read_hymn(State(shared): S, Path(id): Path<i64>) -> Answer<Response> {
@@ -1240,7 +1240,7 @@ async fn save_hymn(State(shared): S, body: Body<Edited>) -> Answer<impl IntoResp
                 0 => Hymn::default(),
                 id => match hymns::get(db, id)? {
                     Some(old) => old,
-                    None => return Ok(Err(bad("That hymn no longer exists."))),
+                    None => return Ok(Err(bad("That song no longer exists."))),
                 },
             };
             let typed = (&title, &edit.lyrics.trim().replace("\r\n", "\n"));
