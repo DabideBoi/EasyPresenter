@@ -118,7 +118,8 @@ pub fn sections(lyrics: &str) -> Vec<Section> {
         .map(|(name, lines)| {
             (*name == REFRAIN).then(|| Section {
                 label: REFRAIN.into(),
-                lines: lines.iter().map(|l| line(l)).collect(),
+                // a marker inside a refrain has nothing to repeat
+                lines: lines.iter().filter(|l| !marker(l)).map(|l| line(l)).collect(),
             })
         })
         .collect();
@@ -139,7 +140,7 @@ pub fn sections(lyrics: &str) -> Vec<Section> {
     let mut out: Vec<Section> = Vec::new();
     for (i, (name, lines)) in blocks.iter().enumerate() {
         if *name == REFRAIN {
-            if !lines.is_empty() {
+            if refrains[i].as_ref().is_some_and(|r| !r.lines.is_empty()) {
                 first_at.get_or_insert(out.len());
             }
             if let Some(new) = other(i, &refrain) {
@@ -619,6 +620,20 @@ mod tests {
 
     fn labels(sections: &[Section]) -> Vec<&str> {
         sections.iter().map(|s| s.label.as_str()).collect()
+    }
+
+    #[test]
+    fn a_marker_inside_a_later_refrain_is_not_sung_as_words() {
+        for lyrics in [
+            "1. one\n(Refrain)\n\nRefrain:\nA\n\n2. two\n\nRefrain:\nB\n(Refrain)",
+            "1. one\n\nRefrain:\n(Refrain)\n\n2. two\n\nRefrain:\nB",
+        ] {
+            let sung = sections(lyrics);
+            let lines = sung.iter().flat_map(|s| &s.lines).map(|l| l.text.as_str());
+            assert!(lines.clone().all(|l| l != "(Refrain)"), "{sung:?}");
+            assert!(lines.clone().any(|l| l == "B"), "{sung:?}");
+            assert!(sung.iter().all(|s| !s.lines.is_empty()), "{sung:?}");
+        }
     }
 
     #[test]
