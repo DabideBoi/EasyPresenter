@@ -284,7 +284,9 @@ async fn setup(
     blocking(shared, move |s| {
         s.auth.setup(from.ip(), &pin)?;
         // the PIN is set, so a projector that will not open is not a failed setup
-        if let Err(Fail(_, why)) = open_projector(&s.app, None) {
+        if s.app.projector.is_some()
+            && let Err(Fail(_, why)) = open_projector(&s.app, None)
+        {
             eprintln!("could not open the projector: {why}");
         }
         Ok(Json(json!({})))
