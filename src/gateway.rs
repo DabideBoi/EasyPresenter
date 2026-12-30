@@ -275,7 +275,7 @@ impl Gateway {
                             passage: wish.passage,
                             translations: wish.translations,
                         };
-                        let status = match self.hub.apply_if(wish.mark, Command::Show(item)) {
+                        let status = match self.hub.apply_if(wish.mark, Command::Show(item), 0) {
                             Ok(Some(_)) => Status::Shown(true),
                             Ok(None) => something_else(),
                             Err(e) => Status::Dropped(sentence(e)),

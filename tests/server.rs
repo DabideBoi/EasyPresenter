@@ -948,3 +948,535 @@ fn hymns_go_by_title_and_their_numbers_stay_hidden() {
         assert!(!text.contains("731") && !text.contains("number"), "{text}");
     }
 }
+
+// ── Queue ──
+
+fn queue(s: &Server, cookie: &str) -> Value {
+    json_of(s, "/api/queue", cookie)
+}
+
+fn queued(s: &Server, cookie: &str) -> Vec<(i64, String)> {
+    let items = queue(s, cookie)["items"].as_array().unwrap().clone();
+    let of = |i: &Value| (i["id"].as_i64().unwrap(), i["name"].as_str().unwrap().into());
+    items.iter().map(of).collect()
+}
+
+fn add(s: &Server, cookie: &str, what: Value) {
+    let (status, body, _) = s.post("/api/queue/add", cookie, what);
+    assert_eq!(status, 200, "{body}");
+}
+
+/// Presses Next item: shows the one the list names.
+fn next_item(s: &Server, cookie: &str) -> (u16, Value) {
+    let id = queue(s, cookie)["next"]["id"].clone();
+    let (status, body, _) = s.post("/api/queue/show", cookie, json!({"id": id}));
+    (status, body)
+}
+
+#[test]
+fn a_service_is_queued_reordered_shown_and_cleared() {
+    let s = server();
+    let cookie = s.sign_in();
+    let hymn = save_hymn(&s, &cookie, 7, "Joyful", "1. one\n\n2. two");
+    s.lib
+        .with(|db| {
+            db.execute("INSERT INTO definitions VALUES ('G0025', 'ἀγαπάω', 'agapaō', 'to love', 'to love')", [])?;
+            Ok(())
+        })
+        .unwrap();
+    s.words.lock().unwrap().complete = true;
+    let mut events = s.events();
+    let first = events()["queue"].as_u64().unwrap();
+
+    add(&s, &cookie, show_16());
+    add(&s, &cookie, json!({"hymn": hymn}));
+    add(&s, &cookie, json!({"definition": "G25"}));
+    add(&s, &cookie, json!({"link": "https://youtu.be/aqz-KE-bpKQ", "name": "Welcome"}));
+    add(&s, &cookie, json!({"link": "https://www.canva.com/design/DAF1/abc/view"}));
+    // every phone is told, and nothing went on the projector
+    until(|| events()["queue"].as_u64().unwrap() >= first + 5);
+    assert_eq!(s.hub.current().kind, "empty");
+
+    let names: Vec<_> = queued(&s, &cookie).into_iter().map(|(_, n)| n).collect();
+    assert_eq!(names, ["John 3:16 · KJV", "Joyful", "to love · G0025", "Welcome", "Canva"]);
+    let list = queue(&s, &cookie);
+    assert_eq!(list["items"][1]["about"], "Hymn · ready offline");
+    assert_eq!(list["items"][4]["about"], "Canva · needs internet");
+    assert_eq!((&list["on"], &list["next"]["name"]), (&Value::Null, &json!("John 3:16 · KJV")));
+
+    // the second goes first; the ends stay put
+    let ids: Vec<i64> = queued(&s, &cookie).into_iter().map(|(id, _)| id).collect();
+    for (id, up) in [(ids[1], true), (ids[1], true), (ids[4], false)] {
+        assert_eq!(s.post("/api/queue/move", &cookie, json!({"id": id, "up": up})).0, 200);
+    }
+    let order: Vec<i64> = queued(&s, &cookie).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(order, [ids[1], ids[0], ids[2], ids[3], ids[4]]);
+
+    assert_eq!(next_item(&s, &cookie).1["title"], "Joyful");
+    assert_eq!(queue(&s, &cookie)["on"], ids[1]);
+    // NEXT moves inside the item; the queue stays where it was
+    assert_eq!(s.post("/api/next", &cookie, Value::Null).1["page"], 1);
+    assert_eq!(next_item(&s, &cookie).1["title"], "John 3:16");
+    // something else on screen: no mark, and Next item goes on from the last one
+    s.post("/api/show", &cookie, json!({"hymn": hymn}));
+    assert_eq!(queue(&s, &cookie)["on"], Value::Null);
+    assert_eq!(queue(&s, &cookie)["next"]["id"], ids[2]);
+    // the place goes with the last shown item when it is moved
+    for (up, next) in [(true, ids[1]), (false, ids[2])] {
+        s.post("/api/queue/move", &cookie, json!({"id": ids[0], "up": up}));
+        assert_eq!(queue(&s, &cookie)["next"]["id"], next);
+    }
+
+    assert_eq!(s.post("/api/queue/remove", &cookie, json!({"ids": [ids[0]]})).0, 200);
+    assert_eq!(queue(&s, &cookie)["next"]["id"], ids[2], "removing the last shown");
+    // a tap on an outdated list shows and removes nothing
+    let before = s.hub.current().title;
+    let (status, body, _) = s.post("/api/queue/show", &cookie, json!({"id": ids[0]}));
+    assert!(status == 400 && body["error"].as_str().unwrap().contains("no longer"), "{body}");
+    assert_eq!(s.post("/api/queue/remove", &cookie, json!({"ids": [ids[0]]})).0, 200);
+    assert_eq!((s.hub.current().title, queued(&s, &cookie).len()), (before, 4));
+    // clearing an outdated list leaves what another phone added since
+    let seen: Vec<i64> = queued(&s, &cookie).into_iter().map(|(id, _)| id).collect();
+    add(&s, &cookie, show_16());
+    assert_eq!(s.post("/api/queue/remove", &cookie, json!({"ids": seen})).0, 200);
+    assert_eq!(queued(&s, &cookie).len(), 1);
+}
+
+#[test]
+fn next_item_goes_past_one_that_cannot_be_shown_and_stops_at_the_end() {
+    let s = server();
+    let cookie = s.sign_in();
+    let hymn = save_hymn(&s, &cookie, 7, "Joyful", "1. one");
+    add(&s, &cookie, json!({"hymn": hymn}));
+    add(&s, &cookie, json!({"link": "https://youtu.be/aqz-KE-bpKQ"}));
+    add(&s, &cookie, show_16());
+    assert_eq!(s.post("/api/hymns/delete", &cookie, json!({"id": hymn})).0, 200);
+    // the next hymn gets the same number in the library, and must not take its place
+    assert_eq!(save_hymn(&s, &cookie, 8, "Another", "1. x"), hymn);
+    assert_eq!(queue(&s, &cookie)["items"][0]["note"], "This song was deleted.");
+
+    let (status, body) = next_item(&s, &cookie);
+    assert_eq!((status, body["error"].as_str()), (400, Some("This song was deleted.")));
+    assert_eq!(s.hub.current().kind, "empty");
+    // no projector window here
+    let (status, body) = next_item(&s, &cookie);
+    assert!(status == 400 && body["error"].as_str().unwrap().contains("no projector window"), "{body}");
+    assert_eq!(next_item(&s, &cookie).1["title"], "John 3:16");
+    assert_eq!(queue(&s, &cookie)["next"], Value::Null);
+    assert_eq!(queued(&s, &cookie).len(), 3, "nothing is skipped or thrown away");
+}
+
+#[test]
+fn the_queue_needs_the_pin_and_holds_200() {
+    let s = server();
+    let cookie = s.sign_in();
+    assert_eq!(s.get("/api/queue", "").0, 401);
+    for (path, body) in [
+        ("/api/queue/add", show_16()),
+        ("/api/queue/show", json!({"id": 1})),
+        ("/api/queue/move", json!({"id": 1, "up": true})),
+        ("/api/queue/remove", json!({"ids": [1]})),
+    ] {
+        assert_eq!(s.post(path, "", body).0, 401, "{path}");
+    }
+    for bad in [json!({}), json!({"link": "https://evil.example/x"}), json!({"hymn": 9})] {
+        assert_eq!(s.post("/api/queue/add", &cookie, bad).0, 400);
+    }
+    for _ in 0..200 {
+        add(&s, &cookie, show_16());
+    }
+    let (status, body, _) = s.post("/api/queue/add", &cookie, show_16());
+    assert!(status == 400 && body["error"].as_str().unwrap().contains("200"), "{body}");
+    assert_eq!(queued(&s, &cookie).len(), 200);
+}
+
+#[test]
+fn hymns_of_one_title_are_told_apart_by_their_tunes() {
+    let s = server();
+    let cookie = s.sign_in();
+    let tune = |id: i64, tune: &str, composer: &str| {
+        s.lib
+            .with(|db| {
+                let sql = "UPDATE hymns SET tune = ?1, composer = ?2 WHERE id = ?3";
+                db.execute(sql, rusqlite::params![tune, composer, id])?;
+                Ok(())
+            })
+            .unwrap()
+    };
+    let a = save_hymn(&s, &cookie, 301, "All Hail", "1. power");
+    let b = save_hymn(&s, &cookie, 302, "ALL HAIL", "1. power");
+    let c = save_hymn(&s, &cookie, 303, "All Hail", "1. power");
+    let d = save_hymn(&s, &cookie, 304, "Unique", "1. power");
+    tune(a, "MILES LANE", "William Shrubsole");
+    tune(b, "ST. ANNE-DOWN", "");
+    tune(c, "", "Oliver Holden");
+    tune(d, "DIADEM", "James Ellor");
+
+    let found = json_of(&s, "/api/search?q=hail&in=hymn", &cookie);
+    let mut titles: Vec<_> = found.as_array().unwrap().iter().map(|f| f["title"].as_str().unwrap()).collect();
+    titles.sort();
+    assert_eq!(
+        titles,
+        ["ALL HAIL · tune: St. Anne-Down", "All Hail · music: Oliver Holden", "All Hail · tune: Miles Lane"]
+    );
+    assert_eq!(json_of(&s, "/api/search?q=unique&in=hymn", &cookie)[0]["title"], "Unique");
+
+    let preview = json_of(&s, &format!("/api/preview?hymn={a}"), &cookie);
+    assert_eq!(preview["song"]["which"], "tune: Miles Lane");
+    let (_, screen, _) = s.post("/api/show", &cookie, json!({"hymn": a}));
+    // the projector and the follow-along page draw the title alone
+    assert_eq!(screen["title"], "All Hail");
+    assert_eq!(screen["song"]["which"], "tune: Miles Lane");
+    assert_eq!(screen["song"]["tune"], "Miles Lane");
+    // the musicians are told the tune of any hymn
+    let (_, screen, _) = s.post("/api/show", &cookie, json!({"hymn": d}));
+    assert_eq!((&screen["song"]["tune"], &screen["song"]["which"]), (&json!("Diadem"), &Value::Null));
+
+    add(&s, &cookie, json!({"hymn": a}));
+    add(&s, &cookie, json!({"hymn": d}));
+    let names: Vec<_> = queued(&s, &cookie).into_iter().map(|(_, n)| n).collect();
+    assert_eq!(names, ["All Hail · tune: Miles Lane", "Unique"]);
+    assert_eq!(queue(&s, &cookie)["next"]["name"], "All Hail · tune: Miles Lane");
+}
+
+/// Makes one kind of write fail, as a full disk would.
+fn broken_write(s: &Server, when: &str) {
+    let sql = format!("CREATE TRIGGER full BEFORE {when} BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+    s.lib.with(|db| Ok(db.execute_batch(&sql)?)).unwrap();
+}
+
+#[test]
+fn a_place_that_cannot_be_saved_still_shows_the_item_and_is_said_once() {
+    let s = server();
+    let cookie = s.sign_in();
+    let hymn = save_hymn(&s, &cookie, 7, "Joyful", "1. one");
+    add(&s, &cookie, show_16());
+    add(&s, &cookie, json!({"hymn": hymn}));
+    add(&s, &cookie, show_16());
+    broken_write(&s, "INSERT ON setting WHEN NEW.key = 'queue_at'");
+    let (status, first) = next_item(&s, &cookie);
+    assert_eq!((status, &first["title"]), (200, &json!("John 3:16")), "{first}");
+    assert!(first["warning"].as_str().is_some_and(|w| w.contains("not saved")), "{first}");
+    let (status, second) = next_item(&s, &cookie);
+    assert_eq!((status, &second["title"]), (200, &json!("Joyful")), "{second}");
+    assert_eq!(second["warning"], Value::Null, "said once");
+    // removing still knows where Next is
+    let ids: Vec<i64> = queued(&s, &cookie).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(queue(&s, &cookie)["next"]["id"], ids[2]);
+    s.lib.with(|db| Ok(db.execute_batch("DROP TRIGGER full")?)).unwrap();
+    assert_eq!(s.post("/api/queue/remove", &cookie, json!({"ids": [ids[1]]})).0, 200);
+    assert_eq!(queue(&s, &cookie)["next"]["id"], ids[2], "removing the last shown");
+}
+
+#[test]
+fn a_queued_hymn_is_listed_under_its_current_title() {
+    let s = server();
+    let cookie = s.sign_in();
+    let hymn = save_hymn(&s, &cookie, 7, "Joyful", "1. one");
+    add(&s, &cookie, json!({"hymn": hymn}));
+    let edit = json!({"id": hymn, "title": "Joyful, Joyful", "lyrics": "1. one"});
+    assert_eq!(s.post("/api/hymns", &cookie, edit).0, 200);
+    assert_eq!(queue(&s, &cookie)["items"][0]["name"], "Joyful, Joyful");
+    assert_eq!(queue(&s, &cookie)["next"]["name"], "Joyful, Joyful");
+}
+
+#[test]
+fn a_hymn_is_not_deleted_unless_its_queued_copies_are_marked() {
+    let s = server();
+    let cookie = s.sign_in();
+    let hymn = save_hymn(&s, &cookie, 7, "Joyful", "1. one");
+    add(&s, &cookie, json!({"hymn": hymn}));
+    broken_write(&s, "UPDATE ON queue");
+    assert_ne!(s.post("/api/hymns/delete", &cookie, json!({"id": hymn})).0, 200);
+    assert_eq!(s.get(&format!("/api/hymns/{hymn}"), &cookie).0, 200, "the song is still there");
+}
+
+// ── Files ──
+
+const PICTURE: &[u8] = b"\x89PNG\r\n\x1a\n0123456789";
+const CLIP: &[u8] = b"\0\0\0\x20ftypisom\0\0\0\0 and the frames";
+
+/// Sends a file as the control page does; the status and the answer.
+fn upload(s: &Server, cookie: &str, name: &str, bytes: &[u8]) -> (u16, Value) {
+    let url = format!("{}/api/files?name={name}", s.base);
+    let mut r = s.agent.post(url).header("cookie", cookie).send(bytes).unwrap();
+    let text = r.body_mut().read_to_string().unwrap();
+    (r.status().as_u16(), serde_json::from_str(&text).unwrap_or(Value::Null))
+}
+
+fn stored_files(s: &Server) -> usize {
+    let dir = std::fs::read_dir(s._dir.path().join("files"));
+    dir.map_or(0, |entries| entries.count())
+}
+
+fn fetch_range(s: &Server, file: &str, range: &str) -> (u16, String, Vec<u8>) {
+    let url = format!("{}/file/{file}", s.base);
+    let request = s.agent.get(url);
+    let request = if range.is_empty() { request } else { request.header("range", range) };
+    let mut r = request.call().unwrap();
+    if r.status().as_u16() < 300 {
+        assert_eq!(r.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(r.headers()["accept-ranges"], "bytes");
+    }
+    let said = r.headers().get("content-range");
+    let said = said.map_or(String::new(), |v| v.to_str().unwrap().into());
+    (r.status().as_u16(), said, r.body_mut().read_to_vec().unwrap())
+}
+
+#[test]
+fn a_file_is_copied_listed_named_shown_and_deleted() {
+    let s = server();
+    let cookie = s.sign_in();
+    let (status, added) = upload(&s, &cookie, "Church%20picnic.jpeg", PICTURE);
+    assert_eq!(status, 200, "{added}");
+    let file = added["file"].as_str().unwrap().to_string();
+    // by its content, and never the device's name
+    assert!(file.ends_with(".png") && !file.contains("picnic"), "{file}");
+    let listed = json_of(&s, "/api/files", &cookie);
+    assert_eq!(listed[0]["name"], "Church picnic");
+    assert_eq!((&listed[0]["video"], &listed[0]["missing"]), (&json!(false), &json!(false)));
+
+    let rename = json!({"file": file, "name": " Picnic "});
+    assert_eq!(s.post("/api/files/rename", &cookie, rename).0, 200);
+    let (status, screen, _) = s.post("/api/show", &cookie, json!({"file": file}));
+    assert_eq!((status, &screen["kind"], &screen["title"]), (200, &json!("file"), &json!("Picnic")));
+    assert_eq!(screen["file"]["video"], false);
+    let rename = json!({"file": file, "name": "Fair"});
+    s.post("/api/files/rename", &cookie, rename);
+    assert_eq!(s.hub.current().title, "Fair");
+
+    let gone = json!({"file": file});
+    for _ in 0..2 {
+        let (status, why, _) = s.post("/api/files/delete", &cookie, gone.clone());
+        assert_eq!(status, 400);
+        assert!(why["error"].as_str().unwrap().contains("on the projector"), "{why}");
+        s.post("/api/blank", &cookie, Value::Null);
+    }
+    s.post("/api/show", &cookie, show_16());
+    assert_eq!(s.post("/api/files/delete", &cookie, gone.clone()).0, 200);
+    assert_eq!(stored_files(&s), 0);
+    assert_eq!(json_of(&s, "/api/files", &cookie), json!([]));
+    assert_eq!(s.post("/api/show", &cookie, gone).0, 400);
+}
+
+#[test]
+fn a_file_missing_from_the_disk_is_said() {
+    let s = server();
+    let cookie = s.sign_in();
+    let file = upload(&s, &cookie, "a.png", PICTURE).1["file"].as_str().unwrap().to_string();
+    std::fs::remove_file(s._dir.path().join("files").join(&file)).unwrap();
+    assert_eq!(json_of(&s, "/api/files", &cookie)[0]["missing"], true);
+    let (status, why, _) = s.post("/api/show", &cookie, json!({"file": file}));
+    assert_eq!(status, 400);
+    assert!(why["error"].as_str().unwrap().contains("missing"), "{why}");
+    assert_eq!(s.hub.current().kind, "empty");
+    assert_eq!(fetch_range(&s, &file, "").0, 404);
+}
+
+#[test]
+fn other_files_are_refused_and_leave_nothing() {
+    let s = server();
+    let cookie = s.sign_in();
+    for (name, bytes, word) in [
+        ("photo.jpg", &b"<svg onload=alert(1)></svg>"[..], "JPG and PNG"),
+        ("movie.mp4", b"\0\0\0\x14ftypqt  \0\0\0\0", "MOV"),
+        ("IMG_1.png", b"\0\0\0\x18ftypheic\0\0\0\0", "HEIC"),
+    ] {
+        let (status, why) = upload(&s, &cookie, name, bytes);
+        assert_eq!(status, 400, "{name}");
+        assert!(why["error"].as_str().unwrap().contains(word), "{why}");
+        let head = json!({"size": bytes.len(), "head": bytes});
+        let (status, why, _) = s.post("/api/files/check", &cookie, head);
+        assert_eq!(status, 400);
+        assert!(why["error"].as_str().unwrap().contains(word), "{why}");
+    }
+    assert_eq!(stored_files(&s), 0);
+    let head = json!({"size": 5u64 << 30, "head": PICTURE});
+    let (status, why, _) = s.post("/api/files/check", &cookie, head);
+    assert_eq!(status, 400);
+    assert!(why["error"].as_str().unwrap().contains("4 GB"), "{why}");
+    let head = json!({"size": 100, "head": PICTURE});
+    assert_eq!(s.post("/api/files/check", &cookie, head).0, 200);
+}
+
+/// The head of an upload saying `length` bytes, then `sent`, on a bare connection.
+fn half_upload(s: &Server, cookie: &str, length: u64, sent: &[u8]) -> std::net::TcpStream {
+    use std::io::Write;
+    let address = s.base.strip_prefix("http://").unwrap();
+    let mut stream = std::net::TcpStream::connect(address).unwrap();
+    let head = format!(
+        "POST /api/files?name=x HTTP/1.1\r\nhost: {address}\r\ncookie: {cookie}\r\n\
+         content-length: {length}\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.write_all(sent).unwrap();
+    stream
+}
+
+#[test]
+fn a_cut_off_upload_leaves_nothing() {
+    let s = server();
+    let cookie = s.sign_in();
+    let mut sent = CLIP.to_vec();
+    sent.resize(100_000, 7);
+    let stream = half_upload(&s, &cookie, 1_000_000, &sent);
+    until(|| stored_files(&s) == 1);
+    drop(stream);
+    until(|| stored_files(&s) == 0);
+    assert_eq!(json_of(&s, "/api/files", &cookie), json!([]));
+}
+
+#[test]
+fn a_video_is_played_paused_and_sought_like_youtube() {
+    let s = server();
+    let cookie = s.sign_in();
+    let file = upload(&s, &cookie, "v.mp4", CLIP).1["file"].as_str().unwrap().to_string();
+    let (_, screen, _) = s.post("/api/show", &cookie, json!({"file": file}));
+    assert_eq!(screen["file"]["state"], "paused");
+    let serial = screen["file"]["serial"].as_u64().unwrap();
+    let press = |what: &str, seconds: f64| {
+        let body = json!({"serial": serial, "seconds": seconds});
+        s.post(&format!("/api/media/{what}"), &cookie, body)
+    };
+    let (status, screen, _) = press("play", 0.0);
+    assert_eq!((status, &screen["file"]["state"]), (200, &json!("starting")));
+    let heard = json!({"serial": serial, "order": screen["file"]["order"],
+        "state": "playing", "at": 2.5, "length": 8.0});
+    assert_eq!(s.post("/api/report/file", "", heard).0, 200);
+    let now = s.hub.current().file.unwrap();
+    assert_eq!((now.at, now.length), (2.5, 8.0));
+    assert_eq!(press("seek", 6.0).1["file"]["at"], 6.0);
+    assert_eq!(press("pause", 0.0).1["file"]["state"], "paused");
+    s.post("/api/blank", &cookie, Value::Null);
+    assert_eq!(press("play", 0.0).0, 400);
+}
+
+#[test]
+fn a_stored_file_is_served_in_parts() {
+    let s = server();
+    let cookie = s.sign_in();
+    let file = upload(&s, &cookie, "a.png", PICTURE).1["file"].as_str().unwrap().to_string();
+    let len = PICTURE.len();
+    let all = fetch_range(&s, &file, "");
+    assert_eq!((all.0, all.2.as_slice()), (200, PICTURE));
+    for (range, from, to) in [("bytes=0-3", 0, 3), ("bytes=8-11", 8, 11), ("bytes=14-", 14, len - 1), ("bytes=-2", len - 2, len - 1)] {
+        let (status, said, body) = fetch_range(&s, &file, range);
+        assert_eq!((status, said), (206, format!("bytes {from}-{to}/{len}")), "{range}");
+        assert_eq!(body, PICTURE[from..=to]);
+    }
+    let (status, said, _) = fetch_range(&s, &file, "bytes=99-");
+    assert_eq!((status, said), (416, format!("bytes */{len}")));
+    assert_eq!(fetch_range(&s, &file, "bytes=x").0, 200);
+    for path in ["nope.png", "..%2Flibrary.db", "library.db"] {
+        assert_eq!(fetch_range(&s, path, "").0, 404, "{path}");
+    }
+}
+
+#[test]
+fn file_commands_need_the_pin() {
+    let s = server();
+    let cookie = s.sign_in();
+    let file = upload(&s, &cookie, "a.png", PICTURE).1["file"].as_str().unwrap().to_string();
+    assert_eq!(upload(&s, "", "b.png", PICTURE).0, 401);
+    assert_eq!(s.get("/api/files", "").0, 401);
+    for (path, body) in [
+        ("/api/files/check", json!({"size": 1, "head": [1]})),
+        ("/api/files/rename", json!({"file": file, "name": "x"})),
+        ("/api/files/delete", json!({"file": file})),
+        ("/api/show", json!({"file": file})),
+        ("/api/media/play", json!({"serial": 1})),
+    ] {
+        assert_eq!(s.post(path, "", body).0, 401, "{path}");
+    }
+    assert_eq!(stored_files(&s), 1);
+    assert_eq!(s.hub.current().kind, "empty");
+}
+
+// ── Files in the queue ──
+
+/// Uploads a file and returns its stored name.
+fn stored(s: &Server, cookie: &str, name: &str, bytes: &[u8]) -> String {
+    let (status, added) = upload(s, cookie, name, bytes);
+    assert_eq!(status, 200, "{added}");
+    added["file"].as_str().unwrap().into()
+}
+
+#[test]
+fn a_queued_file_is_shown_like_show_and_next_goes_past_it() {
+    let s = server();
+    let cookie = s.sign_in();
+    let video = stored(&s, &cookie, "Baptism", CLIP);
+    let picture = stored(&s, &cookie, "Picnic", PICTURE);
+    add(&s, &cookie, json!({"file": video}));
+    add(&s, &cookie, json!({"file": picture}));
+    add(&s, &cookie, show_16());
+    assert_eq!(s.post("/api/queue/add", &cookie, json!({"file": "no.png"})).0, 400);
+    let list = queue(&s, &cookie);
+    let about = |i: usize| (list["items"][i]["name"].clone(), list["items"][i]["about"].clone());
+    assert_eq!(about(0), (json!("Baptism"), json!("Video · ready offline")));
+    assert_eq!(about(1), (json!("Picnic"), json!("Picture · ready offline")));
+
+    let (status, screen) = next_item(&s, &cookie);
+    assert_eq!((status, &screen["kind"], &screen["title"]), (200, &json!("file"), &json!("Baptism")));
+    assert_eq!((&screen["file"]["state"], &screen["file"]["at"]), (&json!("paused"), &json!(0.0)));
+    assert_eq!(queue(&s, &cookie)["on"], list["items"][0]["id"]);
+    // NEXT and BACK have nothing to move in a file
+    for path in ["/api/next", "/api/back"] {
+        let (status, after, _) = s.post(path, &cookie, Value::Null);
+        assert_eq!((status, &after["file"], &after["page"]), (200, &screen["file"], &json!(0)));
+    }
+    assert_eq!(queue(&s, &cookie)["next"]["name"], "Picnic");
+    assert_eq!(next_item(&s, &cookie).1["file"]["video"], false);
+    // the video that was before is off the screen
+    let (_, verse) = next_item(&s, &cookie);
+    assert_eq!((&verse["kind"], &verse["file"]), (&json!("passage"), &Value::Null));
+}
+
+#[test]
+fn a_renamed_or_deleted_file_is_so_in_the_queue() {
+    let s = server();
+    let cookie = s.sign_in();
+    let file = stored(&s, &cookie, "Picnic", PICTURE);
+    add(&s, &cookie, json!({"file": file}));
+    let mut events = s.events();
+    let first = events()["queue"].as_u64().unwrap();
+    let rename = json!({"file": file, "name": "Fair"});
+    assert_eq!(s.post("/api/files/rename", &cookie, rename).0, 200);
+    until(|| events()["queue"].as_u64().unwrap() > first);
+    assert_eq!(queue(&s, &cookie)["items"][0]["name"], "Fair");
+    assert_eq!(queue(&s, &cookie)["next"]["name"], "Fair");
+
+    let second = s.hub.queue_number();
+    assert_eq!(s.post("/api/files/delete", &cookie, json!({"file": file})).0, 200);
+    until(|| events()["queue"].as_u64().unwrap() > second);
+    let list = queue(&s, &cookie);
+    assert_eq!(list["items"][0]["note"], "This file was deleted.");
+    // the operator decides: it stays, and says why it cannot be shown
+    let (status, why) = next_item(&s, &cookie);
+    assert_eq!((status, &why["error"]), (400, &json!("This file was deleted.")));
+}
+
+#[test]
+fn a_file_is_not_deleted_unless_its_queued_copies_are_marked() {
+    let s = server();
+    let cookie = s.sign_in();
+    let file = stored(&s, &cookie, "Picnic", PICTURE);
+    add(&s, &cookie, json!({"file": file}));
+    broken_write(&s, "UPDATE ON queue");
+    assert_ne!(s.post("/api/files/delete", &cookie, json!({"file": file})).0, 200);
+    assert_eq!(json_of(&s, "/api/files", &cookie)[0]["missing"], false, "the file is still there");
+}
+
+#[test]
+fn a_queued_file_missing_from_the_disk_is_said_and_the_screen_stays() {
+    let s = server();
+    let cookie = s.sign_in();
+    let file = stored(&s, &cookie, "Picnic", PICTURE);
+    add(&s, &cookie, json!({"file": file}));
+    s.post("/api/show", &cookie, show_16());
+    std::fs::remove_file(s._dir.path().join("files").join(&file)).unwrap();
+    let (status, why) = next_item(&s, &cookie);
+    assert_eq!(status, 400);
+    assert!(why["error"].as_str().unwrap().contains("missing"), "{why}");
+    assert_eq!(s.hub.current().title, "John 3:16");
+}

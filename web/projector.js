@@ -87,8 +87,131 @@ function follow(music) {
   if (started) started.catch(() => { if (current === serial) tell('refused'); });
 }
 
+// ── Local files ──
+
+const fileElement = document.getElementById('file');
+let clip = null; // the file on screen: {serial, order, sought, at, node, bad}
+let seen = false; // a first screen has arrived
+
+function report(state) {
+  if (!clip || viewer) return;
+  clip.told = Date.now();
+  const { node } = clip;
+  fetch('/api/report/file', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      serial: clip.serial,
+      order: clip.order,
+      state,
+      at: node.currentTime || 0,
+      length: node.duration || 0,
+      silent: node.currentTime > 3 && node.webkitAudioDecodedByteCount === 0,
+    }),
+  }).catch(() => {});
+}
+
+function dropFile() {
+  if (!clip) return;
+  const { node } = clip;
+  clip = null;
+  node.onerror = node.onloadedmetadata = node.onpause = node.onended = node.onplaying = node.ontimeupdate = null;
+  if (node.pause) {
+    node.pause();
+    node.removeAttribute('src');
+    node.load();
+  }
+  setChildren(fileElement);
+}
+
+function openFile({ file, video, serial, sought, at }) {
+  const node = document.createElement(video ? 'video' : 'img');
+  clip = { serial, sought, at, node, order: null, bad: false, told: 0 };
+  const broken = () => {
+    clip.bad = true;
+    node.hidden = true;
+    report('unplayable');
+  };
+  node.onerror = broken;
+  if (video) {
+    node.preload = 'auto';
+    node.setAttribute('playsinline', '');
+    node.onloadedmetadata = () => {
+      // a picture format the browser lacks can still play as sound alone
+      if (!node.videoWidth) {
+        broken();
+        return;
+      }
+      node.currentTime = clip.at;
+      report('ready');
+    };
+    node.onplaying = () => report('playing');
+    // said only while the picture moves on: a browser can claim to play and stand still
+    node.ontimeupdate = () => {
+      if (!node.paused && Date.now() - clip.told > 900) report('playing');
+    };
+    node.onpause = () => {
+      if (node.paused && !node.ended && node.readyState) report('paused');
+    };
+    node.onended = () => {
+      fileElement.hidden = true;
+      report('ended');
+    };
+  } else {
+    node.alt = '';
+  }
+  // a viewer gets its picture in followFile, and no video
+  if (!viewer) node.src = `/file/${file}`;
+  setChildren(fileElement, node);
+}
+
+function followFile(file, blank) {
+  const first = !seen;
+  seen = true;
+  if (!file) {
+    dropFile();
+    fileElement.hidden = true;
+    return;
+  }
+  if (!clip || clip.serial !== file.serial) {
+    dropFile();
+    openFile(file);
+  }
+  const { node } = clip;
+  clip.at = file.at;
+  fileElement.hidden = blank || file.state === 'ended';
+  // the server gives a viewer the picture only while it is not blanked
+  if (viewer && !file.video && !blank && !node.getAttribute('src')) node.src = `/file/${file.file}`;
+  if (!file.video || viewer) return;
+  if (file.sought !== clip.sought) {
+    clip.sought = file.sought;
+    if (node.readyState) node.currentTime = file.at;
+  }
+  if (file.order === clip.order) return;
+  clip.order = file.order;
+  const wanted = !blank && (file.state === 'starting' || file.state === 'playing');
+  if (clip.bad) {
+    report('unplayable');
+  } else if (wanted && !first) {
+    const mine = clip;
+    const order = file.order;
+    const started = node.play();
+    if (started) {
+      started.catch(() => {
+        if (clip === mine && clip.order === order) report(node.error ? 'unplayable' : 'refused');
+      });
+    }
+  } else {
+    node.pause();
+    // a page opened while it played stays still: nothing starts by itself
+    if (wanted) report('reloaded');
+    else if (node.readyState) report('paused');
+  }
+}
+
 addEventListener('resize', fit);
 onScreen((screen) => {
+  followFile(screen.file, screen.blank);
   follow(screen.music);
   drawScreen(screenElement, screen);
   // visibility, not display: a blank screen must still be measurable

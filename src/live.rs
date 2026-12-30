@@ -1,16 +1,19 @@
 //! What is on the projector: the one record phones change and every page follows.
 
 use crate::Result;
+use crate::files;
 use crate::hymns::{self, Hymn, Section};
 use crate::library::{Library, Verse};
 use crate::media::{Media, Slide, Video};
 use crate::music::Instrument;
 use crate::reference::Passage;
 use crate::saved;
+use crate::stage::Press;
 use crate::words;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
@@ -44,6 +47,10 @@ pub enum Item {
         media: Media,
         name: String,
     },
+    /// The operator's own picture or video, shown by the projector page: its stored name.
+    File {
+        file: String,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
@@ -51,6 +58,9 @@ pub struct Live {
     pub item: Item,
     pub page: usize,
     pub blank: bool,
+    /// The queue entry this was shown from; 0 for anything else.
+    #[serde(default)]
+    pub queued: i64,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -85,6 +95,8 @@ pub struct Screen {
     pub music: Option<Music>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub media: Option<OnMedia>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<Clip>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -104,6 +116,12 @@ pub struct Song {
     pub stanzas: u32,
     pub has_music: bool,
     pub has_score: bool,
+    /// For the musicians; empty when the hymn has none.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub tune: String,
+    /// Tells it from another hymn of the same title, on the control page only.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub which: String,
     pub sections: Vec<Section>,
     /// The one on screen.
     pub section: usize,
@@ -201,6 +219,7 @@ fn draw_other(lib: &Library, live: &Live) -> Result<Screen> {
             song: None,
             music: None,
             media: None,
+            file: None,
         }),
         Item::Media { name, .. } => Ok(Screen {
             kind: "media".into(),
@@ -216,11 +235,35 @@ fn draw_other(lib: &Library, live: &Live) -> Result<Screen> {
             song: None,
             music: None,
             media: None,
+            file: None,
         }),
+        Item::File { file } => {
+            let name = lib.with(|db| files::name_of(db, file))?;
+            Ok(Screen {
+                kind: "file".into(),
+                title: name.ok_or("that file is no longer there")?,
+                blank: live.blank,
+                page: 0,
+                pages: 1,
+                columns: Vec::new(),
+                lines: Vec::new(),
+                note: String::new(),
+                warning: String::new(),
+                song: None,
+                music: None,
+                media: None,
+                word: None,
+                file: None,
+            })
+        }
         Item::Hymn { id } => {
             let hymn = lib.with(|db| hymns::get(db, *id))?;
             let hymn = hymn.ok_or("that hymn no longer exists")?;
-            render_hymn(&hymn, live.page, live.blank)
+            let mut screen = render_hymn(&hymn, live.page, live.blank)?;
+            if let Some(song) = &mut screen.song {
+                song.which = lib.with(|db| hymns::same_title(db))?.remove(id).unwrap_or_default();
+            }
+            Ok(screen)
         }
         Item::Definition { strongs } => render_definition(lib, strongs, live.page, live.blank),
         Item::Passage { .. } => Err("a passage is drawn by `draw`".into()),
@@ -349,6 +392,7 @@ fn paginate(
         song: None,
         music: None,
         media: None,
+        file: None,
     })
 }
 
@@ -435,11 +479,14 @@ fn render_hymn(hymn: &Hymn, page: usize, blank: bool) -> Result<Screen> {
             stanzas,
             has_music: hymn.has_music,
             has_score: hymn.has_score,
+            tune: hymns::tune_name(&hymn.tune),
+            which: String::new(),
             sections,
             section,
         }),
         music: None,
         media: None,
+        file: None,
     })
 }
 
@@ -515,7 +562,255 @@ fn render_definition(lib: &Library, strongs: &str, page: usize, blank: bool) -> 
         song: None,
         music: None,
         media: None,
+        file: None,
     })
+}
+
+// ── Files ──
+
+#[derive(Serialize, Clone, Copy, Debug, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum ClipState {
+    Paused,
+    /// The projector has been told to play it.
+    Starting,
+    /// The projector says it is moving.
+    Playing,
+    /// The screen is black.
+    Ended,
+}
+
+/// The file on screen. Never saved: after a restart a video waits at its start.
+#[derive(Serialize, Clone, Debug)]
+pub struct Clip {
+    pub file: String,
+    pub video: bool,
+    /// New for every file put on screen.
+    pub serial: u64,
+    /// New for every change the projector page has to obey; reports for an older one are dropped.
+    pub order: u64,
+    /// New for every Go to.
+    pub sought: u64,
+    pub state: ClipState,
+    /// Seconds into the video.
+    pub at: f64,
+    /// 0 until the projector says.
+    pub length: f64,
+    /// Why something is wrong.
+    pub note: String,
+    #[serde(skip)]
+    heard: Instant,
+}
+
+/// What the projector page says about the file.
+#[derive(Deserialize, Clone, Copy, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum ClipReport {
+    /// It has been read and could be played.
+    Ready,
+    Playing,
+    Paused,
+    Ended,
+    /// The browser would not start it.
+    Refused,
+    /// The page was opened again while it played.
+    Reloaded,
+    /// The browser cannot show this format.
+    Unplayable,
+    /// The file is gone from the disk.
+    Missing,
+}
+
+#[derive(Deserialize, Clone, Copy, Debug)]
+pub struct ClipHeard {
+    pub serial: u64,
+    pub order: u64,
+    pub state: ClipReport,
+    #[serde(default)]
+    pub at: f64,
+    #[serde(default)]
+    pub length: f64,
+    /// It plays, but no sound has been decoded.
+    #[serde(default)]
+    pub silent: bool,
+}
+
+const SILENT: &str = "No sound is coming from this video: it has none, or the projector's \
+    browser cannot play its sound format.";
+
+impl Inner {
+    /// After the live item changed.
+    fn new_clip(&mut self) {
+        self.clip = None;
+        let Item::File { file } = &self.live.item else {
+            return;
+        };
+        self.serial += 1;
+        self.clip = Some(Clip {
+            file: file.clone(),
+            video: files::is_video(file),
+            serial: self.serial,
+            order: self.serial,
+            sought: 0,
+            state: ClipState::Paused,
+            at: 0.0,
+            length: 0.0,
+            note: String::new(),
+            heard: Instant::now(),
+        });
+    }
+
+    /// The projector page is to stop the video where it is.
+    fn pause_clip(&mut self) {
+        let Some(clip) = &mut self.clip else {
+            return;
+        };
+        if matches!(clip.state, ClipState::Starting | ClipState::Playing) {
+            clip.state = ClipState::Paused;
+        }
+        self.serial += 1;
+        clip.order = self.serial;
+    }
+}
+
+impl Hub {
+    fn send_clip(&self, inner: &Inner) {
+        self.screen.send_modify(|screen| screen.file = inner.clip.clone());
+    }
+
+    /// Play, Pause or Go to on the video on screen. A Play returns its number, for
+    /// [`Hub::clip_watch`].
+    pub fn clip_press(&self, serial: u64, press: Press) -> Result<Option<u64>> {
+        let mut inner = self.lock();
+        let inner = &mut *inner;
+        let gone = "that video is not on the screen now";
+        let clip = inner.clip.as_mut().filter(|c| c.video && c.serial == serial && !inner.live.blank);
+        let clip = clip.ok_or(gone)?;
+        let mut order = None;
+        match press {
+            Press::Play => {
+                if clip.state == ClipState::Ended {
+                    (clip.at, clip.sought) = (0.0, clip.sought + 1);
+                }
+                inner.serial += 1;
+                (clip.order, clip.state) = (inner.serial, ClipState::Starting);
+                clip.heard = Instant::now();
+                order = Some(clip.order);
+            }
+            Press::Pause if clip.state != ClipState::Ended => {
+                inner.serial += 1;
+                (clip.order, clip.state) = (inner.serial, ClipState::Paused);
+            }
+            Press::Pause => return Ok(None),
+            Press::Seek(seconds) => {
+                let end = if clip.length > 0.0 { clip.length } else { f64::MAX };
+                (clip.at, clip.sought) = (seconds.max(0.0).min(end), clip.sought + 1);
+                if clip.state == ClipState::Ended {
+                    clip.state = ClipState::Paused;
+                }
+            }
+        }
+        clip.note.clear();
+        self.send_clip(inner);
+        Ok(order)
+    }
+
+    pub fn clip_report(&self, heard: &ClipHeard) {
+        let mut inner = self.lock();
+        let inner = &mut *inner;
+        let Some(clip) = &mut inner.clip else {
+            return;
+        };
+        if (clip.serial, clip.order) != (heard.serial, heard.order) {
+            return;
+        }
+        let told = |c: &Clip| (c.state, c.note.clone(), c.at as u64, c.length as u64);
+        let before = told(clip);
+        clip.heard = Instant::now();
+        if heard.length.is_finite() && heard.length > 0.0 {
+            clip.length = heard.length;
+        }
+        let moving = matches!(clip.state, ClipState::Starting | ClipState::Playing);
+        let trouble = match heard.state {
+            ClipReport::Refused => {
+                "The projector's browser would not play. Close any other projector page, \
+                 click the projector screen once, then press Play again."
+            }
+            ClipReport::Reloaded => {
+                "The video was paused because the projector page was opened again."
+            }
+            ClipReport::Unplayable if clip.video => {
+                "The projector's browser cannot play this video: its picture or sound format \
+                 is not supported. Save it as MP4 (H.264 and AAC) or WebM and add it again."
+            }
+            ClipReport::Unplayable => {
+                "The projector's browser cannot show this picture. Save it again as JPG or PNG."
+            }
+            ClipReport::Missing => "This file is missing from the church computer. Add it again.",
+            _ => "",
+        };
+        // a time from before the file was read would lose the place to resume at
+        let placed = matches!(
+            heard.state,
+            ClipReport::Playing | ClipReport::Paused | ClipReport::Ended
+        );
+        if placed && heard.at.is_finite() && heard.at >= 0.0 {
+            clip.at = heard.at;
+        }
+        match heard.state {
+            ClipReport::Playing if moving => {
+                clip.state = ClipState::Playing;
+                clip.note = if heard.silent { SILENT.into() } else { String::new() };
+            }
+            // paused by the browser itself
+            ClipReport::Paused if clip.state == ClipState::Playing => clip.state = ClipState::Paused,
+            ClipReport::Ended => clip.state = ClipState::Ended,
+            _ if !trouble.is_empty() => {
+                // another page may still be playing it: a new order stops them all. Only while it
+                // moves, or a page that cannot play it would be answered for ever
+                if moving {
+                    inner.serial += 1;
+                    clip.order = inner.serial;
+                }
+                (clip.state, clip.note) = (ClipState::Paused, trouble.into());
+            }
+            _ => {}
+        }
+        if told(clip) != before {
+            self.send_clip(inner);
+        }
+    }
+
+    /// Pauses a video the projector has been silent about for `limit`. False once there is
+    /// nothing left to watch.
+    pub fn clip_watch(&self, order: u64, limit: Duration) -> bool {
+        let mut inner = self.lock();
+        let Some(clip) = &inner.clip else {
+            return false;
+        };
+        let moving = matches!(clip.state, ClipState::Starting | ClipState::Playing);
+        if clip.order != order || !moving {
+            return false;
+        }
+        if clip.heard.elapsed() < limit {
+            return true;
+        }
+        inner.pause_clip();
+        if let Some(clip) = &mut inner.clip {
+            clip.note = "The video is not playing on the projector. Is it open?".into();
+        }
+        self.send_clip(&inner);
+        false
+    }
+
+    /// Runs `remove` unless `file` is the live item. No Show can come in between.
+    pub fn remove_file(&self, file: &str, remove: impl FnOnce(&str) -> Result<()>) -> Result<()> {
+        let inner = self.lock();
+        if inner.live.item == (Item::File { file: file.into() }) {
+            return Err("that file is on the projector. Show something else first, then delete it".into());
+        }
+        remove(file)
+    }
 }
 
 // ── Canva and YouTube ──
@@ -527,6 +822,8 @@ pub struct Staged {
     pub serial: u64,
     /// The name of the item being loaded.
     pub loading: Option<String>,
+    /// The queue entry being loaded; 0 for anything else.
+    pub queue: i64,
     /// The live item's tab is the one in front.
     pub up: bool,
     /// The browser's media tab still holds the live item.
@@ -553,6 +850,9 @@ pub struct OnMedia {
     pub youtube: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loading: Option<String>,
+    /// The queue entry being loaded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue: Option<i64>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub note: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -581,6 +881,7 @@ impl Staged {
             up: self.up && !live.blank,
             youtube,
             loading: self.loading.clone(),
+            queue: self.loading.as_ref().map(|_| self.queue).filter(|id| *id != 0),
             note,
             video: self.video.clone(),
             slide: self.slide,
@@ -619,6 +920,7 @@ struct Inner {
     staged: Staged,
     /// Counts what the operator did to the screen.
     acted: u64,
+    clip: Option<Clip>,
 }
 
 // both numbers only grow, so their sum changes whenever either does
@@ -630,6 +932,8 @@ pub struct Hub {
     lib: Arc<Library>,
     live: Mutex<Inner>,
     screen: watch::Sender<Screen>,
+    /// Changes with the queue and with what it marks, so control pages fetch it again.
+    queue: AtomicU64,
 }
 
 impl Hub {
@@ -655,17 +959,22 @@ impl Hub {
         }
         let mut screen = screen;
         screen.media = staged.told(&live);
+        let mut inner = Inner {
+            live,
+            held,
+            music: None,
+            serial,
+            staged,
+            acted: 0,
+            clip: None,
+        };
+        inner.new_clip();
+        screen.file = inner.clip.clone();
         Ok(Hub {
             lib,
-            live: Mutex::new(Inner {
-                live,
-                held,
-                music: None,
-                serial,
-                staged,
-                acted: 0,
-            }),
+            live: Mutex::new(inner),
             screen: watch::Sender::new(screen),
+            queue: AtomicU64::new(serial),
         })
     }
 
@@ -675,17 +984,22 @@ impl Hub {
 
     /// On error nothing changes. A failed save is not an error: the screen still changes.
     pub fn apply(&self, command: Command) -> Result<Screen> {
+        self.apply_from(command, 0)
+    }
+
+    /// [`Hub::apply`], where a Show comes from the queue entry `queued`.
+    pub fn apply_from(&self, command: Command, queued: i64) -> Result<Screen> {
         // held until the screen is sent, so two phones cannot interleave
-        self.apply_to(&mut self.lock(), command)
+        self.apply_to(&mut self.lock(), command, queued)
     }
 
     /// Like [`Hub::apply`], unless the operator has done something since [`Hub::act`] gave `mark`.
-    pub fn apply_if(&self, mark: u64, command: Command) -> Result<Option<Screen>> {
+    pub fn apply_if(&self, mark: u64, command: Command, queued: i64) -> Result<Option<Screen>> {
         let mut inner = self.lock();
         if mark_of(&inner) != mark {
             return Ok(None);
         }
-        self.apply_to(&mut inner, command).map(Some)
+        self.apply_to(&mut inner, command, queued).map(Some)
     }
 
     /// The operator did something: a passage still being fetched must not replace it.
@@ -700,15 +1014,17 @@ impl Hub {
         mark_of(&self.lock())
     }
 
-    fn apply_to(&self, inner: &mut Inner, command: Command) -> Result<Screen> {
+    fn apply_to(&self, inner: &mut Inner, command: Command, queued: i64) -> Result<Screen> {
         inner.acted += 1;
         let mut next = inner.live.clone();
         let interrupts = matches!(command, Command::Show(_) | Command::Blank);
-        let fresh = matches!(command, Command::Show(_));
+        let moves = !matches!(command, Command::Blank);
+        let shows = matches!(command, Command::Show(_));
         match command {
             Command::Show(item) => {
                 next = Live {
                     item,
+                    queued,
                     ..Live::default()
                 }
             }
@@ -717,7 +1033,7 @@ impl Hub {
             Command::Blank => next.blank = !next.blank,
         }
         // a Show reads the library anew; the rest keep to what is on screen
-        let held = inner.held.as_ref().filter(|_| !fresh);
+        let held = inner.held.as_ref().filter(|_| !shows);
         let (mut screen, drawn) = draw(&self.lib, held, &next)?;
         if drawn.is_some() {
             inner.held = drawn;
@@ -727,10 +1043,26 @@ impl Hub {
         if other_item {
             inner.music = None;
         }
+        // the queue marks what is on screen
+        if other_item || next.queued != inner.live.queued {
+            self.queue.fetch_add(1, Ordering::SeqCst);
+        }
+        // why something failed is old news once anything new is on the projector
+        if moves && (other_item || next.page != inner.live.page) {
+            inner.staged.note.clear();
+        }
         if interrupts {
             inner.staged.interrupt(other_item);
         }
         inner.live = next;
+        // Show on a video that has ended starts it over, or the screen would stay black
+        let ended = inner.clip.as_ref().is_some_and(|c| c.state == ClipState::Ended);
+        if other_item || (shows && ended) {
+            inner.new_clip();
+        } else if interrupts && inner.live.blank {
+            inner.pause_clip();
+        }
+        screen.file = inner.clip.clone();
         screen.music = inner.music.clone();
         screen.media = inner.staged.told(&inner.live);
         // never waits for listeners: each one reads only the latest screen
@@ -761,6 +1093,7 @@ impl Hub {
                     ..Live::default()
                 };
                 inner.music = None;
+                inner.clip = None;
                 if let Err(e) = self.save(&inner.live) {
                     eprintln!("could not save the screen: {e}");
                 }
@@ -771,9 +1104,20 @@ impl Hub {
             }
         };
         inner.live.page = screen.page;
+        screen.file = inner.clip.clone();
         screen.music = inner.music.clone();
         screen.media = inner.staged.told(&inner.live);
         self.screen.send_replace(screen);
+    }
+
+    pub fn queue_number(&self) -> u64 {
+        self.queue.load(Ordering::SeqCst)
+    }
+
+    /// Tells every page that the queue has changed.
+    pub fn queue_changed(&self) {
+        self.queue.fetch_add(1, Ordering::SeqCst);
+        self.screen.send_modify(|_| ());
     }
 
     /// Reads how Canva and YouTube stand.
@@ -792,12 +1136,17 @@ impl Hub {
         if inner.live != before {
             if inner.live.item != before.item {
                 inner.music = None;
+                inner.new_clip();
+            }
+            if inner.live.item != before.item || inner.live.queued != before.queued {
+                self.queue.fetch_add(1, Ordering::SeqCst);
             }
             match render(&self.lib, &inner.live) {
                 Ok(drawn) => screen = drawn,
                 Err(e) => eprintln!("could not draw the screen: {e}"),
             }
         }
+        screen.file = inner.clip.clone();
         screen.music = inner.music.clone();
         screen.media = inner.staged.told(&inner.live);
         self.screen.send_replace(screen);
@@ -1360,6 +1709,22 @@ mod tests {
     }
 
     #[test]
+    fn why_something_failed_goes_when_something_new_is_shown() {
+        let (_dir, _lib, hub) = two_pages();
+        let failed = || hub.stage(|_, staged| staged.note = "Could not show Film.".into());
+        let note = || hub.current().media.map(|m| m.note).unwrap_or_default();
+        failed();
+        hub.apply(Command::Next).unwrap();
+        assert_eq!(note(), "");
+        failed();
+        // the last page: nothing new is shown
+        hub.apply(Command::Next).unwrap();
+        assert_eq!(note(), "Could not show Film.");
+        hub.apply(Command::Blank).unwrap();
+        assert_eq!(note(), "Could not show Film.");
+    }
+
+    #[test]
     fn a_long_definition_is_walked_in_parts() {
         let (_dir, lib) = library(&[20]);
         let meaning = format!("first\n{}\nlast", "word ".repeat(300));
@@ -1413,5 +1778,213 @@ mod tests {
         assert_eq!((short.pages, short.note.as_str()), (1, ""));
         assert!(!short.word.unwrap().hebrew);
         assert!(hub.apply(show("G9999")).is_err());
+    }
+
+    // ── Files ──
+
+    /// A hub with a listed video and picture; nothing here needs them on the disk.
+    fn file_hub() -> (tempfile::TempDir, Arc<Library>, Hub) {
+        let (dir, lib) = library(&[10]);
+        lib.with(|db| {
+            Ok(db.execute_batch(
+                "INSERT INTO files(file, name) VALUES ('v.mp4', 'Baptism'), ('p.png', 'Picnic')",
+            )?)
+        })
+        .unwrap();
+        let hub = Hub::load(lib.clone()).unwrap();
+        (dir, lib, hub)
+    }
+
+    fn file(name: &str) -> Command {
+        Command::Show(Item::File { file: name.into() })
+    }
+
+    fn clip(hub: &Hub) -> Clip {
+        hub.current().file.unwrap()
+    }
+
+    fn playing() -> (tempfile::TempDir, Arc<Library>, Hub) {
+        let (dir, lib, hub) = file_hub();
+        hub.apply(file("v.mp4")).unwrap();
+        hub.clip_press(clip(&hub).serial, Press::Play).unwrap();
+        hub.clip_report(&heard(&hub, ClipReport::Playing, 4.0));
+        assert_eq!(clip(&hub).state, ClipState::Playing);
+        (dir, lib, hub)
+    }
+
+    fn heard(hub: &Hub, state: ClipReport, at: f64) -> ClipHeard {
+        let c = clip(hub);
+        ClipHeard { serial: c.serial, order: c.order, state, at, length: 9.0, silent: false }
+    }
+
+    #[test]
+    fn a_video_waits_for_play() {
+        let (_dir, _lib, hub) = file_hub();
+        let screen = hub.apply(file("v.mp4")).unwrap();
+        assert_eq!((screen.kind.as_str(), screen.title.as_str()), ("file", "Baptism"));
+        let c = clip(&hub);
+        assert_eq!((c.video, c.state, c.at), (true, ClipState::Paused, 0.0));
+        let order = hub.clip_press(c.serial, Press::Play).unwrap().unwrap();
+        assert_eq!(clip(&hub).state, ClipState::Starting);
+        assert!(order > c.order);
+        assert!(!hub.apply(file("p.png")).unwrap().file.unwrap().video);
+        let now = clip(&hub).serial;
+        assert!(hub.clip_press(now, Press::Play).is_err(), "a picture");
+        assert!(hub.clip_press(c.serial, Press::Play).is_err(), "an older showing");
+    }
+
+    #[test]
+    fn blank_stops_a_video_where_it_was() {
+        let (_dir, _lib, hub) = playing();
+        let before = clip(&hub).order;
+        hub.apply(Command::Blank).unwrap();
+        let c = clip(&hub);
+        assert_eq!((c.state, c.at), (ClipState::Paused, 4.0));
+        assert!(c.order > before, "the page must be told");
+        // the page says where it really stopped
+        hub.clip_report(&heard(&hub, ClipReport::Paused, 4.5));
+        assert!(hub.clip_press(c.serial, Press::Play).is_err(), "blank");
+        hub.apply(Command::Blank).unwrap();
+        let c = clip(&hub);
+        assert_eq!((c.state, c.at), (ClipState::Paused, 4.5), "waits");
+    }
+
+    #[test]
+    fn a_verse_or_hymn_stops_a_video() {
+        let (_dir, lib, hub) = playing();
+        let old = heard(&hub, ClipReport::Playing, 5.0);
+        let screen = hub.apply(show(1, 1, &["KJV"])).unwrap();
+        assert!(screen.file.is_none());
+        hub.clip_report(&old);
+        assert!(hub.current().file.is_none());
+        hub.apply(file("v.mp4")).unwrap();
+        hub.clip_press(clip(&hub).serial, Press::Play).unwrap();
+        let id = song(&lib, "Joyful", "1. one");
+        assert!(hub.apply(Command::Show(Item::Hymn { id })).unwrap().file.is_none());
+        // and hymn music stops when a file is shown
+        hub.prepare(id, 1, Instrument::Piano).unwrap();
+        assert!(hub.apply(file("p.png")).unwrap().music.is_none());
+    }
+
+    #[test]
+    fn a_definition_takes_a_video_off_and_a_file_takes_media_off() {
+        let (_dir, lib, hub) = playing();
+        lib.with(|db| {
+            db.execute(
+                "INSERT INTO definitions VALUES ('G0025', 'ἀγαπάω', 'agapaō', 'to love', ?1)",
+                ["word ".repeat(300)],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let word = Item::Definition { strongs: "G0025".into() };
+        let screen = hub.apply(Command::Show(word)).unwrap();
+        assert!(screen.file.is_none() && screen.music.is_none() && screen.pages > 1);
+        assert_eq!(hub.apply(Command::Next).unwrap().page, 1);
+        assert_eq!(hub.apply(Command::Back).unwrap().page, 0);
+        let video = Item::Media {
+            media: Media::YouTube { id: "aaaaaaaaaaa".into(), start: 0 },
+            name: "Song".into(),
+        };
+        assert!(hub.apply(Command::Show(video)).unwrap().media.is_some());
+        let screen = hub.apply(file("p.png")).unwrap();
+        assert!(screen.media.is_none() && screen.file.is_some());
+    }
+
+    #[test]
+    fn a_video_reports_and_ends() {
+        let (_dir, _lib, hub) = playing();
+        let c = clip(&hub);
+        assert_eq!((c.at, c.length), (4.0, 9.0));
+        hub.clip_press(c.serial, Press::Seek(100.0)).unwrap();
+        let after = clip(&hub);
+        assert_eq!((after.at, after.state), (9.0, ClipState::Playing));
+        assert!(after.sought > c.sought);
+        hub.clip_report(&heard(&hub, ClipReport::Ended, 9.0));
+        assert_eq!(clip(&hub).state, ClipState::Ended);
+        hub.clip_press(c.serial, Press::Play).unwrap();
+        assert_eq!((clip(&hub).state, clip(&hub).at), (ClipState::Starting, 0.0));
+        for (report, word) in [
+            (ClipReport::Refused, "other projector page"),
+            (ClipReport::Reloaded, "opened again"),
+            (ClipReport::Unplayable, "cannot"),
+            (ClipReport::Missing, "missing"),
+        ] {
+            hub.clip_press(c.serial, Press::Play).unwrap();
+            hub.clip_report(&heard(&hub, report, 0.0));
+            let now = clip(&hub);
+            assert_eq!(now.state, ClipState::Paused);
+            assert!(now.note.contains(word), "{}", now.note);
+        }
+        let mut quiet = heard(&hub, ClipReport::Playing, 1.0);
+        hub.clip_press(c.serial, Press::Play).unwrap();
+        (quiet.order, quiet.silent) = (clip(&hub).order, true);
+        hub.clip_report(&quiet);
+        assert!(clip(&hub).note.contains("No sound"));
+    }
+
+    #[test]
+    fn trouble_during_play_stops_every_page() {
+        let (_dir, _lib, hub) = playing();
+        let before = clip(&hub).order;
+        hub.clip_report(&heard(&hub, ClipReport::Reloaded, 0.0));
+        let c = clip(&hub);
+        assert_eq!((c.state, c.at), (ClipState::Paused, 4.0));
+        assert!(c.order > before && c.note.contains("opened again"), "the playing page must be told");
+        // said again for the new order, it changes nothing: no loop
+        for _ in 0..2 {
+            hub.clip_report(&heard(&hub, ClipReport::Unplayable, 0.0));
+            assert_eq!(clip(&hub).order, c.order);
+        }
+    }
+
+    #[test]
+    fn show_again_after_the_end_starts_over() {
+        let (_dir, _lib, hub) = playing();
+        hub.clip_report(&heard(&hub, ClipReport::Ended, 9.0));
+        let before = clip(&hub).serial;
+        hub.apply(file("v.mp4")).unwrap();
+        let c = clip(&hub);
+        assert_eq!((c.state, c.at), (ClipState::Paused, 0.0));
+        assert!(c.serial > before);
+    }
+
+    #[test]
+    fn a_video_not_heard_from_is_paused() {
+        let (_dir, _lib, hub) = playing();
+        let order = clip(&hub).order;
+        assert!(hub.clip_watch(order, Duration::from_secs(60)));
+        assert!(!hub.clip_watch(order, Duration::ZERO));
+        let c = clip(&hub);
+        assert_eq!(c.state, ClipState::Paused);
+        assert!(c.order > order && c.note.contains("projector"), "{}", c.note);
+    }
+
+    #[test]
+    fn a_restart_or_the_same_item_again_never_starts_a_video() {
+        let (_dir, lib, hub) = playing();
+        hub.apply(file("v.mp4")).unwrap();
+        assert_eq!(clip(&hub).state, ClipState::Playing, "the same video again");
+        let again = Hub::load(lib).unwrap();
+        assert_eq!(clip(&again).state, ClipState::Paused);
+        assert_eq!(again.current().title, "Baptism");
+    }
+
+    #[test]
+    fn the_file_on_screen_is_not_removed() {
+        let (_dir, _lib, hub) = playing();
+        let gone = |_: &str| panic!("removed");
+        for _ in 0..2 {
+            let why = hub.remove_file("v.mp4", gone).unwrap_err();
+            assert!(why.to_string().contains("on the projector"), "{why}");
+            hub.apply(Command::Blank).unwrap();
+        }
+        let mut removed = String::new();
+        hub.remove_file("p.png", |f| {
+            removed = f.into();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(removed, "p.png");
     }
 }

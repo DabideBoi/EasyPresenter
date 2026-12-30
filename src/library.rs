@@ -29,6 +29,8 @@ const SCHEMAS: &[&str] = &[
     crate::hymns::SCHEMA,
     crate::words::SCHEMA,
     crate::saved::SCHEMA,
+    crate::files::SCHEMA,
+    crate::plan::SCHEMA,
 ];
 /// Fetched passages that may not be stored whole, held while the program runs.
 const UNSTORED: usize = 4;

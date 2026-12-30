@@ -1,3 +1,4 @@
+pub mod files;
 pub mod words;
 pub mod saved;
 pub mod music;
@@ -9,6 +10,7 @@ pub mod gateway;
 pub mod import;
 pub mod library;
 pub mod live;
+pub mod plan;
 pub mod platform;
 pub mod reference;
 pub mod search;
