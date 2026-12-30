@@ -97,6 +97,17 @@ pub struct Screen {
     pub media: Option<OnMedia>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<Clip>,
+    /// All the screens of the item, for the control page's list.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rows: Vec<Row>,
+}
+
+/// One screen in the control page's list.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Row {
+    /// "V1" or "C" for a hymn, "16-18" for verses.
+    pub label: String,
+    pub text: String,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -220,6 +231,7 @@ fn draw_other(lib: &Library, live: &Live) -> Result<Screen> {
             music: None,
             media: None,
             file: None,
+            rows: Vec::new(),
         }),
         Item::Media { name, .. } => Ok(Screen {
             kind: "media".into(),
@@ -236,6 +248,7 @@ fn draw_other(lib: &Library, live: &Live) -> Result<Screen> {
             music: None,
             media: None,
             file: None,
+            rows: Vec::new(),
         }),
         Item::File { file } => {
             let name = lib.with(|db| files::name_of(db, file))?;
@@ -254,6 +267,7 @@ fn draw_other(lib: &Library, live: &Live) -> Result<Screen> {
                 media: None,
                 word: None,
                 file: None,
+                rows: Vec::new(),
             })
         }
         Item::Hymn { id } => {
@@ -373,6 +387,21 @@ fn paginate(
         });
     }
 
+    let rows = starts.iter().enumerate().map(|(i, &from)| {
+        let to = starts.get(i + 1).copied().unwrap_or(u16::MAX);
+        let on = |c: &Column| c.verses.iter().filter(|v| v.n >= from && v.n < to).cloned().collect::<Vec<_>>();
+        let last = columns.iter().flat_map(on).map(|v| v.n).max().unwrap_or(from);
+        let text = columns.iter().map(|c| {
+            let verses = on(c).into_iter().filter(|v| !v.text.is_empty());
+            verses.map(|v| format!("{} {}", v.n, v.text)).collect::<Vec<_>>().join(" ")
+        });
+        Row {
+            label: if last == from { from.to_string() } else { format!("{from}-{last}") },
+            text: text.collect::<Vec<_>>().join("\n"),
+        }
+    });
+    let rows = rows.collect();
+
     let page = page.min(starts.len() - 1);
     let end = starts.get(page + 1).copied().unwrap_or(u16::MAX);
     for column in &mut columns {
@@ -393,6 +422,7 @@ fn paginate(
         music: None,
         media: None,
         file: None,
+        rows,
     })
 }
 
@@ -453,8 +483,20 @@ fn render_hymn(hymn: &Hymn, page: usize, blank: bool) -> Result<Screen> {
     if pages.is_empty() {
         return Err("that song has no words".into());
     }
+    let words = |&(section, from, to): &(usize, usize, usize)| -> Vec<String> {
+        sections[section].lines[from..to].iter().map(|l| l.text.clone()).collect()
+    };
+    let rows = pages.iter().map(|place| Row {
+        label: match numbers[place.0] {
+            0 => "C".into(),
+            n => format!("V{n}"),
+        },
+        text: words(place).join("\n"),
+    });
+    let rows = rows.collect();
     let page = page.min(pages.len() - 1);
-    let (section, from, to) = pages[page];
+    let lines = words(&pages[page]);
+    let section = pages[page].0;
     let note = match numbers[section] {
         0 => "refrain".to_string(),
         n => format!("stanza {n} of {stanzas}"),
@@ -466,10 +508,7 @@ fn render_hymn(hymn: &Hymn, page: usize, blank: bool) -> Result<Screen> {
         page,
         pages: pages.len(),
         columns: Vec::new(),
-        lines: sections[section].lines[from..to]
-            .iter()
-            .map(|l| l.text.clone())
-            .collect(),
+        lines,
         note,
         word: None,
         warning: String::new(),
@@ -487,6 +526,7 @@ fn render_hymn(hymn: &Hymn, page: usize, blank: bool) -> Result<Screen> {
         music: None,
         media: None,
         file: None,
+        rows,
     })
 }
 
@@ -538,6 +578,8 @@ fn render_definition(lib: &Library, strongs: &str, page: usize, blank: bool) -> 
     let d = found.ok_or("there is no definition for that word")?;
     let mut pages = definition_pages(&d.meaning);
     let count = pages.len();
+    let rows = pages.iter().enumerate();
+    let rows = rows.map(|(i, lines)| Row { label: (i + 1).to_string(), text: lines.join("\n") }).collect();
     let page = page.min(count - 1);
     Ok(Screen {
         kind: "definition".into(),
@@ -563,6 +605,7 @@ fn render_definition(lib: &Library, strongs: &str, page: usize, blank: bool) -> 
         music: None,
         media: None,
         file: None,
+        rows,
     })
 }
 
@@ -836,6 +879,8 @@ pub struct Staged {
     pub note: String,
     /// The last switch to the projector page failed. Kept until a switch works.
     pub stuck: String,
+    /// When `stuck` was first said.
+    pub stuck_at: Option<Instant>,
     /// The Canva item on screen has no internet.
     pub offline: bool,
     pub video: Option<Video>,
@@ -910,6 +955,8 @@ pub enum Command {
     Show(Item),
     Next,
     Back,
+    /// Straight to one screen; past the end is the last one.
+    Page(usize),
     /// Toggles.
     Blank,
     /// Blank, or not: what a button that says so asks for.
@@ -1040,7 +1087,7 @@ impl Hub {
         inner.acted += 1;
         let mut next = inner.live.clone();
         let moves = !matches!(command, Command::Blank | Command::SetBlank(_));
-        let interrupts = !matches!(command, Command::Next | Command::Back);
+        let interrupts = !matches!(command, Command::Next | Command::Back | Command::Page(_));
         let shows = matches!(command, Command::Show(_));
         match command {
             Command::Show(item) => {
@@ -1052,6 +1099,7 @@ impl Hub {
             }
             Command::Next => next.page += 1,
             Command::Back => next.page = next.page.saturating_sub(1),
+            Command::Page(page) => next.page = page,
             Command::Blank => next.blank = !next.blank,
             Command::SetBlank(blank) => next.blank = blank,
         }
@@ -1405,6 +1453,9 @@ mod tests {
         let hub = Hub::load(lib).unwrap();
         let mut screen = hub.apply(show(1, 4, &["ADB1905", "KJV"])).unwrap();
         assert_eq!(screen.title, "Juan 3:1-4");
+        let labels: Vec<_> = screen.rows.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(labels, ["1", "2-3", "4"]);
+        assert!(screen.rows[0].text.starts_with("1 ") && screen.rows[0].text.contains("\n1 "));
         for want in [
             [vec![1], vec![1]],
             [vec![2], vec![2, 3]],
@@ -1606,6 +1657,10 @@ mod tests {
             assert_eq!(song.sections.len(), 4);
             screen = hub.apply(Command::Next).unwrap();
         }
+        let rows: Vec<_> = screen.rows.iter().map(|r| (r.label.as_str(), r.text.as_str())).collect();
+        assert_eq!(rows, [("V1", "one"), ("C", "sing"), ("V2", "two"), ("C", "sing")]);
+        assert_eq!(hub.apply(Command::Page(2)).unwrap().lines, ["two"]);
+        assert_eq!(hub.apply(Command::Page(99)).unwrap().page, 3);
     }
 
     #[test]

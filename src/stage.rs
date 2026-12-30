@@ -8,7 +8,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{Mutex, OnceCell};
 use tokio::time::sleep;
@@ -21,6 +21,11 @@ use crate::platform::PORT_FILE;
 const SIGN_IN: &str = "https://www.canva.com/login";
 const NO_WINDOW: &str = "This computer has no projector window.";
 const CLOSED: &str = "The projector window is closed. Open it in Settings first.";
+
+/// How often a switch to the projector page that failed is tried again.
+const RETRY: Duration = Duration::from_secs(2);
+/// A browser that has not answered for this long will not by itself.
+const PATIENCE: Duration = Duration::from_secs(60);
 
 pub type Work<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 
@@ -158,22 +163,52 @@ impl Stage {
         self.hub.peek(|live, staged| staged.serial == serial && staged.up && !live.blank)
     }
 
-    /// The projector page in front; a failure is said on the control page.
-    async fn to_projector(&self, player: &dyn Player) {
+    /// The projector page in front; a failure is said on the control page and tried again.
+    async fn to_projector(self: &Arc<Self>, player: &dyn Player) {
         let serial = self.serial();
         let failed = match player.show_projector().await {
             // nothing is in front of a closed window
             Err(e) if player.window().is_some() => Some(e),
             _ => None,
         };
-        self.hub.stage(|_, staged| match failed {
-            Some(e) => staged.stuck = format!("The projector may still show Canva or YouTube: {e}"),
+        let first = self.hub.stage(|_, staged| match failed {
+            Some(e) => {
+                let first = staged.stuck.is_empty();
+                if first {
+                    staged.stuck_at = Some(Instant::now());
+                }
+                staged.stuck = format!("The projector may still show Canva or YouTube: {e}");
+                if staged.stuck_at.is_some_and(|at| at.elapsed() > PATIENCE) {
+                    staged.stuck += ". Press Close projector, then Open projector, under Settings.";
+                }
+                staged.stuck_at.filter(|_| first)
+            }
             None => {
                 staged.stuck.clear();
                 // asked for again meanwhile, the newer item may be on its way to the front
                 staged.away &= staged.serial != serial;
+                None
             }
         });
+        if let Some(at) = first {
+            tokio::spawn(self.clone().unstick(at));
+        }
+    }
+
+    /// Tries again until the failure that began `at` is over: a browser that was still starting
+    /// answers by itself, and nobody may press anything for the rest of a sermon.
+    // boxed: it and `to_projector` start each other
+    fn unstick(self: Arc<Self>, at: Instant) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(async move {
+            let Some(player) = self.player.clone() else { return };
+            loop {
+                sleep(RETRY).await;
+                if !self.hub.peek(|_, staged| staged.stuck_at == Some(at) && !staged.stuck.is_empty()) {
+                    return;
+                }
+                self.in_turn(&*player, false).await;
+            }
+        })
     }
 
     /// Loads `media` and shows it. Returns at once; the control page is told how it went.

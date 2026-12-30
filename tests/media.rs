@@ -682,6 +682,33 @@ fn a_projector_that_would_not_switch_is_said_until_it_does() {
 }
 
 #[test]
+fn a_projector_that_would_not_switch_is_tried_again_without_a_press() {
+    let s = server();
+    s.put_up(VIDEO);
+    s.fake.set(|k| k.fail_projector = true);
+    s.leave(Leave::Verse);
+    until("said", || s.media()["note"].as_str().is_some_and(|n| n.contains("may still show")));
+    s.fake.set(|k| k.fail_projector = false);
+    until("switched", || s.media().is_null());
+    assert_eq!(s.fake.front(), "projector");
+    // and then it is left alone
+    let calls = s.fake.count("show_projector");
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(s.fake.count("show_projector"), calls);
+}
+
+#[test]
+fn a_page_is_not_chosen_in_slides_or_in_an_item_that_is_gone() {
+    let s = server();
+    s.put_up(DESIGN);
+    assert_eq!(s.post("/api/page", json!({"page": 1, "title": "Sermon"})).0, 400);
+    assert_eq!(s.verse().0, 200);
+    assert_eq!(s.post("/api/page", json!({"page": 1, "title": "Sermon"})).0, 400);
+    let (status, screen) = s.post("/api/page", json!({"page": 9, "title": "John 3:16"}));
+    assert_eq!((status, &screen["page"]), (200, &json!(0)));
+}
+
+#[test]
 fn a_video_that_ends_or_fails_goes_to_the_black_page() {
     let s = server();
     for video in [Video::Ended, Video::Failed("YouTube says: no".into())] {

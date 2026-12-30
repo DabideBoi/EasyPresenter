@@ -144,6 +144,7 @@ fn commands_need_pin() {
         for (path, body) in [
             ("/api/show", show_16()),
             ("/api/next", Value::Null),
+            ("/api/page", json!({"page": 0, "title": ""})),
             ("/api/back", Value::Null),
             ("/api/blank", Value::Null),
             ("/api/projector", json!({"open": false})),

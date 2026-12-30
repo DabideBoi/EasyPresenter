@@ -138,6 +138,10 @@ impl Drop for Chromium {
 
 fn chromium(profile: &Path, url: &str) -> Chromium {
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    chromium_on(port, profile, url)
+}
+
+fn chromium_on(port: u16, profile: &Path, url: &str) -> Chromium {
     std::fs::write(profile.join(PORT_FILE), port.to_string()).unwrap();
     let child = Command::new("chromium")
         .args(["--headless=new", "--no-first-run"])
@@ -190,6 +194,18 @@ async fn wait_for(log: &Log, what: &str) {
         sleep(Duration::from_millis(100)).await;
     }
     panic!("never reported {what}: {:?}", log.lock().unwrap());
+}
+
+#[tokio::test]
+#[ignore = "needs Chromium"]
+async fn a_port_taken_by_another_program_does_not_lose_the_browser() {
+    let (local, _) = serve().await;
+    let profile = tempfile::tempdir().unwrap();
+    // never answers
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = other.local_addr().unwrap().port();
+    let _chromium = chromium_on(port, profile.path(), &format!("{local}/projector"));
+    connect(profile.path()).await.show_projector().await.unwrap();
 }
 
 #[tokio::test]

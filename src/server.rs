@@ -124,6 +124,7 @@ pub fn router(app: App) -> Router {
         .route("/api/show", post(show))
         .route("/api/next", post(|s: S| turn(s, Command::Next)))
         .route("/api/back", post(|s: S| turn(s, Command::Back)))
+        .route("/api/page", post(page))
         .route("/api/media", post(media))
         .route("/api/media/again", post(media_again))
         .route("/api/media/signin", post(sign_in))
@@ -769,10 +770,28 @@ async fn turn(State(shared): S, command: Command) -> Answer<Response> {
         shared.app.hub.stop_load(None);
         return Ok(changed(shared, command, 0).await?.into_response());
     }
+    if let Command::Page(_) = command {
+        return Err(bad("Use NEXT and BACK for these slides."));
+    }
     let forward = matches!(command, Command::Next);
     shared.app.hub.act();
     shared.stage.turn(forward).await?;
     Ok(Json(shared.app.hub.current()).into_response())
+}
+
+#[derive(Deserialize)]
+struct Page {
+    page: usize,
+    /// What the page was chosen in: another phone may have shown something else since.
+    title: String,
+}
+
+async fn page(State(shared): S, body: Body<Page>) -> Answer<Response> {
+    let Json(Page { page, title }) = body?;
+    if shared.app.hub.current().title != title {
+        return Err(bad("Something else is on the projector now."));
+    }
+    turn(State(shared), Command::Page(page)).await
 }
 
 // ── Canva and YouTube ────────────────────────────────────────────────────────

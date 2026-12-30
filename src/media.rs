@@ -378,17 +378,23 @@ const STARTING: &str = "the projector browser is still starting";
 
 /// Asks the browser on `port` for its WebSocket address. Blocks.
 fn browser_address(port: u16) -> Result<String> {
+    // Chromium moves to [::1] when another program has taken the port on 127.0.0.1. Asked first:
+    // normally nothing is there, which is known at once, while the other program may never answer.
+    address_at("[::1]", port).or_else(|_| address_at("127.0.0.1", port))
+}
+
+fn address_at(host: &str, port: u16) -> Result<String> {
     // never through a proxy from the environment
     let config = ureq::Agent::config_builder().proxy(None).max_redirects(0);
     let agent: ureq::Agent = config.timeout_global(Some(Duration::from_secs(2))).build().into();
     let text = agent
-        .get(format!("http://127.0.0.1:{port}/json/version"))
+        .get(format!("http://{host}:{port}/json/version"))
         .call()
         .and_then(|mut reply| reply.body_mut().read_to_string())
         .map_err(|_| STARTING)?;
     let reply: Value = serde_json::from_str(&text)?;
     let address = string(&reply["webSocketDebuggerUrl"])?;
-    if !address.starts_with(&format!("ws://127.0.0.1:{port}/")) {
+    if !address.starts_with(&format!("ws://{host}:{port}/")) {
         return Err("unexpected answer from the projector browser".into());
     }
     Ok(address)
