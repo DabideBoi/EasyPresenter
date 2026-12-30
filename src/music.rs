@@ -1,10 +1,10 @@
+use crate::Result;
 use rustysynth::{MidiFile, MidiFileSequencer, SoundFont, Synthesizer, SynthesizerSettings};
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub const BANK_URL: &str =
-    "https://github.com/gleitz/midi-js-soundfonts/releases/download/v0.1.1/GeneralUser_GS_v1.471.sf2";
+/// GeneralUser GS from its author's repository, pinned to one commit (see assets/README.md).
+pub const BANK_URL: &str = "https://raw.githubusercontent.com/mrbumpy409/GeneralUser-GS/684543d5e5efaef08d02be50dcda8d552478fa60/GeneralUser-GS.sf2";
 
 pub fn bank_path(data: &Path) -> PathBuf {
     data.join("GeneralUser_GS.sf2")
@@ -16,275 +16,311 @@ pub enum Instrument {
     Organ,
 }
 
-pub fn render(
-    midi: &[u8],
-    bank: &[u8],
-    verses: u32,
-    instrument: Instrument,
-) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    if verses == 0 || verses > 12 {
+const SAMPLE_RATE: usize = 44100;
+const TAIL_SAMPLES: usize = 2 * SAMPLE_RATE;
+const MAX_VERSE_SECS: f64 = 600.0;
+
+/// Renders one verse of `midi` and lays it down `verses` times, exactly one file length apart,
+/// so the beat carries on and only the fading sound overlaps the next verse.
+pub fn render(midi: &[u8], bank: &[u8], verses: u32, instrument: Instrument) -> Result<Vec<u8>> {
+    if !(1..=12).contains(&verses) {
         return Err(format!("verses must be 1-12, got {verses}").into());
     }
-
-    const SAMPLE_RATE: i32 = 44100;
-    const TAIL_SECS: f64 = 2.0;
-    // Max ring-out overlap between consecutive verses; capped at half verse length.
-    const OVERLAP_SECS: f64 = 0.5;
-
-    let sf = SoundFont::new(&mut Cursor::new(bank))?;
-    let sf = Arc::new(sf);
-
-    // Patch program changes before parsing so the sequencer uses the right instrument.
-    // piano=0, organ=19; patch_midi_program rewrites non-percussion channels.
     let program = match instrument {
-        Instrument::Piano => 0_u8,
-        Instrument::Organ => 19_u8,
+        Instrument::Piano => 0,
+        Instrument::Organ => 19,
     };
-    let midi_patched = patch_midi_program(midi, program);
-
-    let midi_file = Arc::new(MidiFile::new(&mut Cursor::new(&midi_patched))?);
-    let verse_len = midi_file.get_length();
-    let overlap = OVERLAP_SECS.min(verse_len * 0.5);
-
-    let total_secs = verses as f64 * verse_len - (verses as f64 - 1.0) * overlap + TAIL_SECS;
-    let total_samples = (total_secs * SAMPLE_RATE as f64).ceil() as usize;
-
-    let mut out_left = vec![0_f32; total_samples];
-    let mut out_right = vec![0_f32; total_samples];
-
-    let mut verse_offset_samples = 0_usize;
-    for _ in 0..verses {
-        let settings = SynthesizerSettings::new(SAMPLE_RATE);
-        let synth = Synthesizer::new(&sf, &settings)?;
-        let mut seq = MidiFileSequencer::new(synth);
-
-        seq.play(&midi_file, false);
-
-        let verse_samples = (verse_len * SAMPLE_RATE as f64).ceil() as usize + 1;
-        // Add tail space for last verse ring-out
-        let render_samples = verse_samples + (TAIL_SECS * SAMPLE_RATE as f64) as usize;
-        let mut left = vec![0_f32; render_samples];
-        let mut right = vec![0_f32; render_samples];
-        seq.render(&mut left, &mut right);
-
-        // Mix into output at verse_offset_samples
-        let end = (verse_offset_samples + render_samples).min(total_samples);
-        for i in verse_offset_samples..end {
-            out_left[i] += left[i - verse_offset_samples];
-            out_right[i] += right[i - verse_offset_samples];
-        }
-
-        let step = ((verse_len - overlap) * SAMPLE_RATE as f64).ceil() as usize;
-        verse_offset_samples += step;
+    let midi = force_program(midi, program)?;
+    let midi = Arc::new(MidiFile::new(&mut midi.as_slice())?);
+    let secs = midi.get_length();
+    if !(secs > 0.0 && secs <= MAX_VERSE_SECS) {
+        return Err(format!("MIDI length of {secs:.0} s is not a hymn verse").into());
     }
 
-    // Clamp to [-1, 1]
-    for s in out_left.iter_mut().chain(out_right.iter_mut()) {
-        *s = s.clamp(-1.0, 1.0);
-    }
+    let bank = Arc::new(SoundFont::new(&mut &bank[..])?);
+    let settings = SynthesizerSettings::new(SAMPLE_RATE as i32);
+    let mut sequencer = MidiFileSequencer::new(Synthesizer::new(&bank, &settings)?);
+    sequencer.play(&midi, false);
 
-    encode_wav(&out_left, &out_right, SAMPLE_RATE as u32)
+    let step = (secs * SAMPLE_RATE as f64).round() as usize;
+    let mut left = vec![0_f32; step + TAIL_SAMPLES];
+    let mut right = left.clone();
+    sequencer.render(&mut left, &mut right);
+
+    let left = repeat(&left, step, verses as usize);
+    let right = repeat(&right, step, verses as usize);
+    Ok(encode_wav(&left, &right))
 }
 
-/// Patch all program-change events in raw MIDI bytes to `program` on non-percussion channels.
-/// Returns patched MIDI bytes, or the original if parsing is too complex.
-/// This is a best-effort patch of Format 0/1 MIDI used for program override.
-// shortcut: only patches Format 0 single-track MIDI (HymnSite output); upgrade when needed
-pub fn patch_midi_program(midi: &[u8], program: u8) -> Vec<u8> {
-    let mut out = midi.to_vec();
-    // MIDI program change: status byte 0xCn where n is channel (0-15).
-    // Scan for 0xC0..=0xCF but skip 0xC9 (percussion, channel 9).
-    let len = out.len();
-    let mut i = 0;
-    while i < len {
-        let b = out[i];
-        if b & 0xF0 == 0xC0 {
-            let ch = b & 0x0F;
-            if ch != 9 && i + 1 < len {
-                out[i + 1] = program;
-            }
-            i += 2;
-        } else {
-            i += 1;
+fn repeat(verse: &[f32], step: usize, verses: usize) -> Vec<f32> {
+    let mut out = vec![0_f32; (verses - 1) * step + verse.len()];
+    for v in 0..verses {
+        for (o, s) in out[v * step..].iter_mut().zip(verse) {
+            *o += s;
         }
     }
     out
 }
 
-fn encode_wav(left: &[f32], right: &[f32], sample_rate: u32) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let num_samples = left.len();
-    let num_channels: u16 = 2;
-    let bits_per_sample: u16 = 16;
-    let byte_rate = sample_rate * num_channels as u32 * bits_per_sample as u32 / 8;
-    let block_align = num_channels * bits_per_sample / 8;
-    let data_size = (num_samples * num_channels as usize * (bits_per_sample / 8) as usize) as u32;
-    let file_size = 36 + data_size;
-
-    let mut buf = Vec::with_capacity(44 + data_size as usize);
-    // RIFF header
-    buf.extend_from_slice(b"RIFF");
-    buf.extend_from_slice(&file_size.to_le_bytes());
-    buf.extend_from_slice(b"WAVE");
-    // fmt chunk
-    buf.extend_from_slice(b"fmt ");
-    buf.extend_from_slice(&16u32.to_le_bytes()); // chunk size
-    buf.extend_from_slice(&1u16.to_le_bytes());  // PCM
-    buf.extend_from_slice(&num_channels.to_le_bytes());
-    buf.extend_from_slice(&sample_rate.to_le_bytes());
-    buf.extend_from_slice(&byte_rate.to_le_bytes());
-    buf.extend_from_slice(&block_align.to_le_bytes());
-    buf.extend_from_slice(&bits_per_sample.to_le_bytes());
-    // data chunk
-    buf.extend_from_slice(b"data");
-    buf.extend_from_slice(&data_size.to_le_bytes());
-    // samples interleaved L/R
-    for i in 0..num_samples {
-        let l = (left[i] * 32767.0) as i16;
-        let r = (right[i] * 32767.0) as i16;
-        buf.extend_from_slice(&l.to_le_bytes());
-        buf.extend_from_slice(&r.to_le_bytes());
+/// Makes every channel but the drums (9) play `program`: sets it at the start of the first
+/// track, and rewrites the file's own program changes and bank selects. Events are walked
+/// the way rustysynth reads them, so other bytes are never touched.
+fn force_program(midi: &[u8], program: u8) -> Result<Vec<u8>> {
+    let header = midi.get(..14).ok_or("MIDI file is cut off")?;
+    let tracks = u16::from_be_bytes([header[10], header[11]]);
+    let division = i16::from_be_bytes([header[12], header[13]]);
+    if &header[..4] != b"MThd" || tracks == 0 || division <= 0 {
+        return Err("not a usable MIDI file".into());
     }
-    Ok(buf)
+
+    let mut out = midi.to_vec();
+    let mut start = 14;
+    for _ in 0..tracks {
+        start = walk_track(&mut out, start, program)?;
+    }
+
+    let prefix: Vec<u8> = (0..16)
+        .filter(|&channel| channel != 9)
+        .flat_map(|channel| [0, 0xC0 | channel, program])
+        .collect();
+    let size = u32::from_be_bytes(out[18..22].try_into()?) + prefix.len() as u32;
+    out[18..22].copy_from_slice(&size.to_be_bytes());
+    out.splice(22..22, prefix);
+    Ok(out)
+}
+
+/// Rewrites one track chunk starting at `start`; returns where the next one starts.
+fn walk_track(midi: &mut [u8], start: usize, program: u8) -> Result<usize> {
+    if midi.get(start..start + 4) != Some(b"MTrk") {
+        return Err("MIDI track is missing".into());
+    }
+    let mut at = start + 4;
+    let size = (0..4).try_fold(0, |n, _| Ok::<_, &str>(n << 8 | next(midi, &mut at)? as usize))?;
+    let end = at + size;
+    if end > midi.len() {
+        return Err("MIDI track is cut off".into());
+    }
+
+    let mut status = 0;
+    let mut ticks = 0_u64;
+    loop {
+        ticks += variable(midi, &mut at)? as u64;
+        if ticks > i32::MAX as u64 {
+            return Err("MIDI track is too long".into());
+        }
+        if *midi.get(at).ok_or("MIDI file is cut off")? >= 0x80 {
+            status = next(midi, &mut at)?;
+        }
+        match status {
+            0xFF => {
+                let kind = next(midi, &mut at)?;
+                let length = variable(midi, &mut at)?;
+                at += length;
+                if kind == 0x2F {
+                    return Ok(at.max(end));
+                }
+            }
+            0xF0 | 0xF7 => {
+                let length = variable(midi, &mut at)?;
+                at += length;
+            }
+            _ => {
+                let data = at;
+                let first = next(midi, &mut at)?;
+                let drums = status & 0x0F == 9;
+                match status & 0xF0 {
+                    0xC0 if !drums => midi[data] = program,
+                    0xC0 | 0xD0 => {}
+                    command => {
+                        next(midi, &mut at)?;
+                        // A bank select would pick a variation of the instrument.
+                        if command == 0xB0 && first == 0 && !drums {
+                            midi[data + 1] = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn next(midi: &[u8], at: &mut usize) -> std::result::Result<u8, &'static str> {
+    let byte = *midi.get(*at).ok_or("MIDI file is cut off")?;
+    *at += 1;
+    Ok(byte)
+}
+
+/// A MIDI variable-length number (at most four bytes).
+fn variable(midi: &[u8], at: &mut usize) -> std::result::Result<usize, &'static str> {
+    let mut value = 0;
+    for _ in 0..4 {
+        let byte = next(midi, at)?;
+        value = value << 7 | (byte & 0x7F) as usize;
+        if byte < 0x80 {
+            return Ok(value);
+        }
+    }
+    Err("MIDI number is too long")
+}
+
+/// 16-bit stereo WAV, turned down as a whole if it would otherwise distort.
+fn encode_wav(left: &[f32], right: &[f32]) -> Vec<u8> {
+    let peak = left.iter().chain(right).fold(0.99_f32, |p, s| p.max(s.abs()));
+    let gain = 0.99 / peak * 32767.0;
+    let rate = SAMPLE_RATE as u32;
+    let data = left.len() as u32 * 4;
+
+    let mut wav = Vec::with_capacity(44 + data as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&2u16.to_le_bytes()); // channels
+    wav.extend_from_slice(&rate.to_le_bytes());
+    wav.extend_from_slice(&(rate * 4).to_le_bytes());
+    wav.extend_from_slice(&4u16.to_le_bytes()); // bytes per frame
+    wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data.to_le_bytes());
+    for (l, r) in left.iter().zip(right) {
+        wav.extend_from_slice(&((l * gain) as i16).to_le_bytes());
+        wav.extend_from_slice(&((r * gain) as i16).to_le_bytes());
+    }
+    wav
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // Minimal valid MIDI file (Format 0, 1 track, 1 note C4 for ~1 beat at 120 BPM)
-    fn tiny_midi() -> Vec<u8> {
-        // Header chunk
-        let mut m = Vec::new();
-        m.extend_from_slice(b"MThd");
-        m.extend_from_slice(&6u32.to_be_bytes()); // length
-        m.extend_from_slice(&0u16.to_be_bytes()); // format 0
-        m.extend_from_slice(&1u16.to_be_bytes()); // 1 track
-        m.extend_from_slice(&480u16.to_be_bytes()); // 480 ticks/quarter
+    const SR: usize = 44100;
 
-        // Track chunk
-        let mut track = Vec::new();
-        // Set tempo: 500000 us/beat = 120 BPM
-        track.extend_from_slice(&[0x00, 0xFF, 0x51, 0x03, 0x07, 0xA1, 0x20]);
-        // Program change ch0 -> piano (0)
-        track.extend_from_slice(&[0x00, 0xC0, 0x00]);
-        // Note on ch0 C4 vel 100
-        track.extend_from_slice(&[0x00, 0x90, 0x3C, 0x64]);
-        // Note off after 480 ticks (1 beat = 0.5s)
-        track.extend_from_slice(&[0x83, 0x60, 0x80, 0x3C, 0x00]);
-        // End of track
-        track.extend_from_slice(&[0x00, 0xFF, 0x2F, 0x00]);
-
-        m.extend_from_slice(b"MTrk");
-        m.extend_from_slice(&(track.len() as u32).to_be_bytes());
-        m.extend_from_slice(&track);
+    fn smf(tracks: u16, division: u16, events: &[u8]) -> Vec<u8> {
+        let mut m = b"MThd\0\0\0\x06\0\0".to_vec();
+        m.extend_from_slice(&tracks.to_be_bytes());
+        m.extend_from_slice(&division.to_be_bytes());
+        if tracks > 0 {
+            m.extend_from_slice(b"MTrk");
+            m.extend_from_slice(&(events.len() as u32).to_be_bytes());
+            m.extend_from_slice(events);
+        }
         m
     }
 
-    fn load_sf2() -> Option<Vec<u8>> {
-        std::fs::read("/usr/share/sounds/sf2/TimGM6mb.sf2").ok()
+    /// One C4 for half a second, no program change (like HymnSite files).
+    fn tiny_midi() -> Vec<u8> {
+        smf(1, 480, &[0, 0x90, 60, 100, 0x83, 0x60, 0x80, 60, 0, 0, 0xFF, 0x2F, 0])
+    }
+
+    fn bank() -> Vec<u8> {
+        std::fs::read("/usr/share/sounds/sf2/TimGM6mb.sf2").expect("sf2 missing")
+    }
+
+    fn samples(wav: &[u8]) -> Vec<i16> {
+        wav[44..].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect()
     }
 
     #[test]
     #[ignore = "requires /usr/share/sounds/sf2/TimGM6mb.sf2"]
-    fn three_verses_longer_than_one() {
-        let sf = load_sf2().expect("sf2 missing");
-        let midi = tiny_midi();
-        let one = render(&midi, &sf, 1, Instrument::Piano).unwrap();
-        let three = render(&midi, &sf, 3, Instrument::Piano).unwrap();
-        // 3 verses should produce more samples (longer WAV)
-        assert!(three.len() > one.len(), "3 verses not longer than 1");
+    fn organ_differs_without_program_changes() {
+        let (sf, midi) = (bank(), tiny_midi());
+        let piano = render(&midi, &sf, 1, Instrument::Piano).unwrap();
+        let organ = render(&midi, &sf, 1, Instrument::Organ).unwrap();
+        assert!(samples(&piano).iter().any(|&s| s != 0));
+        assert_ne!(piano, organ);
     }
 
     #[test]
     #[ignore = "requires /usr/share/sounds/sf2/TimGM6mb.sf2"]
-    fn wav_not_silent_not_clipped() {
-        let sf = load_sf2().expect("sf2 missing");
-        let midi = tiny_midi();
-        let wav = render(&midi, &sf, 3, Instrument::Piano).unwrap();
-        // Skip 44-byte header, read i16 samples
-        let samples: Vec<i16> = wav[44..]
-            .chunks_exact(2)
-            .map(|c| i16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        let all_zero = samples.iter().all(|&s| s == 0);
-        let any_clipped = samples.iter().any(|&s| s == i16::MAX || s == i16::MIN);
-        assert!(!all_zero, "WAV is silent");
-        assert!(!any_clipped, "WAV has clipped samples");
+    fn own_and_mid_song_program_changes_are_overridden() {
+        let own = smf(1, 480, &[
+            0, 0xB0, 0, 8, 0, 0xC0, 40, 0, 0x90, 60, 100, 0x83, 0x60, 0x80, 60, 0,
+            0, 0xC0, 56, 0, 0x90, 60, 100, 0x83, 0x60, 0x80, 60, 0, 0, 0xFF, 0x2F, 0,
+        ]);
+        let plain = smf(1, 480, &[
+            0, 0x90, 60, 100, 0x83, 0x60, 0x80, 60, 0,
+            0, 0x90, 60, 100, 0x83, 0x60, 0x80, 60, 0, 0, 0xFF, 0x2F, 0,
+        ]);
+        let sf = bank();
+        for i in [Instrument::Piano, Instrument::Organ] {
+            assert_eq!(render(&own, &sf, 1, i).unwrap(), render(&plain, &sf, 1, i).unwrap());
+        }
     }
 
     #[test]
     #[ignore = "requires /usr/share/sounds/sf2/TimGM6mb.sf2"]
-    fn piano_and_organ_differ() {
-        let sf = load_sf2().expect("sf2 missing");
-        let midi_p = tiny_midi();
-        let mut midi_o = tiny_midi();
-        // Patch program change to organ (19) in organ MIDI
-        midi_o = patch_midi_program(&midi_o, 19);
-        let piano = render(&midi_p, &sf, 1, Instrument::Piano).unwrap();
-        let organ = render(&midi_o, &sf, 1, Instrument::Organ).unwrap();
-        assert_ne!(piano, organ, "piano and organ produced identical output");
+    fn running_status_and_c0_bytes_keep_the_notes() {
+        // Delta 0xC0 0x00 is 8192 ticks; the text and tempo also hold 0xC0-range bytes.
+        let tricky = smf(1, 9600, &[
+            0, 0xFF, 0x01, 3, 0xC0, 0xC1, 0xC2,
+            0, 0xFF, 0x51, 3, 0x07, 0xC0, 0x00,
+            0, 0x90, 60, 100, 0xC0, 0x00, 60, 0,
+            0, 64, 100, 0xC0, 0x00, 64, 0, 0, 0xFF, 0x2F, 0,
+        ]);
+        let plain = smf(1, 9600, &[
+            0, 0xFF, 0x51, 3, 0x07, 0xC0, 0x00,
+            0, 0x90, 60, 100, 0xC0, 0x00, 0x90, 60, 0,
+            0, 0x90, 64, 100, 0xC0, 0x00, 0x90, 64, 0, 0, 0xFF, 0x2F, 0,
+        ]);
+        let sf = bank();
+        let a = render(&tricky, &sf, 1, Instrument::Organ).unwrap();
+        assert_eq!(a, render(&plain, &sf, 1, Instrument::Organ).unwrap());
     }
 
     #[test]
-    fn zero_verses_is_error() {
-        // No SF2 needed for validation
-        let result = render(&[], &[], 0, Instrument::Piano);
-        assert!(result.is_err());
+    #[ignore = "requires /usr/share/sounds/sf2/TimGM6mb.sf2"]
+    fn verses_start_one_file_length_apart() {
+        let (sf, midi) = (bank(), tiny_midi());
+        let one = samples(&render(&midi, &sf, 1, Instrument::Organ).unwrap());
+        let three = samples(&render(&midi, &sf, 3, Instrument::Organ).unwrap());
+        let step = SR / 2 * 2; // 0.5 s of stereo samples
+        assert_eq!(one.len(), step + 2 * SR * 2);
+        assert_eq!(three.len(), 3 * step + 2 * SR * 2);
+        for (i, &s) in three.iter().enumerate() {
+            let want: i32 = (0..3)
+                .filter_map(|v| i.checked_sub(v * step).and_then(|j| one.get(j)))
+                .map(|&x| x as i32)
+                .sum();
+            assert!((s as i32 - want).abs() <= 3, "sample {i}: {s} != {want}");
+        }
     }
 
     #[test]
-    fn thirteen_verses_is_error() {
-        let result = render(&[], &[], 13, Instrument::Piano);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn broken_midi_is_error() {
-        // Need a real SF2 to get past verses validation... but broken MIDI should fail
-        // at parse time regardless. Use an empty bank to trigger SF2 error first.
-        let result = render(b"not midi", b"not sf2", 1, Instrument::Piano);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    #[ignore = "requires sf2 and hymn MIDI file"]
-    fn render_hymn7_timing() {
-        let sf = load_sf2().expect("sf2 missing");
-        let midi = std::fs::read(
-            "/tmp/claude-1000/s/821085461926/scratchpad/baptist/tbh007.mid",
-        )
-        .expect("hymn MIDI missing");
-        let t0 = std::time::Instant::now();
-        let wav = render(&midi, &sf, 3, Instrument::Piano).unwrap();
-        let elapsed = t0.elapsed();
-        let duration_secs = (wav.len() - 44) as f64 / (44100.0 * 2.0 * 2.0);
-        println!(
-            "hymn7 3 verses: WAV {}B, {:.2}s audio, rendered in {:?}",
-            wav.len(),
-            duration_secs,
-            elapsed
-        );
-    }
-
-    #[test]
-    fn patch_midi_program_changes_non_percussion() {
-        let midi = tiny_midi();
-        let patched = patch_midi_program(&midi, 19);
-        // Find program change byte in patched: 0xC0 -> next byte should be 19
-        let mut found = false;
-        let mut i = 0;
-        while i + 1 < patched.len() {
-            if patched[i] & 0xF0 == 0xC0 {
-                let ch = patched[i] & 0x0F;
-                if ch != 9 {
-                    assert_eq!(patched[i + 1], 19);
-                    found = true;
-                }
-                i += 2;
-            } else {
-                i += 1;
+    #[ignore = "requires /usr/share/sounds/sf2/TimGM6mb.sf2"]
+    fn loud_music_is_scaled_not_cut_off() {
+        let mut ev = Vec::new();
+        for ch in (0..16u8).filter(|&c| c != 9) {
+            ev.extend_from_slice(&[0, 0xB0 | ch, 7, 127]);
+            for key in [36, 48, 55, 60, 64, 67, 72] {
+                ev.extend_from_slice(&[0, 0x90 | ch, key, 127]);
             }
         }
-        assert!(found, "no program change found in MIDI");
+        ev.extend_from_slice(&[0x87, 0x40, 0xFF, 0x2F, 0]);
+        let out = samples(&render(&smf(1, 480, &ev), &bank(), 1, Instrument::Organ).unwrap());
+        assert!(out.iter().any(|s| s.unsigned_abs() > 30000), "not loud enough to test");
+        assert!(out.iter().all(|s| s.unsigned_abs() < 32767), "clipped");
+    }
+
+    #[test]
+    fn bad_verse_counts_are_errors() {
+        for v in [0, 13] {
+            let e = render(&tiny_midi(), &[], v, Instrument::Piano).unwrap_err();
+            assert!(e.to_string().contains("verses"));
+        }
+    }
+
+    #[test]
+    fn bad_midi_is_an_error_not_a_panic() {
+        let good = tiny_midi();
+        let mut cases: Vec<Vec<u8>> = (0..good.len()).map(|n| good[..n].to_vec()).collect();
+        cases.push(b"not midi".to_vec());
+        cases.push(smf(0, 480, &[])); // no tracks
+        cases.push(smf(1, 0, &[0, 0xFF, 0x2F, 0])); // no time base
+        cases.push(smf(1, 1, &[0xFF, 0xFF, 0xFF, 0x7F, 0xFF, 0x2F, 0])); // years long
+        for midi in cases {
+            let e = render(&midi, &[], 1, Instrument::Piano).unwrap_err();
+            assert!(e.to_string().contains("MIDI"), "{e}: {midi:?}");
+        }
     }
 }
