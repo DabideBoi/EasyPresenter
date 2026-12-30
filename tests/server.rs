@@ -98,8 +98,8 @@ impl Server {
     }
 
     fn sign_in(&self) -> String {
-        assert_eq!(self.post("/api/setup", "", json!({"pin": "1234"})).0, 200);
-        let (status, _, set) = self.post("/api/login", "", json!({"pin": "1234"}));
+        assert_eq!(self.post("/api/setup", "", json!({"pin": "123456"})).0, 200);
+        let (status, _, set) = self.post("/api/login", "", json!({"pin": "123456"}));
         assert_eq!(status, 200);
         for part in ["HttpOnly", "SameSite=Strict", "Max-Age=31536000", "Path=/"] {
             assert!(set.contains(part), "{set}");
@@ -200,7 +200,7 @@ fn lockout() {
     for _ in 0..5 {
         assert_eq!(s.post("/api/login", "", json!({"pin": "9999"})).0, 401);
     }
-    let (status, body, set) = s.post("/api/login", "", json!({"pin": "1234"}));
+    let (status, body, set) = s.post("/api/login", "", json!({"pin": "123456"}));
     assert_eq!((status, set.as_str()), (429, ""));
     assert!(body["error"].is_string());
 }
@@ -208,14 +208,14 @@ fn lockout() {
 #[test]
 fn setup_only_once() {
     let s = server();
-    for bad in ["123", "123456789", "12a4", "１２３４"] {
+    for bad in ["123", "1234", "12345", "123456789", "12a456", "１２３４５６"] {
         assert_eq!(
             s.post("/api/setup", "", json!({"pin": bad})).0,
             400,
             "{bad}"
         );
     }
-    assert_eq!(s.post("/api/login", "", json!({"pin": "1234"})).0, 409);
+    assert_eq!(s.post("/api/login", "", json!({"pin": "123456"})).0, 409);
     s.sign_in();
     assert_eq!(s.post("/api/setup", "", json!({"pin": "5678"})).0, 409);
     assert_eq!(s.post("/api/login", "", json!({"pin": "5678"})).0, 401);

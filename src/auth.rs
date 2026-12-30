@@ -15,7 +15,9 @@ const SESSIONS: &str = "sessions";
 const SESSIONS_KEPT: usize = 200;
 const TRIES: u8 = 5;
 const LOCKED_FOR: Duration = Duration::from_secs(60);
-const ADDRESSES_KEPT: usize = 1024;
+/// Over all addresses together, so a stranger with many of them does not get many guesses.
+const TOTAL_TRIES: usize = 30;
+const TOTAL_FOR: Duration = Duration::from_secs(600);
 
 #[derive(Debug)]
 pub enum Refused {
@@ -25,6 +27,7 @@ pub enum Refused {
     NoPin,
     Wrong,
     Locked,
+    TooMany,
     Failed(Error),
 }
 
@@ -46,10 +49,18 @@ fn same(a: &str, b: &str) -> bool {
 
 pub struct Auth {
     lib: Arc<Library>,
-    /// Wrong tries and the last one's time, per address. Also keeps changes to the settings apart.
-    // shortcut: a device with many addresses gets five tries for each; add a total limit if the
-    // Wi-Fi is ever open to strangers
-    wrong: Mutex<HashMap<IpAddr, (u8, Instant)>>,
+    /// Also keeps changes to the settings apart.
+    wrong: Mutex<Wrongs>,
+    /// Sign-ins that could not be saved, as on a full disk: they last until a restart.
+    unsaved: Mutex<Vec<String>>,
+}
+
+#[derive(Default)]
+struct Wrongs {
+    /// Wrong tries and the last one's time, per address.
+    each: HashMap<IpAddr, (u8, Instant)>,
+    /// When the other computers' wrong tries were made.
+    all: Vec<Instant>,
 }
 
 impl Auth {
@@ -57,6 +68,7 @@ impl Auth {
         Auth {
             lib,
             wrong: Mutex::default(),
+            unsaved: Mutex::default(),
         }
     }
 
@@ -73,10 +85,10 @@ impl Auth {
         if !self.setup_needed()? {
             return Err(Refused::AlreadySet);
         }
-        if !(4..=8).contains(&pin.len()) || !pin.bytes().all(|b| b.is_ascii_digit()) {
+        if !(6..=8).contains(&pin.len()) || !pin.bytes().all(|b| b.is_ascii_digit()) {
             return Err(Refused::NotDigits);
         }
-        // shortcut: stored as typed, since hashing 4-8 digits adds no real protection here;
+        // shortcut: stored as typed, since hashing 6-8 digits adds no real protection here;
         // hash it if the database ever leaves this computer
         Ok(self.lib.set_setting(PIN, pin)?)
     }
@@ -91,32 +103,48 @@ impl Auth {
         let from = from.to_canonical();
         // held while comparing, so guesses sent together are still counted one by one
         let mut wrong = self.wrong.lock().unwrap_or_else(PoisonError::into_inner);
-        wrong.retain(|_, (_, last)| now.saturating_duration_since(*last) < LOCKED_FOR);
-        let tries = wrong.get(&from).map_or(0, |w| w.0);
+        let since = |then: Instant| now.saturating_duration_since(then);
+        wrong.each.retain(|_, (_, last)| since(*last) < LOCKED_FOR);
+        wrong.all.retain(|then| since(*then) < TOTAL_FOR);
+        let tries = wrong.each.get(&from).map_or(0, |w| w.0);
         if tries >= TRIES {
             return Err(Refused::Locked);
         }
+        // the church computer is never shut out by what others try
+        let here = is_this_computer(from);
+        if !here && wrong.all.len() >= TOTAL_TRIES {
+            return Err(Refused::TooMany);
+        }
         let right = self.lib.setting(PIN)?.ok_or(Refused::NoPin)?;
         if !same(pin, &right) {
-            if wrong.len() >= ADDRESSES_KEPT && !wrong.contains_key(&from) {
-                let oldest = wrong.iter().min_by_key(|(_, w)| w.1).map(|(ip, _)| *ip);
-                oldest.and_then(|ip| wrong.remove(&ip));
+            wrong.each.insert(from, (tries + 1, now));
+            if !here {
+                wrong.all.push(now);
             }
-            wrong.insert(from, (tries + 1, now));
             return Err(Refused::Wrong);
         }
-        wrong.remove(&from);
+        wrong.each.remove(&from);
         let token = format!("{:032x}", rand::random::<u128>());
         let saved = self.lib.setting(SESSIONS)?.unwrap_or_default();
         // shortcut: the newest 200 sign-ins stay; older phones type the PIN again
         let mut tokens: Vec<&str> = saved.split_whitespace().collect();
         tokens.push(&token);
         let first = tokens.len().saturating_sub(SESSIONS_KEPT);
-        self.lib.set_setting(SESSIONS, &tokens[first..].join(" "))?;
+        if let Err(e) = self.lib.set_setting(SESSIONS, &tokens[first..].join(" ")) {
+            eprintln!("could not save the sign-in: {e}");
+            let mut unsaved = self.unsaved.lock().unwrap_or_else(PoisonError::into_inner);
+            let extra = (unsaved.len() + 1).saturating_sub(SESSIONS_KEPT);
+            unsaved.drain(..extra);
+            unsaved.push(token.clone());
+        }
         Ok(token)
     }
 
     pub fn signed_in(&self, token: &str) -> Result<bool> {
+        let unsaved = self.unsaved.lock().unwrap_or_else(PoisonError::into_inner);
+        if unsaved.iter().any(|t| same(t, token)) {
+            return Ok(true);
+        }
         let saved = self.lib.setting(SESSIONS)?.unwrap_or_default();
         Ok(saved.split_whitespace().any(|t| same(t, token)))
     }
@@ -139,7 +167,7 @@ mod tests {
     #[test]
     fn lockout() {
         let (_dir, auth) = auth();
-        auth.setup(ip("127.0.0.1"), "1234").unwrap();
+        auth.setup(ip("127.0.0.1"), "123456").unwrap();
         let (phone, now) = (ip("192.168.1.7"), Instant::now());
         for _ in 0..5 {
             assert!(matches!(
@@ -149,11 +177,11 @@ mod tests {
         }
         let later = |s| now + Duration::from_secs(s);
         for (from, at) in [(phone, 0), (ip("::ffff:192.168.1.7"), 59)] {
-            let refused = auth.login(from, "1234", later(at));
+            let refused = auth.login(from, "123456", later(at));
             assert!(matches!(refused, Err(Refused::Locked)));
         }
-        auth.login(ip("192.168.1.8"), "1234", now).unwrap();
-        let token = auth.login(phone, "1234", later(61)).unwrap();
+        auth.login(ip("192.168.1.8"), "123456", now).unwrap();
+        let token = auth.login(phone, "123456", later(61)).unwrap();
         assert_eq!(token.len(), 32);
         assert!(auth.signed_in(&token).unwrap());
         assert!(!auth.signed_in("").unwrap());
@@ -163,17 +191,17 @@ mod tests {
     #[test]
     fn tables_stay_small() {
         let (_dir, auth) = auth();
-        auth.setup(ip("::1"), "1234").unwrap();
+        auth.setup(ip("::1"), "123456").unwrap();
         let now = Instant::now();
         for n in 0..1100u32 {
             let _ = auth.login(IpAddr::from(n.to_be_bytes()), "0000", now);
         }
-        assert_eq!(auth.wrong.lock().unwrap().len(), ADDRESSES_KEPT);
+        assert_eq!(auth.wrong.lock().unwrap().each.len(), TOTAL_TRIES);
         let many = vec!["x"; 300].join(" ");
         auth.lib.set_setting(SESSIONS, &many).unwrap();
-        let later = now + LOCKED_FOR;
-        let token = auth.login(ip("10.0.0.1"), "1234", later).unwrap();
-        assert!(auth.wrong.lock().unwrap().is_empty());
+        let later = now + TOTAL_FOR;
+        let token = auth.login(ip("10.0.0.1"), "123456", later).unwrap();
+        assert!(auth.wrong.lock().unwrap().each.is_empty());
         let saved = auth.lib.setting(SESSIONS).unwrap().unwrap();
         assert_eq!(saved.split(' ').count(), SESSIONS_KEPT);
         assert!(auth.signed_in(&token).unwrap());
@@ -183,8 +211,8 @@ mod tests {
     fn setup_only_once() {
         let (_dir, auth) = auth();
         assert!(auth.setup_needed().unwrap());
-        auth.setup(ip("127.0.0.1"), "1234").unwrap();
-        let again = auth.setup(ip("127.0.0.1"), "5678");
+        auth.setup(ip("127.0.0.1"), "123456").unwrap();
+        let again = auth.setup(ip("127.0.0.1"), "567890");
         assert!(matches!(again, Err(Refused::AlreadySet)));
     }
 
@@ -196,9 +224,65 @@ mod tests {
         let (_dir, auth) = auth();
         for away in ["192.168.1.7", "::ffff:192.168.1.7", "fe80::1", "0.0.0.0"] {
             assert!(!is_this_computer(ip(away)), "{away}");
-            let refused = auth.setup(ip(away), "1234");
+            let refused = auth.setup(ip(away), "123456");
             assert!(matches!(refused, Err(Refused::NotThisComputer)));
         }
         assert!(auth.setup_needed().unwrap());
+    }
+
+    #[test]
+    fn many_addresses_share_one_total() {
+        let (_dir, auth) = auth();
+        auth.setup(ip("127.0.0.1"), "123456").unwrap();
+        let now = Instant::now();
+        let signed_in = auth.login(ip("192.168.1.9"), "123456", now).unwrap();
+        for n in 0..30u32 {
+            let from = IpAddr::from((0x0a00_0000 + n / 2).to_be_bytes());
+            assert!(matches!(auth.login(from, "000000", now), Err(Refused::Wrong)), "{n}");
+        }
+        let later = |s| now + Duration::from_secs(s);
+        for (from, at) in [("10.9.9.9", 0), ("192.168.1.9", 599), ("fe80::1", 599)] {
+            let refused = auth.login(ip(from), "123456", later(at));
+            assert!(matches!(refused, Err(Refused::TooMany)), "{from}");
+        }
+        // the church computer itself, and phones signed in already
+        for here in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            auth.login(ip(here), "123456", now).unwrap();
+        }
+        assert!(auth.signed_in(&signed_in).unwrap());
+        auth.login(ip("10.9.9.9"), "123456", later(600)).unwrap();
+    }
+
+    #[test]
+    fn wrong_tries_on_this_computer_do_not_count_towards_the_total() {
+        let (_dir, auth) = auth();
+        auth.setup(ip("127.0.0.1"), "123456").unwrap();
+        let now = Instant::now();
+        for n in 0..40u8 {
+            let _ = auth.login(ip(&format!("127.0.0.{n}")), "000000", now);
+        }
+        auth.login(ip("10.0.0.1"), "123456", now).unwrap();
+    }
+
+    #[test]
+    fn a_new_pin_needs_six_digits_and_an_old_one_still_works() {
+        let (_dir, auth) = auth();
+        for short in ["1234", "12345", "123456789"] {
+            let refused = auth.setup(ip("127.0.0.1"), short);
+            assert!(matches!(refused, Err(Refused::NotDigits)), "{short}");
+        }
+        auth.lib.set_setting(PIN, "1234").unwrap();
+        auth.login(ip("10.0.0.1"), "1234", Instant::now()).unwrap();
+    }
+
+    #[test]
+    fn a_phone_still_signs_in_when_nothing_can_be_saved() {
+        let (_dir, auth) = auth();
+        auth.setup(ip("127.0.0.1"), "123456").unwrap();
+        // every write fails, as on a full disk
+        auth.lib.with(|db| Ok(db.execute_batch("PRAGMA query_only = 1")?)).unwrap();
+        let token = auth.login(ip("10.0.0.1"), "123456", Instant::now()).unwrap();
+        assert!(auth.signed_in(&token).unwrap());
+        assert!(!auth.signed_in("").unwrap());
     }
 }

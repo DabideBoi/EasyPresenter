@@ -87,6 +87,8 @@ function showGate(mode, sentence = '') {
   // a new PIN is typed in plain sight: a typo could not be undone from here
   $('pin').type = mode === 'setup' ? 'text' : 'password';
   $('enter').textContent = mode === 'setup' ? 'Set PIN' : 'Sign in';
+  // only a new PIN has to be this long: one set before may be shorter
+  document.querySelector('label[for="pin"]').textContent = mode === 'setup' ? 'PIN (6 to 8 digits)' : 'PIN';
   $('gate-error').textContent = sentence;
   if (mode === 'wait') again = setTimeout(start, 3000);
   else $('pin').focus();

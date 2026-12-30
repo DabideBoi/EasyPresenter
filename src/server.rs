@@ -240,12 +240,16 @@ impl From<Refused> for Fail {
                 "Set the PIN on the presenter computer itself.",
             ),
             Refused::AlreadySet => (StatusCode::CONFLICT, "A PIN is already set."),
-            Refused::NotDigits => (StatusCode::BAD_REQUEST, "The PIN must be 4 to 8 digits."),
+            Refused::NotDigits => (StatusCode::BAD_REQUEST, "The PIN must be 6 to 8 digits."),
             Refused::NoPin => (StatusCode::CONFLICT, "No PIN has been set yet."),
             Refused::Wrong => (StatusCode::UNAUTHORIZED, "That PIN is not right."),
             Refused::Locked => (
                 StatusCode::TOO_MANY_REQUESTS,
                 "Too many wrong PINs. Wait a minute and try again.",
+            ),
+            Refused::TooMany => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many wrong PINs. Wait ten minutes, or sign in on the church computer.",
             ),
             Refused::Failed(e) => return broken(e),
         };
