@@ -747,12 +747,13 @@ fn run_import(shared: &Arc<Shared>) -> String {
         std::thread::sleep(Duration::from_millis(100));
     }
     progress(shared).message = "Importing hymns".into();
-    // the module has no way to stop it, but it gives up after five failed pages
-    let fetch = |url: &str| {
-        if stopped() {
-            return Err("the import was stopped".into());
+    // sleeps in short steps, so Stop does not wait for the pause to end
+    let wait = || {
+        let end = Instant::now() + app.pause;
+        while !stopped() && Instant::now() < end {
+            std::thread::sleep(app.pause.min(Duration::from_millis(100)));
         }
-        (app.fetch)(url)
+        !stopped()
     };
     let incomplete = || -> usize {
         let count = app.lib.with(|db| {
@@ -763,7 +764,7 @@ fn run_import(shared: &Arc<Shared>) -> String {
     };
     // these are tried again, and filling one in adds no hymn
     let refills = incomplete();
-    let done = hymns::import(app.lib.connection(), &fetch, app.pause, &|tried, total| {
+    let done = hymns::import(app.lib.connection(), &*app.fetch, &wait, &|tried, total| {
         if !stopped() {
             let mut now = progress(shared);
             (now.tried, now.total) = (tried, total);

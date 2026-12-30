@@ -34,5 +34,6 @@ mkdir -p "$REPO_ROOT/dist"
 
 "${DOCKER_RUN[@]}" cargo build --release --target x86_64-pc-windows-gnu
 
-cp "$CACHE/target/release/easypresenter" "$REPO_ROOT/dist/easypresenter"
-cp "$CACHE/target/x86_64-pc-windows-gnu/release/easypresenter.exe" "$REPO_ROOT/dist/easypresenter.exe"
+# --remove-destination: else cp fails with "Text file busy" while a copy is running
+cp --remove-destination "$CACHE/target/release/easypresenter" "$REPO_ROOT/dist/easypresenter"
+cp --remove-destination "$CACHE/target/x86_64-pc-windows-gnu/release/easypresenter.exe" "$REPO_ROOT/dist/easypresenter.exe"

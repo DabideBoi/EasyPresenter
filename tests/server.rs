@@ -597,6 +597,22 @@ fn import_runs_once_at_a_time_stops_and_continues() {
 }
 
 #[test]
+fn stop_does_not_wait_for_the_pause_between_downloads() {
+    let s = server_with(Duration::from_secs(5));
+    let cookie = s.sign_in();
+    let status = || json_of(&s, "/api/import", &cookie);
+    assert_eq!(s.post("/api/import", &cookie, json!({"run": true})).0, 200);
+    until(|| status()["message"] == "Importing hymns");
+    let pressed = std::time::Instant::now();
+    assert_eq!(s.post("/api/import", &cookie, json!({"run": false})).0, 200);
+    until(|| status()["running"] == false);
+    assert!(pressed.elapsed() < Duration::from_secs(2), "{:?}", pressed.elapsed());
+    assert!(status()["message"].as_str().unwrap().contains("Stopped"));
+    assert_eq!(s.post("/api/import", &cookie, json!({"run": true})).0, 200);
+    s.post("/api/import", &cookie, json!({"run": false}));
+}
+
+#[test]
 fn an_import_backs_up_first_and_leaves_edits_alone() {
     let s = server();
     let cookie = s.sign_in();

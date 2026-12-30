@@ -362,7 +362,7 @@ $('delete').onclick = async () => {
 
 // ── Hymn import ──
 
-const IMPORT_WARNING = 'Importing the hymns takes well over 15 minutes and needs internet. '
+const IMPORT_WARNING = 'Importing the hymns takes an hour or more and needs internet. '
   + 'You can keep using the program or close this page, and you can stop and continue later. '
   + 'Hymns you have deleted come back. Start now?';
 let importTimer;
