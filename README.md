@@ -9,6 +9,7 @@ It can:
 - be controlled from a phone
 - let others follow along on their phones
 - show hymns, and play their accompaniment on the church computer
+- show Canva designs and YouTube videos (these two need internet)
 - show musicians the whole song with its chords
 
 ## Before you start
@@ -60,6 +61,14 @@ The address can change if the router gives the computer a new one. Reserving the
 - **Musicians:** they open the Follow along address with `musicians` added at the end.
 
 Nobody has yet judged how loud the music sounds on church speakers. Try it before a service.
+
+## Canva and YouTube
+
+These two need internet. Under **Add media** on the control page, press **Canva** or **YouTube**, paste the link, give it a name if you like, and press **Show**. The projector changes only when the page is ready, which takes a few seconds; if it cannot be loaded, the projector keeps what it was showing and the page says why.
+
+- **Canva:** **NEXT** and **BACK** move the slides. For a private design press **Sign in to Canva** first, before the service, because the sign-in page appears on the church screens. Then type your login on the church computer. Phones following along see the slide.
+- **YouTube:** nothing plays until you press **Play**. **Pause** and **Go to** (for example `1:30`) work too. Adverts may appear. When the video ends, the projector turns black. Phones following along are told to watch the main screen.
+- **Show again:** if the projector window was closed, or the program was restarted, press it to put the item back.
 
 ## To stop
 

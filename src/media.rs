@@ -400,12 +400,16 @@ async fn within<T>(limit: Duration, work: impl Future<Output = Result<T>>) -> Re
 }
 
 /// Forgets the browser's address when dropped, unless disarmed.
-struct Retry<'a>(Option<&'a Browser>);
+struct Retry<'a>(Option<(&'a Browser, String)>);
 
 impl Drop for Retry<'_> {
     fn drop(&mut self) {
-        if let Some(browser) = self.0 {
-            browser.state().address.clear();
+        if let Some((browser, address)) = &self.0 {
+            let mut state = browser.state();
+            // another command may have met a newer browser, or loaded something, meanwhile
+            if state.address == *address && state.media.is_none() {
+                state.address.clear();
+            }
         }
     }
 }
@@ -445,13 +449,13 @@ impl Browser {
             let mut state = self.state();
             let new = state.address != address;
             if new {
-                *state = State { address, ..State::default() };
+                *state = State { address: address.clone(), ..State::default() };
             }
             new
         };
         if new {
             // failed or cut off by the time limit: the next command must try again
-            let mut retry = Retry(Some(self));
+            let mut retry = Retry(Some((self, address)));
             conn.close_leftovers().await?;
             retry.0 = None;
         }

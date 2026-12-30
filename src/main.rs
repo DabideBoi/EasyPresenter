@@ -7,6 +7,7 @@ use easypresenter::library::Library;
 use easypresenter::live::Hub;
 use easypresenter::platform::{self, ProjectorHandle};
 use easypresenter::server::{App, router};
+use easypresenter::stage::{Kiosk, Player};
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 use std::path::PathBuf;
@@ -116,6 +117,12 @@ fn run() -> Result<()> {
     let here = format!("http://127.0.0.1:{port}");
     let projector =
         projector.then(|| ProjectorHandle::new(format!("{here}/projector"), data.clone()));
+    // the browser is found once; NO_BROWSER below already asks for a restart
+    let player = projector.clone().zip(platform::find_browser()).map(|(window, browser)| {
+        let profile = platform::profile_dir(&browser, &data);
+        let open = move || window.is_open();
+        Arc::new(Kiosk::new(profile, here.clone(), open)) as Arc<dyn Player>
+    });
     let app = App {
         lib: lib.clone(),
         hub,
@@ -125,6 +132,8 @@ fn run() -> Result<()> {
         fetch: Arc::new(fetch),
         // HymnSite is asked for one file at a time, this far apart
         pause: Duration::from_secs(3),
+        player,
+        settle: Duration::from_secs(5),
     };
     let pin_needed = Auth::new(lib.clone()).setup_needed().map_err(unusable)?;
     // outside the runtime: the sleep blocker makes blocking calls of its own

@@ -131,6 +131,20 @@ p { margin: 0; }
 /* the last known state only: faded, dashed and without the red */
 .control.offline #blank, .control.offline #blank.on { background: var(--button); border-style: dashed; opacity: 0.45; }
 
+/* Canva and YouTube */
+.control #add-media { margin-top: 12px; }
+.control #add-media .row > * { flex: 1; }
+.control #add-media input { display: block; width: 100%; margin-top: 8px; }
+.control #add-media form .row { margin-top: 8px; }
+.control #add-media [aria-expanded="true"] { border-color: #ffd54a; }
+.control #media-state { font-weight: 700; margin-top: 8px; }
+.control #media-state:empty, .control #media-error:empty { display: none; }
+.control #again, .control #video { display: block; width: 100%; max-width: 720px; margin: 6px auto 0; }
+.control footer #video button { min-height: 48px; font-size: 16px; }
+.control #video .row > * { flex: 1; min-width: 0; }
+.control footer #again { min-height: 48px; }
+.follow .slide { display: block; width: 100%; height: auto; }
+
 @media (min-width: 800px) {
   /* each column scrolls by itself, so "On screen" stays in sight beside a long result list */
   .control main { display: flex; overflow: hidden; padding: 0 12px; }
