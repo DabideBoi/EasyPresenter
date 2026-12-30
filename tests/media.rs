@@ -5,7 +5,7 @@ use easypresenter::library::Library;
 use easypresenter::live::Hub;
 use easypresenter::media::{Media, Slide, Video};
 use easypresenter::server::{App, router};
-use easypresenter::stage::{Player, Work};
+use easypresenter::stage::{Player, Stage, Work};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -1019,4 +1019,39 @@ fn next_on_canva_leaves_a_load_alone() {
     s.fake.release("load");
     until("video up", || s.media()["up"] == true);
     assert_eq!(s.fake.front(), "youtube");
+}
+
+#[test]
+fn a_load_that_ends_before_the_browser_hears_the_stop_does_not_come_back() {
+    let s = server();
+    s.put_up(DESIGN);
+    s.fake.set(|k| (k.deaf_load, k.calls) = (true, Vec::new()));
+    s.loading_video();
+    s.fake.hold("page");
+    s.fake.hold("show_projector");
+    std::thread::scope(|scope| {
+        let press = scope.spawn(|| s.post("/api/show", esv_16()).0);
+        until("stopping", || s.fake.set(|k| k.waiting.contains(&"show_projector")));
+        s.fake.release("load");
+        until("loaded", || s.fake.calls().contains(&"loaded".into()));
+        std::thread::sleep(Duration::from_millis(100));
+        s.fake.release("show_projector");
+        assert_eq!(press.join().unwrap(), 200);
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!s.fake.calls().contains(&"show_media".into()), "{:?}", s.fake.calls());
+    assert_eq!(s.fake.front(), "projector");
+    s.fake.release("page");
+}
+
+#[test]
+fn a_late_stop_leaves_a_newer_load_alone() {
+    let s = server();
+    s.loading_video();
+    let stage = Stage::new(s.hub.clone(), Some(s.fake.clone()), Duration::ZERO);
+    s._runtime.block_on(stage.stopped());
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!s.fake.calls().contains(&"load stopped".into()));
+    s.fake.release("load");
+    until("on screen", || s.media()["up"] == true);
 }

@@ -218,7 +218,7 @@ impl Stage {
         let loaded = player.load(&media).await;
         if loaded.is_ok() {
             // the older item's page is gone, so a stop from now on must not bring the tab back
-            self.hub.stage(|_, staged| staged.had = false);
+            self.hub.stage(|_, staged| (staged.had, staged.tab) = (false, false));
         }
         if loaded.is_ok() && matches!(media, Media::YouTube { .. }) {
             sleep(self.settle).await;
@@ -338,6 +338,10 @@ impl Stage {
 
     /// After a press for text stopped a load: tells the browser, and puts the older item back.
     pub async fn stopped(self: &Arc<Self>) {
+        // a load asked for since the press must not be stopped with the older one
+        if self.hub.peek(|_, staged| staged.loading.is_some()) {
+            return;
+        }
         let Some(player) = self.player.clone() else { return };
         // ends the load; not behind the turn, so the button takes the next tap
         let _ = player.show_projector().await;

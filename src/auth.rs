@@ -76,6 +76,14 @@ impl Auth {
         Ok(self.lib.setting(PIN)?.is_none())
     }
 
+    /// Forgets the PIN and every signed-in phone, so the next start asks for a PIN again.
+    pub fn forget(&self) -> Result<()> {
+        self.lib.with(|db| {
+            db.execute("DELETE FROM setting WHERE key IN (?1, ?2)", [PIN, SESSIONS])?;
+            Ok(())
+        })
+    }
+
     /// Sets the first PIN.
     pub fn setup(&self, from: IpAddr, pin: &str) -> std::result::Result<(), Refused> {
         if !is_this_computer(from) {
