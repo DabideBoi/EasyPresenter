@@ -38,6 +38,7 @@ The church currently juggles several applications during a service. EasyPresente
 - Written in Rust.
 - First target is Linux (Debian 13, Hyprland, Chromium 143). The church computer's system is not confirmed. Nothing in the server may depend on Hyprland; only window placement may.
 - **Copyrighted translations** (AMP, ESV, NASB, LSB, MBBTAG): Bible Gateway's terms forbid downloading or archiving, and allow quoting up to 250 verses, never a complete book. The app enforces this limit (see Bible).
+- Phones must be able to reach the church computer over the local network. Guest Wi-Fi often blocks this. Test it on the church's Wi-Fi at the start of stage 2; the fallback is a dedicated router, which needs no internet. **(call)**
 - Bible Gateway's crawl rules ask for 15 seconds between automated requests.
 
 ## Approaches considered
@@ -140,6 +141,7 @@ Topics are English only, so Tagalog phrases rely on the full-text signal. Tagalo
 
 - **Source:** the Baptist Hymnal section of HymnSite: 333 hymns with plain-text lyrics, plus title, author, composer, tune and meter from each hymn page. HymnSite says its text and MIDI files were prepared from public-domain sources and may be downloaded.
 - 172 hymns have a PDF score. MIDI is linked from the hymn page; not every hymn has it (2 of 4 sampled pages did).
+- Hymn numbers come from HymnSite's Baptist Hymnal section and can be edited per hymn, in case the church's book numbers them differently. Added songs can have a number too. **(call)**
 - One-time import, one request every 3 seconds, resumable: a restart skips what is already stored.
 - Lyrics parse into numbered stanzas and a refrain. A `(Refrain)` marker expands to the refrain on screen.
 - **Other songs:** paste or edit on the control page, including Tagalog hymns, for which no free collection was found. Chords use ChordPro brackets, such as `[G]Amazing [C]grace`.
@@ -173,7 +175,7 @@ If Chromium closes, the program restarts it and restores the live item.
 Automated:
 
 - Reference parsing, including abbreviations, ranges and Tagalog book names.
-- Search: the 22 tested phrases as a regression list, with "God loves the world" required to be first and at least 20 in the top 10.
+- Search: the 22 tested phrases (listed at the end) as a regression list, with "God loves the world" required to be first and at least 20 in the top 10.
 - Verse counts after import; the 250-verse limit, removal order and complete-book rule.
 - Bible Gateway and HymnSite parsers against small saved samples, using public-domain text where possible.
 - Commands without a PIN are refused; read-only pages cannot change state.
@@ -195,3 +197,32 @@ Each stage is usable on its own.
 ## Left to the builder
 
 Crate choices beyond those named, table layout, module boundaries, page styling, search weights (as long as the search test passes), and which sound bank ships with the program (check its licence).
+
+## Search test phrases
+
+Any listed verse counts as correct.
+
+| Phrase | Expected |
+|---|---|
+| God loves the world | John 3:16 |
+| the lord is my shepherd | Psalm 23:1 |
+| faith without works | James 2:26 or 2:17 |
+| love is patient | 1 Corinthians 13:4 |
+| fruit of the spirit | Galatians 5:22 |
+| do not worry | Matthew 6:25 or Philippians 4:6 |
+| armor of god | Ephesians 6:11 |
+| all have sinned | Romans 3:23 |
+| in the beginning | Genesis 1:1 |
+| i can do all things | Philippians 4:13 |
+| born again | John 3:3 |
+| wages of sin | Romans 6:23 |
+| saved by grace | Ephesians 2:8 |
+| plans to prosper you | Jeremiah 29:11 |
+| be still and know | Psalm 46:10 |
+| the great commission | Matthew 28:19 |
+| trust in the lord with all your heart | Proverbs 3:5 |
+| jesus wept | John 11:35 |
+| wings like eagles | Isaiah 40:31 |
+| golden rule | Matthew 7:12 |
+| confess our sins | 1 John 1:9 |
+| husbands love your wives | Ephesians 5:25 |
