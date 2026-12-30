@@ -28,6 +28,12 @@
             <input id="q" type="search" aria-label="Search for a verse, words or a hymn" placeholder="John 3:16, words or hymn number" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="search">
             <button type="button" id="clear" aria-label="Clear search">✕</button>
           </div>
+          <div class="row" id="filters" role="group" aria-label="Show results from">
+            <button type="button" data-in="">All</button>
+            <button type="button" data-in="bible">Bible</button>
+            <button type="button" data-in="dictionary">Dictionary</button>
+            <button type="button" data-in="hymn">Hymns</button>
+          </div>
           <div class="row">
             <label>Bible <select id="translation"></select></label>
             <label>Also show <select id="second"></select></label>

@@ -635,15 +635,25 @@ mod tests {
         let love = || lib.with(|db| words::words(db, 43, 3, 16)).unwrap().len();
 
         let first = run("TAGNT%20Mat-Jhn");
-        assert_eq!((first.running, first.complete, first.done, first.total), (false, false, 8, 9));
-        assert!(first.message.contains("not downloaded yet"), "{}", first.message);
+        assert_eq!(
+            (first.running, first.complete, first.done, first.total),
+            (false, false, 8, 9)
+        );
+        assert!(
+            first.message.contains("not downloaded yet"),
+            "{}",
+            first.message
+        );
         assert_eq!(asked.borrow().len(), 9);
         // definitions first, so no word is offered without its meaning
         assert!(asked.borrow()[0].contains("strongs-hebrew"));
         assert_eq!(love(), 0);
 
         let second = run("nothing is broken");
-        assert_eq!((second.complete, second.done, second.message.as_str()), (true, 9, ""));
+        assert_eq!(
+            (second.complete, second.done, second.message.as_str()),
+            (true, 9, "")
+        );
         assert_eq!(*asked.borrow(), [words::FILES[0]]);
         assert!(love() > 0);
 
@@ -658,10 +668,24 @@ mod tests {
     fn a_bad_word_file_is_reported_and_tried_again() {
         let (_dir, lib) = library();
         let progress = Mutex::new(WordsImport::default());
-        ensure_words(&lib, &words::FILES[..1], &|_| Ok(b"<html>".to_vec()), &progress);
+        ensure_words(
+            &lib,
+            &words::FILES[..1],
+            &|_| Ok(b"<html>".to_vec()),
+            &progress,
+        );
         let now = progress.lock().unwrap().clone();
-        assert!(!now.complete && now.message.contains("could not be loaded"), "{}", now.message);
-        ensure_words(&lib, &words::FILES[..1], &|url| Ok(word_file(url)), &progress);
+        assert!(
+            !now.complete && now.message.contains("could not be loaded"),
+            "{}",
+            now.message
+        );
+        ensure_words(
+            &lib,
+            &words::FILES[..1],
+            &|url| Ok(word_file(url)),
+            &progress,
+        );
         assert!(progress.lock().unwrap().complete);
     }
 }

@@ -158,3 +158,10 @@ p { margin: 0; }
 .about main { max-width: 40em; margin: 0 auto; padding: 16px; }
 .about h2 { font-size: 1.1em; margin-bottom: 0.3em; }
 .about a { color: #ffd54a; }
+
+/* search filter */
+.control #filters { margin-top: 8px; }
+.control #filters button { flex: 1 1 auto; min-width: 0; padding: 6px 2px; font-size: 16px; }
+.control #filters button + button { margin-left: 6px; }
+.control #filters button[aria-pressed="true"] { border-color: #ffd54a; background: #ffd54a; color: #000; }
+.control .result .original { display: inline-block; margin-right: 8px; font-size: 1.3em; }

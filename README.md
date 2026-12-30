@@ -66,6 +66,8 @@ Nobody has yet judged how loud the music sounds on church speakers. Try it befor
 
 After the first start the program downloads the Greek and Hebrew words (about 110 MB) by itself, while you use it. The control page shows how far it is. If it does not finish, it tries again at the next start.
 
+The buttons under the search box choose what is searched: **All**, **Bible**, **Dictionary** or **Hymns**. In **Dictionary** type an English word (love), the Greek or Hebrew word in English letters (agape) or a Strong's number (G26).
+
 Tap a verse, then **Greek words** or **Hebrew words**. Tap a word to read its meaning, and **Show on projector** to put it on screen. **NEXT** and **BACK** move through a long meaning. Who made the words and dictionaries is listed under **Settings**, **About and credits**.
 
 ## To stop

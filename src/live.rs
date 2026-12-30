@@ -340,6 +340,14 @@ fn definition_pages(meaning: &str) -> Vec<Vec<String>> {
             page.push(line);
         }
     }
+    // a last screen with only an editor's initials is not worth a press of Next
+    if pages.len() > 1
+        && used <= LINE_CHARS
+        && let Some(last) = pages.pop()
+        && let Some(before) = pages.last_mut()
+    {
+        before.extend(last);
+    }
     pages
 }
 
@@ -1042,7 +1050,10 @@ mod tests {
                 [&meaning],
             )?;
             // only Greek meanings live in `definitions`; an empty one takes Strong's
-            db.execute("INSERT INTO definitions VALUES ('G0025', 'ἀγαπάω', 'agapaō', 'to love', 'short')", [])?;
+            db.execute(
+                "INSERT INTO definitions VALUES ('G0025', 'ἀγαπάω', 'agapaō', 'to love', 'short')",
+                [],
+            )?;
             Ok(())
         })
         .unwrap();
@@ -1061,7 +1072,14 @@ mod tests {
         assert_eq!(screen.note, format!("part 1 of {}", screen.pages));
         let mut all = screen.lines.clone();
         for _ in 1..screen.pages {
-            assert!(screen.lines.iter().map(|l| l.chars().count()).sum::<usize>() <= DEFINITION_CHARS);
+            assert!(
+                screen
+                    .lines
+                    .iter()
+                    .map(|l| l.chars().count())
+                    .sum::<usize>()
+                    <= DEFINITION_CHARS + LINE_CHARS
+            );
             screen = hub.apply(Command::Next).unwrap();
             all.extend(screen.lines.clone());
         }

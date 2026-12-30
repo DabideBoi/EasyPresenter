@@ -161,12 +161,30 @@ function searchSoon(delay) {
   timer = setTimeout(() => runSearch(q, mine), delay);
 }
 
+// which kind of result is wanted; empty is all of them
+let filter = load('filter') || '';
+if (['bible', 'dictionary', 'hymn'].indexOf(filter) === -1) filter = '';
+
+function drawFilter() {
+  for (const button of $('filters').children) button.setAttribute('aria-pressed', String(button.dataset.in === filter));
+}
+for (const button of $('filters').children) {
+  button.onclick = () => {
+    filter = button.dataset.in;
+    save('filter', filter);
+    drawFilter();
+    closePreview();
+    searchSoon(0);
+  };
+}
+drawFilter();
+
 async function runSearch(q, mine) {
   let found = [];
   let note;
   try {
-    found = await call('GET', `/api/search?q=${encodeURIComponent(q)}`);
-    note = found.length ? '' : 'No verses or hymns found';
+    found = await call('GET', `/api/search?q=${encodeURIComponent(q)}${filter ? `&in=${filter}` : ''}`);
+    note = found.length ? '' : 'Nothing found';
   } catch (error) {
     note = error.message;
   }
@@ -177,16 +195,19 @@ async function runSearch(q, mine) {
 }
 
 function resultButton(found) {
-  const { hymn, passage, title, preview } = found;
+  const { hymn, passage, definition, lemma, title, preview } = found;
   const button = make('button', '', 'result');
   button.type = 'button';
   if (hymn) button.append(make('em', 'HYMN', 'mark'));
+  if (definition) {
+    button.append(make('em', 'WORD', 'mark'), original('span', 'original', lemma, definition[0] === 'H'), ' ');
+  }
   button.append(make('b', title), ' ', make('span', preview));
   button.onclick = () => {
     for (const other of $('results').children) other.classList.remove('picked');
     button.classList.add('picked');
     $('q').blur();
-    openPreview(hymn ? { hymn } : { passage });
+    openPreview((hymn && { hymn }) || (definition && { definition }) || { passage });
     $('preview').scrollIntoView(true);
   };
   return button;
@@ -255,6 +276,14 @@ async function openPreview(wanted) {
   $('preview-note').textContent = 'Loading…';
   setChildren($('preview-screen'));
   resetWords(wanted.passage);
+  $('show').hidden = Boolean(wanted.definition);
+  if (wanted.definition) {
+    // the definition view has its own Show
+    $('preview-note').textContent = '';
+    $('words').hidden = false;
+    openDefinition(wanted.definition);
+    return;
+  }
   try {
     const { passage, hymn } = wanted;
     let query = `hymn=${hymn}`;
@@ -574,14 +603,19 @@ function drawWords({ note, verses }, hebrew) {
 
 async function openDefinition(strongs, list) {
   const mine = ++wordsAsked;
-  const back = make('button', '◀\uFE0E All words');
-  back.type = 'button';
-  back.onclick = () => {
-    wordsAsked++;
-    setChildren($('words'), list);
-  };
-  setChildren($('words'), back, make('p', 'Loading…'));
-  $('words').scrollIntoView(true);
+  // a definition found by searching has no list of words to go back to
+  const back = [];
+  if (list) {
+    const button = make('button', '◀\uFE0E All words');
+    button.type = 'button';
+    button.onclick = () => {
+      wordsAsked++;
+      setChildren($('words'), list);
+    };
+    back.push(button);
+  }
+  setChildren($('words'), ...back, make('p', 'Loading…'));
+  if (list) $('words').scrollIntoView(true);
   try {
     const found = await call('GET', `/api/definition?strongs=${encodeURIComponent(strongs)}`);
     if (mine !== wordsAsked) return;
@@ -591,15 +625,17 @@ async function openDefinition(strongs, list) {
     const sent = make('p', '');
     show.onclick = async () => {
       sent.textContent = '';
-      if (await command(show, '/api/show', { definition: found.strongs })) sent.textContent = 'Sent to the projector';
+      if (!await command(show, '/api/show', { definition: found.strongs })) return;
+      sent.textContent = 'Sent to the projector';
+      if (!list) $('preview-title').textContent = sent.textContent;
     };
-    setChildren($('words'), back,
+    setChildren($('words'), ...back,
       original('p', 'lemma', found.lemma, found.strongs[0] === 'H'),
       make('p', `${found.translit} · ${found.gloss} · ${found.strongs}`, 'sounds'),
       show, sent,
       ...found.meaning.split('\n').map((line) => make('p', line, 'meaning')));
   } catch (error) {
-    if (mine === wordsAsked) setChildren($('words'), back, make('p', error.message));
+    if (mine === wordsAsked) setChildren($('words'), ...back, make('p', error.message));
   }
 }
 

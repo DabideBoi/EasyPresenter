@@ -820,3 +820,57 @@ fn greek_words_are_listed_defined_and_shown() {
     assert_eq!(s.post("/api/show", &cookie, json!({"definition": "nope"})).0, 400);
     assert_eq!(json_of(&s, "/api/words/status", &cookie)["complete"], true);
 }
+
+#[test]
+fn the_search_is_filtered() {
+    let s = server();
+    let cookie = s.sign_in();
+    save_hymn(&s, &cookie, 16, "Love divine", "1. all loves excelling");
+    let find = |q: &str, within: &str| -> Vec<Value> {
+        let path = format!("/api/search?q={q}{within}");
+        serde_json::from_value(json_of(&s, &path, &cookie)).unwrap()
+    };
+    let titles = |found: Vec<Value>| -> Vec<String> {
+        found.iter().map(|f| f["title"].as_str().unwrap().into()).collect()
+    };
+
+    // nothing downloaded: Dictionary says so, the others work as before
+    let (status, body) = s.get("/api/search?q=love&in=dictionary", &cookie);
+    assert!(status == 400 && body.contains("not downloaded yet"), "{body}");
+    assert_eq!(titles(find("love", "")), ["John 3:16", "Hymn 16 · Love divine"]);
+
+    s.lib
+        .with(|db| {
+            for n in 1..=5 {
+                db.execute(
+                    "INSERT INTO definitions VALUES (?1, 'ἀγάπη', 'agapē', 'love', '')",
+                    [format!("G000{n}")],
+                )?;
+            }
+            db.execute("INSERT INTO definitions VALUES ('H0016', 'אָב', 'av', 'father', '')", [])?;
+            Ok(())
+        })
+        .unwrap();
+    s.words.lock().unwrap().complete = true;
+
+    assert_eq!(titles(find("love", "&in=bible")), ["John 3:16"]);
+    assert_eq!(titles(find("love", "&in=hymn")), ["Hymn 16 · Love divine"]);
+    let words = find("love", "&in=dictionary");
+    assert_eq!(words.len(), 5);
+    assert_eq!(
+        words[0],
+        json!({"definition": "G0001", "lemma": "ἀγάπη", "title": "agapē · G0001", "preview": "love"})
+    );
+    // All: the old order, then at most three words
+    let all = titles(find("love", ""));
+    assert_eq!(all[..3], ["John 3:16", "Hymn 16 · Love divine", "agapē · G0001"]);
+    assert_eq!(all.len(), 5);
+    // a number is the hymn in Hymns, the Strong's number in Dictionary
+    assert_eq!(titles(find("16", "&in=hymn")), ["Hymn 16 · Love divine"]);
+    assert_eq!(titles(find("16", "&in=dictionary")), ["av · H0016"]);
+    assert_eq!(titles(find("16", "")), ["Hymn 16 · Love divine", "av · H0016"]);
+    // a reference is not looked up in the dictionary
+    assert_eq!(titles(find("John%203:16", "")), ["John 3:16", "John 3:17"]);
+    assert_eq!(find("zzz", "&in=dictionary"), Vec::<Value>::new());
+    assert_eq!(s.get("/api/search?q=love&in=films", &cookie).0, 400);
+}

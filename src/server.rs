@@ -36,6 +36,8 @@ const COOKIE: &str = "ep";
 const FOUND: usize = 20;
 /// Hymns listed among the verses for words.
 const FOUND_HYMNS: usize = 5;
+/// Dictionary entries at the end of an unfiltered search.
+const FOUND_WORDS: usize = 3;
 const LYRICS_CHARS: usize = 20_000;
 const NAME_CHARS: usize = 200;
 /// The projector reports every 3 s while it plays.
@@ -401,14 +403,30 @@ fn item(lib: &Library, passage: Passage, translations: Vec<String>) -> Answer<It
 #[derive(Deserialize)]
 struct Find {
     q: String,
+    /// Without it, everything.
+    #[serde(rename = "in")]
+    within: Option<Within>,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Within {
+    Bible,
+    Dictionary,
+    Hymn,
+}
+
+#[derive(Serialize, Default)]
 struct Found {
     #[serde(skip_serializing_if = "Option::is_none")]
     passage: Option<Passage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     hymn: Option<i64>,
+    /// A Strong's number, and the word it stands for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    definition: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lemma: Option<String>,
     title: String,
     preview: String,
 }
@@ -421,6 +439,7 @@ fn found_hymn(hymn: Hymn) -> Found {
         hymn: Some(hymn.id),
         title: hymn_title(&hymn),
         preview: first.map(|l| l.text.clone()).unwrap_or_default(),
+        ..Found::default()
     }
 }
 
@@ -448,6 +467,7 @@ fn find_verses(lib: &Library, q: &str) -> Answer<Vec<Found>> {
                 hymn: None,
                 title: passage.display(translation == "ADB1905"),
                 preview: verse.text,
+                ..Found::default()
             });
         }
         if found.len() == FOUND {
@@ -457,22 +477,52 @@ fn find_verses(lib: &Library, q: &str) -> Answer<Vec<Found>> {
     Ok(found)
 }
 
+fn find_words(lib: &Library, q: &str, limit: usize) -> Answer<Vec<Found>> {
+    let found = lib.with(|db| words::search(db, q, limit))?;
+    let found = found.into_iter().map(|d| Found {
+        title: format!("{} · {}", d.translit, d.strongs),
+        preview: d.gloss,
+        lemma: Some(d.lemma),
+        definition: Some(d.strongs),
+        ..Found::default()
+    });
+    Ok(found.collect())
+}
+
 async fn find(State(shared): S, query: Result<Query<Find>, QueryRejection>) -> Answer<Response> {
-    let Query(Find { q }) = query?;
+    let Query(Find { q, within }) = query?;
     let found = blocking(shared, move |s| {
         let lib = &s.app.lib;
-        // a bare number is a hymn number
-        let number = q.trim().parse::<u32>().is_ok();
-        let limit = if number { FOUND } else { FOUND_HYMNS };
-        let songs = lib.with(|db| hymns::find(db, &q, limit))?;
-        let songs = songs.into_iter().map(found_hymn);
-        if number {
-            return Ok(songs.collect());
+        let hymns = |limit| -> Answer<Vec<Found>> {
+            let songs = lib.with(|db| hymns::find(db, &q, limit))?;
+            Ok(songs.into_iter().map(found_hymn).collect())
+        };
+        match within {
+            Some(Within::Bible) => return find_verses(lib, &q),
+            Some(Within::Hymn) => return hymns(FOUND),
+            Some(Within::Dictionary) => {
+                let found = find_words(lib, &q, FOUND)?;
+                return match words_note(s) {
+                    note if found.is_empty() && !note.is_empty() => Err(bad(note)),
+                    _ => Ok(found),
+                };
+            }
+            None => {}
         }
-        let mut found = find_verses(lib, &q)?;
-        // the best verse stays first, and the hymns stay in sight
-        let at = found.len().min(1);
-        found.splice(at..at, songs);
+        // a bare number is a hymn number
+        let mut found = if q.trim().parse::<u32>().is_ok() {
+            hymns(FOUND)?
+        } else {
+            let mut found = find_verses(lib, &q)?;
+            // the best verse stays first, and the hymns stay in sight
+            let at = found.len().min(1);
+            found.splice(at..at, hymns(FOUND_HYMNS)?);
+            found
+        };
+        // lexicon entries quote references, which would only be noise
+        if parse(&q).is_none() {
+            found.extend(find_words(lib, &q, FOUND_WORDS)?);
+        }
         Ok(found)
     })
     .await?;

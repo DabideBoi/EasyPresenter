@@ -300,11 +300,14 @@ mod tests {
             let db = Connection::open(&path).unwrap();
             db.execute_batch(SCHEMA).unwrap();
             db.execute_batch(crate::hymns::SCHEMA).unwrap();
-            db.execute("INSERT INTO setting VALUES ('pin', 'kept')", []).unwrap();
+            db.execute("INSERT INTO setting VALUES ('pin', 'kept')", [])
+                .unwrap();
         }
         let lib = Library::open(&path).unwrap();
         assert_eq!(lib.setting("pin").unwrap().as_deref(), Some("kept"));
-        assert!(lib.with(|db| crate::words::words(db, 43, 3, 16)).unwrap().is_empty());
-        assert!(lib.with(|db| crate::words::definition(db, "G25")).unwrap().is_none());
+        let words = lib.with(|db| crate::words::words(db, 43, 3, 16));
+        assert!(words.unwrap().is_empty());
+        let love = lib.with(|db| crate::words::definition(db, "G25"));
+        assert!(love.unwrap().is_none());
     }
 }

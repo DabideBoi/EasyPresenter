@@ -496,6 +496,154 @@ pub fn definition(conn: &Connection, strongs: &str) -> Result<Option<Definition>
     Ok(found)
 }
 
+/// Lower case, without Greek accents, Hebrew points or the marks over a transliteration.
+fn folded(text: &str) -> impl Iterator<Item = char> + '_ {
+    text.chars()
+        .filter(|c| {
+            !matches!(c, '\u{300}'..='\u{36f}' | '\u{591}'..='\u{5bd}' | '\u{5bf}'..='\u{5c7}' | '\u{1fbd}')
+        })
+        .map(|c| match c {
+            // nearly all of a definition, so it goes first
+            c if c.is_ascii() => c.to_ascii_lowercase(),
+            c => unaccented(c.to_lowercase().next().unwrap_or(c)),
+        })
+}
+
+fn unaccented(c: char) -> char {
+    match c {
+        'ā' | 'é' | 'ē' | 'ō' => match c {
+            'ā' => 'a',
+            'ō' => 'o',
+            _ => 'e',
+        },
+        'ά'
+        | '\u{1f00}'..='\u{1f0f}'
+        | '\u{1f70}'
+        | '\u{1f71}'
+        | '\u{1f80}'..='\u{1f8f}'
+        | '\u{1fb0}'..='\u{1fbc}' => 'α',
+        'έ' | '\u{1f10}'..='\u{1f1f}' | '\u{1f72}' | '\u{1f73}' => 'ε',
+        'ή'
+        | '\u{1f20}'..='\u{1f2f}'
+        | '\u{1f74}'
+        | '\u{1f75}'
+        | '\u{1f90}'..='\u{1f9f}'
+        | '\u{1fc2}'..='\u{1fc7}'
+        | '\u{1fcc}' => 'η',
+        'ί'
+        | 'ϊ'
+        | 'ΐ'
+        | '\u{1f30}'..='\u{1f3f}'
+        | '\u{1f76}'
+        | '\u{1f77}'
+        | '\u{1fd0}'..='\u{1fdb}' => 'ι',
+        'ό' | '\u{1f40}'..='\u{1f4f}' | '\u{1f78}' | '\u{1f79}' => 'ο',
+        'ύ'
+        | 'ϋ'
+        | 'ΰ'
+        | '\u{1f50}'..='\u{1f5f}'
+        | '\u{1f7a}'
+        | '\u{1f7b}'
+        | '\u{1fe0}'..='\u{1fe3}'
+        | '\u{1fe6}'..='\u{1feb}' => 'υ',
+        'ώ'
+        | '\u{1f60}'..='\u{1f6f}'
+        | '\u{1f7c}'
+        | '\u{1f7d}'
+        | '\u{1fa0}'..='\u{1faf}'
+        | '\u{1ff2}'..='\u{1ffc}' => 'ω',
+        '\u{1fe4}' | '\u{1fe5}' | '\u{1fec}' => 'ρ',
+        'ς' => 'σ',
+        c => c,
+    }
+}
+
+/// The words of a text, each with a space on both sides, to find whole words in.
+fn spaced(text: &str) -> String {
+    let mut out = String::from(" ");
+    for c in folded(text) {
+        if c.is_alphanumeric() {
+            out.push(c);
+        } else if !out.ends_with(' ') {
+            out.push(' ');
+        }
+    }
+    if !out.ends_with(' ') {
+        out.push(' ');
+    }
+    out
+}
+
+/// One word without its dots and apostrophes: `a.ha.vah` is typed `ahavah`.
+fn letters(text: &str) -> String {
+    folded(text).filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// `G26`, `h430` or `430`: the language if given, and the number.
+fn strongs_number(text: &str) -> Option<(Option<char>, u32)> {
+    let language = text.chars().next()?.to_ascii_uppercase();
+    let language = matches!(language, 'G' | 'H').then_some(language);
+    let digits = &text[usize::from(language.is_some())..];
+    let digits = digits
+        .strip_suffix(|c: char| c.is_ascii_alphabetic())
+        .unwrap_or(digits);
+    let number = digits
+        .bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| digits.parse());
+    Some((language, number?.ok()?))
+}
+
+/// Dictionary entries for an English word, a transliteration, an original word or a Strong's
+/// number: first the exact short meaning or word, then a word within the short meaning, then
+/// one within the definition.
+pub fn search(conn: &Connection, q: &str, limit: usize) -> Result<Vec<Definition>> {
+    let q = q.trim();
+    let (number, words, word) = (strongs_number(q), spaced(q), letters(q));
+    if word.is_empty() {
+        return Ok(Vec::new());
+    }
+    // shortcut: every entry is read for each search, add an index if it gets slow
+    let mut query = conn.prepare_cached(
+        "SELECT d.strongs, d.lemma, d.translit, d.gloss,
+             CASE WHEN d.meaning <> '' THEN d.meaning ELSE coalesce(s.meaning, '') END
+         FROM definitions d
+         LEFT JOIN strong_hebrew s ON s.strongs = substr(d.strongs, 1, 5)",
+    )?;
+    let mut rows = query.query([])?;
+    let mut found = Vec::new();
+    while let Some(row) = rows.next()? {
+        let d = Definition {
+            strongs: row.get(0)?,
+            lemma: row.get(1)?,
+            translit: row.get(2)?,
+            gloss: row.get(3)?,
+            meaning: row.get(4)?,
+        };
+        let rank = if let Some((language, number)) = number {
+            strongs_number(&d.strongs)
+                .filter(|(l, n)| *n == number && (language.is_none() || *l == language))
+                .map(|_| 0)
+        } else {
+            let gloss = spaced(&d.gloss);
+            if gloss == words || letters(&d.translit) == word || letters(&d.lemma) == word {
+                Some(0)
+            } else if gloss.contains(&words) {
+                Some(1)
+            } else {
+                spaced(&d.meaning).contains(&words).then_some(2)
+            }
+        };
+        if let Some(rank) = rank {
+            found.push((rank, d));
+        }
+    }
+    // the shorter the short meaning, the closer it is to what was typed; numbers go in order
+    let length = |d: &Definition| if number.is_some() { 0 } else { d.gloss.len() };
+    found.sort_by(|(a, x), (b, y)| (a, length(x), &x.strongs).cmp(&(b, length(y), &y.strongs)));
+    Ok(found.into_iter().take(limit).map(|(_, d)| d).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -721,7 +869,8 @@ mod tests {
             in_turns(&pieces, name, text, text.len(), 1).unwrap();
         }
         let dump = |conn: &Connection| -> Vec<String> {
-            let sql = "SELECT concat_ws('|', book, chapter, verse, position, original, gloss, strongs)
+            let sql =
+                "SELECT concat_ws('|', book, chapter, verse, position, original, gloss, strongs)
                        FROM words UNION ALL SELECT concat_ws('|', strongs, meaning) FROM definitions
                        UNION ALL SELECT concat_ws('|', strongs, meaning) FROM strong_hebrew";
             let mut query = conn.prepare(sql).unwrap();
@@ -732,5 +881,42 @@ mod tests {
         // a wrong size or a changed format is refused here too
         assert!(import_in_turns(&pieces, "TBESG", "short").is_err());
         assert!(in_turns(&pieces, "TBESG", "notes\n", 6, 1).is_err());
+    }
+
+    #[test]
+    fn dictionary_search() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch(
+            "INSERT INTO definitions VALUES
+                 ('G0025', 'ἀγαπάω', 'agapaō', 'to love', 'to love, to esteem'),
+                 ('G0026', 'ἀγάπη', 'agapē', 'love', 'affection'),
+                 ('G0430', 'ἀνέχομαι', 'anechomai', 'to endure', 'to bear with in love'),
+                 ('G5368', 'φιλέω', 'phileō', 'to kiss', 'lovely is not it'),
+                 ('H0160', 'אַהֲבָה', 'a.ha.vah', 'love', ''),
+                 ('H0430G', 'אֱלֹהִים', 'e.lo.him', 'God', '');
+             INSERT INTO strong_hebrew VALUES ('H0430', 'gods; the Lord God');",
+        )
+        .unwrap();
+        let found = |q: &str| -> Vec<String> {
+            let found = search(&conn, q, 20).unwrap();
+            found.into_iter().map(|d| d.strongs).collect()
+        };
+        // exact short meaning, then a word in it, then the definition; "lovely" is another word
+        assert_eq!(found("Love"), ["G0026", "H0160", "G0025", "G0430"]);
+        assert_eq!(search(&conn, "love", 2).unwrap().len(), 2);
+        assert_eq!(found("the lord"), ["H0430G"]);
+        for spelled in ["agape", "AGAPĒ", "ἀγάπη", "αγαπη"] {
+            assert_eq!(found(spelled), ["G0026"], "{spelled}");
+        }
+        for spelled in ["ahavah", "אהבה", "אַהֲבָה"] {
+            assert_eq!(found(spelled), ["H0160"], "{spelled}");
+        }
+        assert_eq!(found("G26"), ["G0026"]);
+        assert_eq!(found("h430"), ["H0430G"]);
+        assert_eq!(found("430"), ["G0430", "H0430G"]);
+        assert!(
+            found("\"*").is_empty() && found("  ").is_empty() && found("G99999999999").is_empty()
+        );
     }
 }
