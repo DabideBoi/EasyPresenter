@@ -4,6 +4,8 @@ use crate::library::Library;
 use crate::{Result, books};
 use rusqlite::params;
 use serde::Deserialize;
+use std::collections::HashMap;
+use std::io::{Cursor, Read};
 use std::time::Duration;
 
 /// Commit of scrollmapper/bible_databases; scripts/get-testdata.sh uses the same one.
@@ -111,7 +113,8 @@ pub fn ensure_library(library: &Library, minimum: usize, progress: impl Fn(&str)
     let base = format!(
         "https://raw.githubusercontent.com/scrollmapper/bible_databases/{COMMIT}/formats/json"
     );
-    ensure_from(library, &base, minimum, progress)
+    ensure_from(library, &base, minimum, &progress)?;
+    ensure_topics(library, TOPICS, progress)
 }
 
 fn ensure_from(
@@ -129,15 +132,124 @@ fn ensure_from(
         let json = String::from_utf8(bytes)?;
         store(library, translation, &json, Some(minimum))?;
     }
-    // Topics go here (Task 3): download them only when the `topic` table is empty.
     Ok(())
+}
+
+const TOPICS: &str = "https://a.openbible.info/data/topic-scores.zip";
+
+/// Downloads the search topics when there are none.
+pub(crate) fn ensure_topics(library: &Library, url: &str, progress: impl Fn(&str)) -> Result<()> {
+    let present: bool = library
+        .with(|db| Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM topic)", [], |r| r.get(0))?))?;
+    if present {
+        return Ok(());
+    }
+    progress("Downloading the search topics...");
+    let zipped = fetch(url).map_err(|_| OFFLINE)?;
+    let mut tsv = String::new();
+    zip::ZipArchive::new(Cursor::new(zipped))?
+        .by_index(0)?
+        .take(64 * 1024 * 1024)
+        .read_to_string(&mut tsv)?;
+    import_topics(library, &tsv)?;
+    Ok(())
+}
+
+/// Replaces the topics with OpenBible.info's `Topic<TAB>OSIS<TAB>Score` lines; returns how many
+/// verse rows were stored. A range is spread over its verses in the starting chapter.
+pub fn import_topics(library: &Library, tsv: &str) -> Result<usize> {
+    library.with(|db| {
+        let tx = db.transaction()?;
+        tx.execute_batch(
+            "DELETE FROM topic; DELETE FROM topic_fts; DELETE FROM topic_verse;
+             DELETE FROM popularity;",
+        )?;
+        let mut count = 0;
+        {
+            let mut topic = tx.prepare("INSERT INTO topic(name) VALUES (?1)")?;
+            let mut name_search =
+                tx.prepare("INSERT INTO topic_fts(rowid, name) VALUES (?1, ?2)")?;
+            let mut vote = tx.prepare(
+                "INSERT INTO topic_verse(topic, book, chapter, verse, score)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            let mut chapter_end = tx.prepare(
+                "SELECT max(verse) FROM verse
+                 WHERE translation = 'KJV' AND book = ?1 AND chapter = ?2",
+            )?;
+            let mut ids = HashMap::new();
+            for line in tsv.lines().skip(1) {
+                let mut fields = line.split('\t');
+                let (Some(name), Some(range), Some(score)) =
+                    (fields.next(), fields.next(), fields.next())
+                else {
+                    continue;
+                };
+                let (from, to) = match range.split_once('-') {
+                    Some((from, to)) => (from, Some(to)),
+                    None => (range, None),
+                };
+                let Some((book, chapter, first)) = osis(from) else {
+                    continue;
+                };
+                // a score of zero or less would break the logarithm in the search
+                let Some(score) = score.trim().parse::<f64>().ok().filter(|s| *s > 0.0) else {
+                    continue;
+                };
+                let last = match to.and_then(osis) {
+                    Some((b, c, last)) if (b, c) == (book, chapter) => last,
+                    Some(_) => chapter_end
+                        .query_row(params![book, chapter], |r| r.get::<_, Option<u16>>(0))?
+                        .unwrap_or(first),
+                    None => first,
+                };
+                // no chapter has more than 176 verses
+                let last = last.min(176).max(first);
+                let share = score / f64::from(last - first + 1).sqrt();
+                let id = match ids.get(name) {
+                    Some(&id) => id,
+                    None => {
+                        let id = topic.insert([name])?;
+                        name_search.execute(params![id, name])?;
+                        ids.insert(name, id);
+                        id
+                    }
+                };
+                for verse in first..=last {
+                    vote.execute(params![id, book, chapter, verse, share])?;
+                    count += 1;
+                }
+            }
+        }
+        if count == 0 {
+            return Err("the search topics are empty".into());
+        }
+        tx.execute(
+            "INSERT INTO popularity
+             SELECT book, chapter, verse, sum(score) FROM topic_verse GROUP BY 1, 2, 3",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(count)
+    })
+}
+
+/// Book, chapter and verse of an OSIS reference such as `John.3.16`.
+fn osis(text: &str) -> Option<(u8, u16, u16)> {
+    let mut parts = text.split('.');
+    let book = books::find(parts.next()?)?;
+    Some((
+        book,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::reference::Passage;
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::net::TcpListener;
 
     const JSON: &str = r#"{"books":[{"name":"John","chapters":[{"chapter":3,"verses":[
