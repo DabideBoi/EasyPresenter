@@ -161,12 +161,18 @@ function searchSoon(delay) {
   timer = setTimeout(() => runSearch(q, mine), delay);
 }
 
-// which kind of result is wanted; empty is all of them
-let filter = load('filter') || '';
-if (['bible', 'dictionary', 'hymn'].indexOf(filter) === -1) filter = '';
+// what is searched: the hint in the box, and what to say when there is nothing
+const CATEGORIES = {
+  bible: ['John 3:16 or words', 'No verses found'],
+  dictionary: ['love, agape or G26', 'No dictionary words found'],
+  hymn: ['Hymn number, title or words', 'No hymns found'],
+};
+let filter = load('filter');
+if (!Object.prototype.hasOwnProperty.call(CATEGORIES, filter)) filter = 'bible';
 
 function drawFilter() {
   for (const button of $('filters').children) button.setAttribute('aria-pressed', String(button.dataset.in === filter));
+  $('q').placeholder = CATEGORIES[filter][0];
 }
 for (const button of $('filters').children) {
   button.onclick = () => {
@@ -183,8 +189,8 @@ async function runSearch(q, mine) {
   let found = [];
   let note;
   try {
-    found = await call('GET', `/api/search?q=${encodeURIComponent(q)}${filter ? `&in=${filter}` : ''}`);
-    note = found.length ? '' : 'Nothing found';
+    found = await call('GET', `/api/search?q=${encodeURIComponent(q)}&in=${filter}`);
+    note = found.length ? '' : CATEGORIES[filter][1];
   } catch (error) {
     note = error.message;
   }

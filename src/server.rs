@@ -34,10 +34,6 @@ use tokio_stream::wrappers::WatchStream;
 const MONITOR: &str = "monitor";
 const COOKIE: &str = "ep";
 const FOUND: usize = 20;
-/// Hymns listed among the verses for words.
-const FOUND_HYMNS: usize = 5;
-/// Dictionary entries at the end of an unfiltered search.
-const FOUND_WORDS: usize = 3;
 const LYRICS_CHARS: usize = 20_000;
 const NAME_CHARS: usize = 200;
 /// The projector reports every 3 s while it plays.
@@ -403,14 +399,14 @@ fn item(lib: &Library, passage: Passage, translations: Vec<String>) -> Answer<It
 #[derive(Deserialize)]
 struct Find {
     q: String,
-    /// Without it, everything.
-    #[serde(rename = "in")]
-    within: Option<Within>,
+    #[serde(rename = "in", default)]
+    within: Within,
 }
 
-#[derive(Deserialize, Clone, Copy, PartialEq)]
+#[derive(Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 enum Within {
+    #[default]
     Bible,
     Dictionary,
     Hymn,
@@ -477,10 +473,10 @@ fn find_verses(lib: &Library, q: &str) -> Answer<Vec<Found>> {
     Ok(found)
 }
 
-fn find_words(shared: &Shared, q: &str, limit: usize) -> Answer<Vec<Found>> {
+fn find_words(shared: &Shared, q: &str) -> Answer<Vec<Found>> {
     let complete = words_progress(shared).complete;
     let entries = words::dictionary(&shared.app.lib, complete)?;
-    let found = words::search(&entries, q, limit);
+    let found = words::search(&entries, q, FOUND);
     let found = found.into_iter().map(|d| Found {
         title: format!("{} · {}", d.translit, d.strongs),
         preview: d.gloss,
@@ -493,39 +489,19 @@ fn find_words(shared: &Shared, q: &str, limit: usize) -> Answer<Vec<Found>> {
 
 async fn find(State(shared): S, query: Result<Query<Find>, QueryRejection>) -> Answer<Response> {
     let Query(Find { q, within }) = query?;
-    let found = blocking(shared, move |s| {
-        let lib = &s.app.lib;
-        let hymns = |limit| -> Answer<Vec<Found>> {
-            let songs = lib.with(|db| hymns::find(db, &q, limit))?;
+    let found = blocking(shared, move |s| match within {
+        Within::Bible => find_verses(&s.app.lib, &q),
+        Within::Hymn => {
+            let songs = s.app.lib.with(|db| hymns::find(db, &q, FOUND))?;
             Ok(songs.into_iter().map(found_hymn).collect())
-        };
-        match within {
-            Some(Within::Bible) => return find_verses(lib, &q),
-            Some(Within::Hymn) => return hymns(FOUND),
-            Some(Within::Dictionary) => {
-                let found = find_words(s, &q, FOUND)?;
-                return match words_note(s) {
-                    note if found.is_empty() && !note.is_empty() => Err(bad(note)),
-                    _ => Ok(found),
-                };
+        }
+        Within::Dictionary => {
+            let found = find_words(s, &q)?;
+            match words_note(s) {
+                note if found.is_empty() && !note.is_empty() => Err(bad(note)),
+                _ => Ok(found),
             }
-            None => {}
         }
-        // a bare number is a hymn number
-        let mut found = if q.trim().parse::<u32>().is_ok() {
-            hymns(FOUND)?
-        } else {
-            let mut found = find_verses(lib, &q)?;
-            // the best verse stays first, and the hymns stay in sight
-            let at = found.len().min(1);
-            found.splice(at..at, hymns(FOUND_HYMNS)?);
-            found
-        };
-        // lexicon entries quote references, which would only be noise
-        if parse(&q).is_none() {
-            found.extend(find_words(s, &q, FOUND_WORDS)?);
-        }
-        Ok(found)
     })
     .await?;
     Ok(Json(found).into_response())
@@ -1177,7 +1153,7 @@ mod tests {
         runtime.block_on(async {
             let wanted = Find {
                 q: "love".into(),
-                within: Some(Within::Dictionary),
+                within: Within::Dictionary,
             };
             let answer = find(State(shared), Ok(Query(wanted))).await;
             let body = answer

@@ -52,7 +52,7 @@ The address can change if the router gives the computer a new one. Reserving the
 
 **Import them once.** On the control page open **Settings**, then **Import hymns**. It brings in the Baptist Hymnal hymns from HymnSite, and the sounds for the music (32 MB). This needs internet, this once, and takes well over 15 minutes, because HymnSite is asked for one file at a time. You may close the page meanwhile. You can stop it and continue later.
 
-- **Find a hymn:** type its number, its title or some of its words in the search box. Hymns are marked **HYMN**.
+- **Find a hymn:** choose **Hymns**, then type its number, its title or some of its words in the search box. Hymns are marked **HYMN**.
 - **Show it:** tap it, then **Show on projector**. **NEXT** and **BACK** move through the stanzas and the refrain. You move the words yourself; they do not follow the music.
 - **Music:** buttons appear below BACK and NEXT for hymns that have music. Choose the number of verses and piano or organ, then **Play**. The sound comes from the church computer. The line above the buttons says whether it is really playing. **BLANK**, **NEXT** and **BACK** leave it running; showing something else stops it.
 - **Your own songs:** **+ New song**, or **Edit song** under a preview. Leave a blank line between stanzas, start each with `1.` `2.` `3.`, and start the refrain with `Refrain:`. Chords go in square brackets: `[G]Amazing [C]grace`.
@@ -66,7 +66,7 @@ Nobody has yet judged how loud the music sounds on church speakers. Try it befor
 
 After the first start the program downloads the Greek and Hebrew words (about 110 MB) by itself, while you use it. The control page shows how far it is. If it does not finish, it tries again at the next start.
 
-The buttons under the search box choose what is searched: **All**, **Bible**, **Dictionary** or **Hymns**. In **Dictionary** type an English word (love), the Greek or Hebrew word in English letters (agape) or a Strong's number (G26).
+The search box looks in one place at a time. The buttons under it choose which: **Bible**, **Dictionary** or **Hymns**. It starts on **Bible** and remembers your last choice. In **Dictionary** type an English word (love), the Greek or Hebrew word in English letters (agape) or a Strong's number (G26).
 
 Tap a verse, then **Greek words** or **Hebrew words**. Tap a word to read its meaning, and **Show on projector** to put it on screen. **NEXT** and **BACK** move through a long meaning. Who made the words and dictionaries is listed under **Settings**, **About and credits**.
 

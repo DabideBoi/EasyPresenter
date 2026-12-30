@@ -609,7 +609,7 @@ pub struct Entry {
 /// The loaded dictionary, kept in `Library` once it is whole.
 pub type Cache = Mutex<Option<Arc<[Entry]>>>;
 
-/// Every entry, ready to search. Once `complete`, it is read once and kept (about 7 MB);
+/// Every entry, ready to search. Once `complete`, it is read once and kept (about 14 MB of memory);
 /// before that it is read again each time, so a half-imported dictionary is never kept.
 /// Folding happens with the database unlocked. Not to be called inside `Library::with`.
 pub fn dictionary(library: &Library, complete: bool) -> Result<Arc<[Entry]>> {
