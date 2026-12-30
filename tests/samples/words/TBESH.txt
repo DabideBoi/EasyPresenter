@@ -1,0 +1,10 @@
+Credit: sample lines from STEPBible-Data (www.STEPBible.org, Tyndale House Cambridge), CC BY 4.0. https://github.com/STEPBible/STEPBible-Data
+H0430	H0430G = a Name of	H3068G	אֱלֹהִים	e.lo.him	H:N-M	God	
+H0430	H0430H = a Part of	H3068G	אֱלֹהִים	e.lo.him	H:N-M	(LORD)-Elohe	
+H0430	H0430I = a Part of	H1389G	אֱלֹהִים	e.lo.him	H:N-M	(Gibeath)-elohim	
+H3068	H3068G =	H3068G	יְהֹוָה	ye.ho.vah	N:N--T	LORD	
+H3068	H3068H = a Name of	H3389	יְהֹוָה	ye.ho.vah	N:N--T	The Lord	
+H3068	H3068I = a Part of	H3389	יְהֹוָה	ye.ho.vah	N:N--T	(Jerusalem of) the Lord	
+H7225	H7225G =	H7225G	רֵאשִׁית	re.shit	H:N-F	first: beginning	
+H7225	H7225H = a Meaning of	H7225G	רֵאשִׁית	re.shit	H:N-F	first: best	
+H9003	H9003 =	H9003	/ב	b	Prefix	in/on/with	

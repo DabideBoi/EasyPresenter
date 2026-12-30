@@ -1,0 +1,8 @@
+Credit: sample lines from STEPBible-Data (www.STEPBible.org, Tyndale House Cambridge), CC BY 4.0. https://github.com/STEPBible/STEPBible-Data
+Mat.1.10#10=N(k)O	Ἀμώς· (Amōs)	Amos;	G0301H=N-ASM-P	Ἀμώς=Amos	NA28+NA27+Tyn+SBL+WH+Treg	Ἀμών (t=Amōn) Amon - G0300=N-ASM-P in: TR+Byz		Amós	Amos»Amos|Amon@2Ki.21.18	#10	G0301_A	G0300				
+Mat.1.25#10=K	αὐτῆς (autēs)	of her	G0846=P-GSF	αὐτός=he/she/it/self	TR+Byz			de ella	of her	#10«09:G5207	G0846_b	G3778	^ 			
+Mat.3.6#06=no	ποταμῷ (potamō)	River	G4215=N-DSM	ποταμός=river	NA28+NA27+Tyn+SBL+WH+Treg			río	river	#06	G4215					
+Jhn.3.16#02=NKO	γὰρ (gar)	for	G1063=CONJ	γάρ=for	NA28+NA27+Tyn+SBL+WH+Treg+TR+Byz			porque	for	#02	G1063					
+Jhn.3.16#03=NKO	ἠγάπησεν (ēgapēsen)	loved	G0025=V-AAI-3S	ἀγαπάω=to love	NA28+NA27+Tyn+SBL+WH+Treg+TR+Byz			amó	to love	#03	G0025					
+Jhn.3.16#11=ko	αὐτοῦ (autou)	of him	G0846=P-GSM	αὐτός=he/she/it/self	Treg+TR+Byz			de él	of him	#11«10:G5207	G0846_a	G3778				
+Mat.17.15#03=NKO	κύριε, (kurie)	[15] Lord,	G2962G=N-VSM-T	κύριος=lord	NA28+NA27+Tyn+SBL+WH+Treg+TR+Byz			Señor	: God»lord|1_God	#03	G2962					

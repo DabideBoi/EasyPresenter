@@ -1,1 +1,270 @@
+//! The SQLite file: schema, verses, settings and backups.
 
+use crate::Result;
+use crate::reference::Passage;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+use std::path::Path;
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS verse(translation TEXT, book INT, chapter INT, verse INT, text TEXT NOT NULL,
+  PRIMARY KEY(translation, book, chapter, verse)) WITHOUT ROWID;
+CREATE VIRTUAL TABLE IF NOT EXISTS verse_fts USING fts5(translation UNINDEXED, book UNINDEXED,
+  chapter UNINDEXED, verse UNINDEXED, text, tokenize='porter unicode61');
+CREATE TABLE IF NOT EXISTS topic(id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+-- rowid = topic.id
+CREATE VIRTUAL TABLE IF NOT EXISTS topic_fts USING fts5(name, tokenize='porter unicode61');
+CREATE TABLE IF NOT EXISTS topic_verse(topic INT, book INT, chapter INT, verse INT, score REAL);
+CREATE INDEX IF NOT EXISTS topic_verse_topic ON topic_verse(topic);
+CREATE TABLE IF NOT EXISTS popularity(book INT, chapter INT, verse INT, score REAL,
+  PRIMARY KEY(book, chapter, verse)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS setting(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+";
+
+/// Every module's tables; at each start these must be safe to run and, once made, write nothing.
+const SCHEMAS: &[&str] = &[SCHEMA];
+
+const BACKUPS_KEPT: usize = 7;
+
+/// `YYYY-MM-DD`: digits and dashes in those places.
+fn is_date(text: &str) -> bool {
+    text.len() == 10
+        && text.bytes().enumerate().all(|(i, b)| match i {
+            4 | 7 => b == b'-',
+            _ => b.is_ascii_digit(),
+        })
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Verse {
+    pub n: u16,
+    pub text: String,
+}
+
+pub struct Library {
+    // shortcut: one connection, so reads wait for an import; add a read connection if that shows
+    db: Mutex<Connection>,
+}
+
+impl Library {
+    pub fn open(path: &Path) -> Result<Library> {
+        let db = Connection::open(path)?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        for schema in SCHEMAS {
+            db.execute_batch(schema)?;
+        }
+        // setting it writes even when unchanged, which a full disk would refuse
+        let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version != 1 {
+            db.pragma_update(None, "user_version", 1)?;
+        }
+        Ok(Library { db: Mutex::new(db) })
+    }
+
+    /// Calling another `Library` method inside `f` deadlocks.
+    pub fn with<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+        // a panic elsewhere leaves the connection usable: its transaction rolled back on drop
+        f(&mut self.db.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    pub fn verses(&self, translation: &str, p: &Passage) -> Result<Vec<Verse>> {
+        self.with(|db| {
+            let mut query = db.prepare_cached(
+                "SELECT verse, text FROM verse WHERE translation = ?1 AND book = ?2
+                 AND chapter = ?3 AND verse BETWEEN ?4 AND ?5 ORDER BY verse",
+            )?;
+            let rows = query.query_map(
+                params![translation, p.book, p.chapter, p.start, p.end],
+                |r| {
+                    Ok(Verse {
+                        n: r.get(0)?,
+                        text: r.get(1)?,
+                    })
+                },
+            )?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    pub fn verse_count(&self, translation: &str) -> Result<usize> {
+        self.with(|db| {
+            let count: i64 = db.query_row(
+                "SELECT count(*) FROM verse WHERE translation = ?1",
+                [translation],
+                |r| r.get(0),
+            )?;
+            Ok(count.try_into()?)
+        })
+    }
+
+    pub fn setting(&self, key: &str) -> Result<Option<String>> {
+        self.with(|db| {
+            Ok(db
+                .query_row("SELECT value FROM setting WHERE key = ?1", [key], |r| {
+                    r.get(0)
+                })
+                .optional()?)
+        })
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.with(|db| {
+            db.execute(
+                "INSERT OR REPLACE INTO setting(key, value) VALUES (?1, ?2)",
+                [key, value],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Writes `dir/library-<date>.db` unless it exists, then keeps the newest seven.
+    pub fn backup(&self, dir: &Path, date: &str) -> Result<()> {
+        if !is_date(date) {
+            return Err(format!("not a YYYY-MM-DD date: {date}").into());
+        }
+        let file = dir.join(format!("library-{date}.db"));
+        let empty = self.with(|db| {
+            Ok(
+                !db.query_row("SELECT EXISTS(SELECT 1 FROM verse)", [], |r| {
+                    r.get::<_, bool>(0)
+                })?,
+            )
+        })?;
+        if empty || file.exists() {
+            return Ok(());
+        }
+        std::fs::create_dir_all(dir)?;
+        // write under another name, so a cut-off copy never counts as the day's backup
+        let part = file.with_extension("part");
+        if part.exists() {
+            std::fs::remove_file(&part)?;
+        }
+        let target = part.to_str().ok_or("the backup folder name is not UTF-8")?;
+        self.with(|db| Ok(db.execute("VACUUM INTO ?1", [target])?))?;
+        std::fs::rename(&part, &file)?;
+
+        let mut backups = Vec::new();
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            // only exact names are ours: anything else may be a copy someone made by hand
+            let Some((_, kind)) = name
+                .strip_prefix("library-")
+                .and_then(|n| n.rsplit_once('.'))
+                .filter(|(date, _)| is_date(date))
+            else {
+                continue;
+            };
+            match kind {
+                "db" => backups.push(path),
+                "part" => std::fs::remove_file(path)?,
+                _ => {}
+            }
+        }
+        backups.sort();
+        for old in &backups[..backups.len().saturating_sub(BACKUPS_KEPT)] {
+            std::fs::remove_file(old)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::import::import_bible;
+
+    const JSON: &str = r#"{"books":[{"name":"John","chapters":[{"chapter":3,"verses":[
+        {"verse":16,"text":"For God so loved the world"}]}]}]}"#;
+
+    #[test]
+    fn opening_again_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.db");
+        import_bible(&Library::open(&path).unwrap(), "KJV", JSON).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let again = Library::open(&path).unwrap();
+        // every write goes through the log first
+        let log = std::fs::metadata(dir.path().join("library.db-wal")).map_or(0, |m| m.len());
+        assert_eq!(log, 0, "bytes written by opening");
+        drop(again);
+        assert!(std::fs::read(&path).unwrap() == before, "library.db changed");
+    }
+
+    #[test]
+    fn backup_keeps_seven() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(&dir.path().join("library.db")).unwrap();
+        let out = dir.path().join("backups");
+        let names = || {
+            let mut names: Vec<String> = std::fs::read_dir(&out)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+
+        lib.backup(&out, "2026-01-01").unwrap();
+        assert!(!out.exists(), "an empty library is not worth a backup");
+
+        import_bible(&lib, "KJV", JSON).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        // not ours, so they stay; the last is what a cut-off backup leaves behind
+        for name in [
+            "library-2026-01-01 (good).db",
+            "library-keep.db",
+            "library-2025-12-31.part",
+        ] {
+            std::fs::write(out.join(name), "x").unwrap();
+        }
+        for bad in [
+            "",
+            "2026-1-1",
+            "2026-01-01 (good)",
+            "../2026-01",
+            "２026-01-01",
+        ] {
+            assert!(lib.backup(&out, bad).is_err(), "{bad}");
+        }
+        for day in 1..=9 {
+            lib.backup(&out, &format!("2026-01-0{day}")).unwrap();
+        }
+        let mut want: Vec<String> = (3..=9)
+            .map(|d| format!("library-2026-01-0{d}.db"))
+            .collect();
+        want.insert(0, "library-2026-01-01 (good).db".to_string());
+        want.push("library-keep.db".to_string());
+        assert_eq!(names(), want);
+        // opened and closed at once: an open copy has -wal and -shm files beside it
+        let copied = |translation| {
+            let copy = Library::open(&out.join("library-2026-01-09.db")).unwrap();
+            copy.verse_count(translation).unwrap()
+        };
+        assert_eq!(copied("KJV"), 1);
+
+        // the second backup of a day is skipped, so the file keeps the first one's content
+        lib.with(|c| Ok(c.execute("DELETE FROM verse", [])?))
+            .unwrap();
+        import_bible(&lib, "ADB1905", JSON).unwrap();
+        lib.backup(&out, "2026-01-09").unwrap();
+        assert_eq!(names(), want);
+        assert_eq!(copied("ADB1905"), 0);
+    }
+
+    #[test]
+    fn keeps_settings_across_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.db");
+        let lib = Library::open(&path).unwrap();
+        assert_eq!(lib.setting("pin").unwrap(), None);
+        lib.set_setting("pin", "1").unwrap();
+        lib.set_setting("pin", "2").unwrap();
+        drop(lib);
+        let lib = Library::open(&path).unwrap();
+        assert_eq!(lib.setting("pin").unwrap().as_deref(), Some("2"));
+    }
+}
