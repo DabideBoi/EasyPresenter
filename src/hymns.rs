@@ -106,28 +106,46 @@ pub fn sections(lyrics: &str) -> Vec<Section> {
     let mut i = 1;
     while i < blocks.len() {
         let (above, below) = (&blocks[i - 1], &blocks[i]);
-        // Only the first refrain is ever shown, so a later one must not take words; nor may one
-        // take a marker, which would leave words that nothing sings.
-        let refrain_would_hide = above.0 == REFRAIN
-            && (blocks[..i - 1].iter().any(|b| b.0 == REFRAIN)
-                || below.1.iter().any(|l| marker(l)));
-        if above.1.is_empty() && below.0.is_empty() && !marker(below.1[0]) && !refrain_would_hide {
+        if above.1.is_empty() && below.0.is_empty() && !marker(below.1[0]) {
             blocks[i - 1].1 = blocks.remove(i).1;
         }
         i += 1;
     }
     let marked = all.iter().any(|l| marker(l));
-    let refrain = blocks
+    let refrains: Vec<Option<Section>> = blocks
         .iter()
-        .find(|(name, _)| *name == REFRAIN)
-        .map(|(name, lines)| Section {
-            label: (*name).into(),
-            lines: lines.iter().map(|l| line(l)).collect(),
-        });
+        .map(|(name, lines)| {
+            (*name == REFRAIN).then(|| Section {
+                label: REFRAIN.into(),
+                lines: lines.iter().map(|l| line(l)).collect(),
+            })
+        })
+        .collect();
+    let same = |a: &Section, b: &Section| {
+        a.lines.iter().map(|l| &l.text).eq(b.lines.iter().map(|l| &l.text))
+    };
+    let written = || refrains.iter().flatten();
+    let first = written().find(|r| !r.lines.is_empty()).or(written().next());
+    // the latest refrain written so far: the one repeated
+    let mut refrain = first.cloned();
+    let mut first_at = None;
+    // the refrain in block `i`, if its words are not the ones being repeated
+    let other = |i: usize, now: &Option<Section>| {
+        let new = refrains.get(i)?.as_ref().filter(|r| !r.lines.is_empty())?;
+        (!now.as_ref().is_some_and(|now| same(now, new))).then(|| new.clone())
+    };
 
     let mut out: Vec<Section> = Vec::new();
     for (i, (name, lines)) in blocks.iter().enumerate() {
         if *name == REFRAIN {
+            if !lines.is_empty() {
+                first_at.get_or_insert(out.len());
+            }
+            if let Some(new) = other(i, &refrain) {
+                out.push(new.clone());
+                refrain = Some(new);
+                continue;
+            }
             // Written where it is sung: before the last block, after a stanza with no marker.
             let in_place = marked
                 && i + 1 < blocks.len()
@@ -156,9 +174,16 @@ pub fn sections(lyrics: &str) -> Vec<Section> {
         if !section.lines.is_empty() {
             out.push(section);
         }
-        if !marked {
+        // a refrain with other words, written next, takes the place of the repeat
+        if !marked && other(i + 1, &refrain).is_none() {
             out.extend(refrain.clone());
         }
+    }
+    // typed words always reach the screen: a first refrain nothing sang is sung where written
+    if let (Some(first), Some(at)) = (first, first_at)
+        && !out.iter().any(|s| s.label == REFRAIN && same(s, first))
+    {
+        out.insert(at, first.clone());
     }
     out
 }
@@ -596,6 +621,25 @@ mod tests {
     }
 
     #[test]
+    fn a_refrain_with_other_words_is_sung_where_it_is_written() {
+        let shown = |song: &str| -> Vec<String> {
+            let lines = sections(song).into_iter().flat_map(|s| s.lines);
+            lines.map(|l| l.text).collect()
+        };
+        for (song, want) in [
+            ("1. 1\n\nRefrain:\nA\n\n2. 2\n\nRefrain:\nB", "1 A 2 B"),
+            ("1. 1\n\nRefrain:\nA\n\n2. 2\n\n3. 3\n\nRefrain:\nB", "1 A 2 A 3 B"),
+            ("1. 1\n\nRefrain:\nA\n\n2. 2\n\nRefrain:\n\nB", "1 A 2 B"),
+            ("1. 1\n(Refrain)\n\nRefrain:\nA\n\nRefrain:\nB\n\n2. 2\n(Refrain)", "1 A B 2 B"),
+            ("Refrain:\nA\n\n1. 1\n\nRefrain:\nB", "A 1 B"),
+            // the same words again change nothing
+            ("1. 1\n\nRefrain:\nA\n\n2. 2\n\nRefrain:\n[G]A", "1 A 2 A"),
+        ] {
+            assert_eq!(shown(song).join(" "), want, "{song:?}");
+        }
+    }
+
+    #[test]
     fn no_typed_line_disappears() {
         for song in [
             "Refrain:\nsing\n\nverse one\n\nRefrain:\n\nverse two",
@@ -604,6 +648,13 @@ mod tests {
             "1. one\n\nRefrain:\n\nsing\nagain\n\n2. two",
             "1. one\n(Refrain)\n\nRefrain:\n\nsing",
             "Refrain:\n\nsing",
+            "Refrain:\nA\n\nRefrain:\nB\n\n1. one",
+            "Refrain:\nA\n\n1. one\n\nRefrain:\nB",
+            "Refrain:\n\n1. one\n\n2. two\n\nRefrain:\nB",
+            "1. one\n\n2. two\n\nRefrain:\nA\n\nRefrain:\nB",
+            "1. one\n(Refrain)\n\nRefrain:\nA\n\n2. two\n\nRefrain:\nB",
+            "1. one\n\nRefrain:\nA\n\nRefrain:\nB\n(Refrain)",
+            "1. one\n(Refrain)\nend\n\nRefrain:\nA\n\nRefrain:\nB\n\nRefrain:\nA",
         ] {
             let shown: Vec<String> = sections(song)
                 .into_iter()
