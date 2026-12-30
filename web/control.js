@@ -2,6 +2,7 @@
 
 const $ = (id) => document.getElementById(id);
 const ANSWER_WAIT = 10000;
+const NOT_SENT = 'Preview, not on the projector yet';
 
 // storage can be blocked on a phone; the page then just forgets the choice
 function load(key) {
@@ -23,18 +24,24 @@ function make(tag, text, className = '') {
 async function call(method, path, body) {
   let response;
   let data;
+  // a command given up on must not still arrive later, on top of the retry
+  const abort = window.AbortController && new AbortController();
   const request = fetch(path, {
     method,
     credentials: 'same-origin',
     headers: { 'content-type': 'application/json' },
     body: body && JSON.stringify(body),
+    signal: abort ? abort.signal : undefined,
   }).then(async (answer) => {
     response = answer;
     data = await answer.json();
   });
   try {
     // a phone that lost Wi-Fi may never answer, and the button must come back
-    await Promise.race([request, new Promise((ok, fail) => setTimeout(fail, ANSWER_WAIT))]);
+    await Promise.race([request, new Promise((ok, fail) => setTimeout(() => {
+      if (abort) abort.abort();
+      fail();
+    }, ANSWER_WAIT))]);
   } catch (error) {
     if (!response) throw new Error('No answer from the church computer. Check the screen, then try again.');
   }
@@ -225,6 +232,7 @@ for (const id of ['translation', 'second']) {
 let picked; // the passage tapped last
 let ready; // what Show sends: exactly what the preview displays
 let previews = 0;
+let showing = false; // a Show is on its way
 
 function closePreview() {
   previews++;
@@ -237,6 +245,7 @@ async function openPreview(passage) {
   picked = passage;
   ready = undefined;
   $('preview').hidden = false;
+  $('preview-title').textContent = NOT_SENT;
   $('show').disabled = true;
   $('preview-note').textContent = 'Loading…';
   setChildren($('preview-screen'));
@@ -252,17 +261,21 @@ async function openPreview(passage) {
     $('preview-note').textContent = shown.pages > 1
       ? `Too long for one screen: this is 1 of ${shown.pages}. After Show, NEXT moves on.` : '';
     ready = { passage, translations };
-    $('show').disabled = false;
+    $('show').disabled = showing;
   } catch (error) {
     if (mine === previews) $('preview-note').textContent = error.message;
   }
 }
 
 $('show').onclick = async () => {
-  if (!ready) return;
-  await command($('show'), '/api/show', ready);
+  if (!ready || showing) return;
+  const mine = previews;
+  showing = true;
+  const sent = await command($('show'), '/api/show', ready);
+  showing = false;
   // another result may have been tapped while this one was on its way
   $('show').disabled = !ready;
+  if (sent && mine === previews) $('preview-title').textContent = 'Sent to the projector';
 };
 
 // ── Back, blank, next ──
@@ -288,7 +301,7 @@ onScreen((shown) => {
   const title = shown.title ? shown.title + where : '';
   document.body.classList.toggle('blanked', shown.blank);
   $('blank').textContent = shown.blank ? 'UNBLANK' : 'BLANK';
-  $('blank').setAttribute('aria-pressed', shown.blank);
+  $('blank').classList.toggle('on', shown.blank);
   if (shown.blank) {
     $('now').textContent = title ? `PROJECTOR IS BLANK. Hidden: ${title}` : 'PROJECTOR IS BLANK';
     $('live-note').textContent = title ? 'The projector is blank. These verses are hidden.' : 'The projector is blank.';
@@ -307,8 +320,10 @@ onScreen((shown) => {
 
 function drawInfo(info) {
   const names = info.translations.map((name) => [name, name]);
-  fillSelect($('translation'), names, load('translation') || 'KJV');
-  fillSelect($('second'), [['', 'None'], ...names], load('second') || '');
+  // the picker's own value first: storage may be blocked. An empty "second" is a chosen None.
+  const second = $('second').options.length ? $('second').value : load('second') || '';
+  fillSelect($('translation'), names, $('translation').value || load('translation') || 'KJV');
+  fillSelect($('second'), [['', 'None'], ...names], second);
   $('projector-state').textContent = info.projector_open ? 'The projector window is open.' : 'The projector window is closed.';
   const { monitors } = info;
   $('monitor-row').hidden = monitors.length < 2;
@@ -332,7 +347,9 @@ async function setProjector(control, wanted) {
   if (info) drawInfo(info);
 }
 $('open').onclick = () => setProjector($('open'), { open: true });
-$('close').onclick = () => setProjector($('close'), { open: false });
+$('close').onclick = () => {
+  if (confirm($('close-warning').textContent)) setProjector($('close'), { open: false });
+};
 $('monitor').onchange = async () => {
   const monitor = $('monitor').value;
   try {

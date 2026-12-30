@@ -34,7 +34,7 @@
           </div>
         </form>
         <section id="preview" aria-label="Preview" hidden>
-          <h2>Preview, not on the projector yet</h2>
+          <h2><span id="preview-title" role="status"></span></h2>
           <button type="button" id="show">Show on projector</button>
           <p id="preview-note" role="status"></p>
           <div id="preview-screen"></div>
@@ -56,7 +56,7 @@
             <button type="button" id="open">Open projector</button>
             <button type="button" id="close">Close projector</button>
           </div>
-          <p>Closing it shows the desktop on every screen.</p>
+          <p id="close-warning">Closing it shows the desktop on every screen.</p>
           <label id="monitor-row" hidden>Projector screen <select id="monitor"></select></label>
           <h3>Follow along on a phone</h3>
           <p id="follow-url"></p>
@@ -70,7 +70,7 @@
       <p id="error" class="error" role="alert"></p>
       <div class="row">
         <button type="button" id="back">◀&#xFE0E; BACK</button>
-        <button type="button" id="blank" aria-pressed="false">BLANK</button>
+        <button type="button" id="blank">BLANK</button>
         <button type="button" id="next">NEXT ▶&#xFE0E;</button>
       </div>
     </footer>
