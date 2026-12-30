@@ -533,6 +533,8 @@ $('editor').onsubmit = async (event) => {
   event.preventDefault();
   const saved = await command($('save'), '/api/hymns', {
     id: editing.id,
+    was_title: editing.title,
+    was_lyrics: editing.lyrics,
     title: $('song-title').value,
     author: $('song-author').value,
     composer: $('song-composer').value,
@@ -549,7 +551,8 @@ $('delete').onclick = async () => {
     ? 'It came from HymnSite, so it will come back at the next import.'
     : 'This cannot be undone.';
   if (!confirm(`Delete “${editing.title}”? ${warning}`)) return;
-  if (!await command($('delete'), '/api/hymns/delete', { id: editing.id })) return;
+  const opened = { id: editing.id, was_title: editing.title, was_lyrics: editing.lyrics };
+  if (!await command($('delete'), '/api/hymns/delete', opened)) return;
   showEditor();
   searchSoon(0);
 };
@@ -1057,9 +1060,24 @@ $('queue-top').onclick = () => document.querySelector('.find').scrollIntoView(tr
 
 // ── Back, blank, next ──
 
-for (const id of ['back', 'blank', 'next']) {
+for (const id of ['back', 'next']) {
   $(id).onclick = () => command($(id), `/api/${id}`);
 }
+
+// Sends what the button says, so a second press cannot undo the first; a double tap counts once.
+// The button is never disabled: BLANK does not wait for an earlier answer.
+let blanked = -Infinity; // the last press that counted
+$('blank').onclick = async () => {
+  const now = performance.now();
+  if (now - blanked < 800) return;
+  blanked = now;
+  try {
+    await call('POST', '/api/blank', { blank: !$('blank').classList.contains('on') });
+    $('error').textContent = '';
+  } catch (error) {
+    $('error').textContent = error.message;
+  }
+};
 
 const KEYS = { ArrowLeft: 'back', ArrowRight: 'next', b: 'blank', B: 'blank' };
 document.addEventListener('keydown', (event) => {

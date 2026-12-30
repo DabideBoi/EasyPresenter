@@ -912,6 +912,8 @@ pub enum Command {
     Back,
     /// Toggles.
     Blank,
+    /// Blank, or not: what a button that says so asks for.
+    SetBlank(bool),
 }
 
 struct Inner {
@@ -1037,8 +1039,8 @@ impl Hub {
     fn apply_to(&self, inner: &mut Inner, command: Command, queued: i64) -> Result<Screen> {
         inner.acted += 1;
         let mut next = inner.live.clone();
-        let interrupts = matches!(command, Command::Show(_) | Command::Blank);
-        let moves = !matches!(command, Command::Blank);
+        let moves = !matches!(command, Command::Blank | Command::SetBlank(_));
+        let interrupts = !matches!(command, Command::Next | Command::Back);
         let shows = matches!(command, Command::Show(_));
         match command {
             Command::Show(item) => {
@@ -1051,6 +1053,7 @@ impl Hub {
             Command::Next => next.page += 1,
             Command::Back => next.page = next.page.saturating_sub(1),
             Command::Blank => next.blank = !next.blank,
+            Command::SetBlank(blank) => next.blank = blank,
         }
         // a Show reads the library anew; the rest keep to what is on screen
         let held = inner.held.as_ref().filter(|_| !shows);

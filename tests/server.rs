@@ -1586,3 +1586,58 @@ fn a_queued_file_missing_from_the_disk_is_said_and_the_screen_stays() {
     assert!(why["error"].as_str().unwrap().contains("missing"), "{why}");
     assert_eq!(s.hub.current().title, "John 3:16");
 }
+
+// ── Two phones ──
+
+#[test]
+fn blank_sets_what_the_button_says() {
+    let s = server();
+    let cookie = s.sign_in();
+    s.post("/api/show", &cookie, show_16());
+    let blank = |body: Value| s.post("/api/blank", &cookie, body).1["blank"].clone();
+    // two phones press BLANK together
+    assert_eq!(blank(json!({"blank": true})), true);
+    assert_eq!(blank(json!({"blank": true})), true);
+    assert_eq!(blank(json!({"blank": false})), false);
+    assert_eq!(blank(json!({"blank": false})), false);
+    // without a word it still toggles
+    assert_eq!(blank(json!({})), true);
+    assert_eq!(blank(Value::Null), false);
+}
+
+#[test]
+fn an_old_editor_does_not_overwrite_or_delete_another_phones_song() {
+    let s = server();
+    let cookie = s.sign_in();
+    let opened = json!({"was_title": "Song", "was_lyrics": "1. one"});
+    let edit = |id: i64, lyrics: &str, was: &Value| {
+        let mut body = was.clone();
+        (body["id"], body["title"], body["lyrics"]) = (json!(id), json!("Song"), json!(lyrics));
+        s.post("/api/hymns", &cookie, body)
+    };
+    let id = save_hymn(&s, &cookie, 1, "Song", "1. one");
+    // B adds a stanza, then A saves
+    assert_eq!(edit(id, "1. one\n\n2. two", &opened).0, 200);
+    let (status, body, _) = edit(id, "1. mine", &opened);
+    assert_eq!(status, 409);
+    assert!(body["error"].as_str().unwrap().contains("another phone"), "{body}");
+    // the same words again, as after a lost answer
+    assert_eq!(edit(id, "1. one\n\n2. two", &opened).0, 200);
+    let mut gone = opened.clone();
+    gone["id"] = json!(id);
+    assert_eq!(s.post("/api/hymns/delete", &cookie, gone.clone()).0, 409);
+    let path = format!("/api/hymns/{id}");
+    assert_eq!(json_of(&s, &path, &cookie)["lyrics"], "1. one\n\n2. two");
+    // B deletes the newest song and types a new one, which takes its number
+    assert_eq!(s.post("/api/hymns/delete", &cookie, json!({"id": id})).0, 200);
+    assert_eq!(save_hymn(&s, &cookie, 1, "Another", "1. new"), id);
+    assert_eq!(edit(id, "1. mine", &opened).0, 409);
+    assert_eq!(s.post("/api/hymns/delete", &cookie, gone).0, 409);
+    assert_eq!(json_of(&s, &path, &cookie)["title"], "Another");
+    // an editor that is up to date saves and deletes
+    let now = json!({"was_title": "Another", "was_lyrics": "1. new"});
+    assert_eq!(edit(id, "1. newer", &now).0, 200);
+    let now = json!({"id": id, "was_title": "Song", "was_lyrics": "1. newer"});
+    assert_eq!(s.post("/api/hymns/delete", &cookie, now).0, 200);
+}
+

@@ -18,6 +18,7 @@ use crate::reference::{Passage, parse};
 use crate::search::search;
 use crate::words;
 use crate::stage::{self, Player, Stage};
+use axum::body::Bytes;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, Uri, header, uri::Authority};
@@ -128,7 +129,7 @@ pub fn router(app: App) -> Router {
         .route("/api/media/play", post(media_play))
         .route("/api/media/pause", post(media_pause))
         .route("/api/media/seek", post(media_seek))
-        .route("/api/blank", post(|s: S| apply(s, Command::Blank)))
+        .route("/api/blank", post(blank))
         .route("/api/info", get(info))
         .route("/api/projector", post(projector))
         .route("/qr.svg", get(qr))
@@ -736,8 +737,12 @@ fn wanted_item(s: &Shared, wanted: Show) -> Answer<Item> {
     Ok(item)
 }
 
-async fn apply(State(shared): S, command: Command) -> Answer<Json<Screen>> {
-    changed(shared, command, 0).await
+/// `{"blank": true|false}` sets it, so two presses do not undo each other; anything else toggles.
+/// The body is read by hand: BLANK is never refused for it.
+async fn blank(State(shared): S, body: Bytes) -> Answer<Json<Screen>> {
+    let body = serde_json::from_slice::<serde_json::Value>(&body);
+    let wanted = body.ok().and_then(|body| body["blank"].as_bool());
+    changed(shared, wanted.map_or(Command::Blank, Command::SetBlank), 0).await
 }
 
 /// Applies a command, then brings the browser's tabs in line with it.
@@ -1165,6 +1170,28 @@ struct Edited {
     #[serde(default)]
     composer: String,
     lyrics: String,
+    #[serde(flatten)]
+    was: Opened,
+}
+
+/// The stored title and words an editor opened with, so it cannot undo another phone's work.
+/// A page from before this sends neither, and is not checked.
+#[derive(Deserialize)]
+struct Opened {
+    was_title: Option<String>,
+    was_lyrics: Option<String>,
+}
+
+impl Opened {
+    fn still(&self, stored: &Hymn) -> bool {
+        self.was_title.as_ref().is_none_or(|title| *title == stored.title)
+            && self.was_lyrics.as_ref().is_none_or(|lyrics| *lyrics == stored.lyrics)
+    }
+}
+
+fn changed_elsewhere() -> Fail {
+    let sentence = "This song was changed on another phone. Copy your words, then open it again.";
+    Fail(StatusCode::CONFLICT, sentence.into())
 }
 
 async fn save_hymn(State(shared): S, body: Body<Edited>) -> Answer<impl IntoResponse> {
@@ -1183,18 +1210,29 @@ async fn save_hymn(State(shared): S, body: Body<Edited>) -> Answer<impl IntoResp
         {
             return Err(bad("That is too long for one song."));
         }
-        let old = match edit.id {
-            0 => Hymn::default(),
-            id => stored_hymn(&s.app.lib, id).map_err(|_| bad("That hymn no longer exists."))?,
-        };
-        let hymn = Hymn {
-            title,
-            author: edit.author.trim().into(),
-            composer: edit.composer.trim().into(),
-            lyrics: edit.lyrics.trim().replace("\r\n", "\n"),
-            ..old
-        };
-        let id = s.app.lib.with(|db| hymns::save(db, &hymn))?;
+        // one lock from the look to the write, or another phone's save could come between
+        let id = s.app.lib.with(|db| {
+            let old = match edit.id {
+                0 => Hymn::default(),
+                id => match hymns::get(db, id)? {
+                    Some(old) => old,
+                    None => return Ok(Err(bad("That hymn no longer exists."))),
+                },
+            };
+            let typed = (&title, &edit.lyrics.trim().replace("\r\n", "\n"));
+            // the same words again, as after a lost answer, are no one else's change
+            if edit.id != 0 && !edit.was.still(&old) && typed != (&old.title, &old.lyrics) {
+                return Ok(Err(changed_elsewhere()));
+            }
+            let hymn = Hymn {
+                title: typed.0.clone(),
+                author: edit.author.trim().into(),
+                composer: edit.composer.trim().into(),
+                lyrics: typed.1.clone(),
+                ..old
+            };
+            Ok(Ok(hymns::save(db, &hymn)?))
+        })??;
         s.app.hub.refresh();
         // a title may now be shared, or no longer
         s.app.hub.queue_changed();
@@ -1206,19 +1244,24 @@ async fn save_hymn(State(shared): S, body: Body<Edited>) -> Answer<impl IntoResp
 #[derive(Deserialize)]
 struct Gone {
     id: i64,
+    #[serde(flatten)]
+    was: Opened,
 }
 
 async fn delete_hymn(State(shared): S, body: Body<Gone>) -> Answer<impl IntoResponse> {
-    let Json(Gone { id }) = body?;
+    let Json(Gone { id, was }) = body?;
     blocking(shared, move |s| {
         s.app.lib.with(|db| {
             // together, or a new song could take the number of one still queued
             let tx = db.transaction()?;
+            if hymns::get(&tx, id)?.is_some_and(|stored| !was.still(&stored)) {
+                return Ok(Err(changed_elsewhere()));
+            }
             hymns::delete(&tx, id)?;
             plan::source_gone(&tx, &Item::Hymn { id }, "This song was deleted.")?;
             tx.commit()?;
-            Ok(())
-        })?;
+            Ok(Ok(()))
+        })??;
         s.app.hub.refresh();
         s.app.hub.queue_changed();
         Ok(Json(json!({})))
