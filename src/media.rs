@@ -128,7 +128,8 @@ struct State {
 #[derive(Clone)]
 struct Tab {
     target: String,
-    youtube: bool,
+    /// The YouTube video it was opened for; `None` for Canva.
+    video: Option<String>,
 }
 
 struct Conn {
@@ -139,12 +140,46 @@ struct Conn {
 /// Where a slide show is: Canva's own counter, if it can be read, and the address's `#n`.
 type Position = (Option<(u32, u32)>, String);
 
-const PAUSE: &str = "window.command?.('pauseVideo'); document.querySelectorAll('video').forEach(v => v.pause())";
+const PAUSE: &str = "window.ep && (ep.hold = true); document.querySelectorAll('video').forEach(v => v.pause())";
 
-/// The watch page starts by itself, often only once it is seen; hold it until Play.
-const HOLD: &str = "window.held ?? (window.held = true, document.addEventListener('play', e => window.held && e.target.pause(), true));
-    document.querySelectorAll('video').forEach(v => v.pause())";
-
+/// Run in the watch page with the video's id. It alters nothing on the page: it listens to the
+/// video so that nothing starts before Play, the video never reaches its end (YouTube would start
+/// another one) and another video is paused at once. An advertisement is left alone, apart from
+/// the wait for Play. Returns the state, and why when it failed.
+const WATCH: &str = r#"(id => {
+    const moved = () => new URL(location.href).searchParams.get('v') !== id;
+    const ad = () => !!document.querySelector('.html5-video-player.ad-showing');
+    const pause = () => document.querySelectorAll('video').forEach(v => v.pause());
+    if (!window.ep) {
+        window.ep = { hold: true, ended: false };
+        document.addEventListener('play', e => { if (ep.hold || moved()) e.target.pause(); }, true);
+        document.addEventListener('timeupdate', e => {
+            const v = e.target;
+            if (moved()) return v.pause();
+            if (ad()) return;
+            ep.ended = v.duration - v.currentTime < 1;
+            if (ep.ended) v.pause();
+        }, true);
+        // if the end is reached all the same, YouTube must not hear of it
+        document.addEventListener('ended', e => { if (!ad()) { ep.ended = true; e.stopImmediatePropagation(); } }, true);
+    }
+    if (ep.hold || moved()) pause();
+    const failed = why => ['failed', why];
+    const shown = selector => [...document.querySelectorAll(selector)].find(e => e.checkVisibility() && e.innerText.trim());
+    const words = e => e.innerText.trim().replace(/\s+/g, ' ').slice(0, 150);
+    if (location.hostname.startsWith('consent.')) return failed('YouTube is asking for cookie consent instead of showing the video.');
+    if (location.hostname === 'accounts.google.com') return failed('YouTube is asking to sign in instead of showing the video.');
+    if (location.pathname.startsWith('/sorry')) return failed('YouTube is checking for a robot instead of showing the video.');
+    const wall = shown('ytd-consent-bump-v2-lightbox, ytd-player-error-message-renderer, yt-playability-error-supported-renderers, .ytp-error');
+    if (wall) return failed(`YouTube says: ${words(wall)}`);
+    if (!navigator.onLine) return failed('There is no internet connection.');
+    if (moved()) return failed('YouTube moved to another video, so it was paused.');
+    const v = document.querySelector('video');
+    if (!v) return [null];
+    if (v.error) return failed('YouTube could not play this video.');
+    if (ep.ended && !ad()) return ['ended'];
+    return [v.paused ? 'paused' : v.readyState < 3 ? 'loading' : 'playing'];
+})"#;
 impl Conn {
     async fn call(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<Value> {
         self.last += 1;
@@ -192,21 +227,44 @@ impl Conn {
         Ok(serde_json::from_value(self.run(session, POSITION).await?)?)
     }
 
-    /// `None` until the player has answered, or the watch page has a video. The flag says which page.
-    async fn probe(&mut self, session: &str) -> Result<(bool, Option<Video>)> {
-        const PROBE: &str = r#"location.pathname === '/youtube.html' ? [false, window.state ?? null]
-            : [true, (v => !v ? null : v.error ? 'error' : v.ended ? 'ended' : v.paused ? 'paused'
-                : v.readyState < 3 ? 'loading' : 'playing')(document.querySelector('video'))]"#;
-        let (watch, state): (bool, Option<String>) = serde_json::from_value(self.run(session, PROBE).await?)?;
-        let video = state.map(|state| match state.as_str() {
+    /// `None` until the page has a video.
+    async fn watch(&mut self, session: &str, id: &str) -> Result<Option<Video>> {
+        // the id is 11 safe characters, checked by `load`
+        let value = self.run(session, &format!("{WATCH}('{id}')")).await?;
+        let (state, why): (Option<String>, Option<String>) = match value.as_array().map(Vec::as_slice) {
+            Some([state]) => (serde_json::from_value(state.clone())?, None),
+            _ => serde_json::from_value(value)?,
+        };
+        Ok(state.map(|state| match state.as_str() {
             "playing" => Video::Playing,
             "paused" => Video::Paused,
             "ended" => Video::Ended,
             "loading" => Video::Loading,
-            "error:100" => Video::Failed("This video was removed or is private (YouTube error 100).".into()),
-            other => Video::Failed(format!("YouTube cannot play this video ({other}).")),
-        });
-        Ok((watch, video))
+            _ => Video::Failed(why.unwrap_or_default()),
+        }))
+    }
+
+    /// Full screen by the player's own `f` key, as a person would; failing that, by asking the
+    /// player. Only the tab in front can do it.
+    async fn full_screen(&mut self, session: &str) -> Result<()> {
+        for attempt in 0..3 {
+            if attempt < 2 {
+                if self.run(session, "!!document.fullscreenElement").await? == true {
+                    return Ok(());
+                }
+                press(self, session, "f", "KeyF", 70).await?;
+            } else {
+                self.run(session, "void document.querySelector('#movie_player')?.requestFullscreen()").await?;
+            }
+            let end = Instant::now() + Duration::from_millis(900);
+            while Instant::now() < end {
+                if self.run(session, "!!document.fullscreenElement").await? == true {
+                    return Ok(());
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        }
+        Err("The video could not be shown full screen.".into())
     }
 
     /// Ids and addresses of the open tabs.
@@ -240,7 +298,9 @@ impl Conn {
             .pages()
             .await?
             .into_iter()
-            .partition(|(_, url)| parse_link(url).is_some() || path(url) == "/youtube.html");
+            .partition(|(_, url)| {
+                parse_link(url).is_some() || cfg!(debug_assertions) && path(url) == "/stand-in/watch"
+            });
         if others.is_empty() && !media.is_empty() {
             self.create_tab().await?; // closing the last tab would close the browser
         }
@@ -251,7 +311,7 @@ impl Conn {
     }
 
     /// Opens `url` in a background tab and waits until it is fit to be seen.
-    async fn fill(&mut self, target: &str, url: &str, youtube: bool) -> Result<()> {
+    async fn fill(&mut self, target: &str, url: &str, video: Option<&str>) -> Result<()> {
         let session = self.attach(target).await?;
         let reply = self.call(Some(&session), "Page.navigate", json!({ "url": url })).await?;
         if let Some(error) = reply["errorText"].as_str() {
@@ -260,17 +320,12 @@ impl Conn {
         // Errors while waiting are the page changing under us; the caller's limit ends a dead one.
         let mut since = None;
         loop {
-            if youtube {
-                match self.probe(&session).await {
-                    Ok((watch, Some(video))) => {
-                        if let Video::Failed(why) = video {
-                            return Err(why.into());
-                        }
-                        if watch {
-                            let _ = self.run(&session, HOLD).await;
-                        }
-                        // A refusal to embed can follow "ready", and the watch page rebuilds its video.
-                        if since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(if watch { 2 } else { 1 }) {
+            if let Some(id) = video {
+                match self.watch(&session, id).await {
+                    Ok(Some(Video::Failed(why))) => return Err(why.into()),
+                    Ok(Some(state)) if state != Video::Loading => {
+                        // The page rebuilds its video, and a refusal can follow it.
+                        if since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(2) {
                             return Ok(());
                         }
                     }
@@ -375,17 +430,23 @@ impl Browser {
                 if parse_link(url).as_ref() == Some(media)
                     || cfg!(debug_assertions) && url.starts_with(&format!("{local}/")) =>
             {
-                self.put_up(url, false).await
+                self.put_up(url, None).await
             }
             Media::YouTube { id, start } if is_video_id(id) => {
-                self.put_up(&format!("{local}/youtube.html?v={id}&start={start}"), true).await
+                // the tests' stand-in watch page; a release build takes only YouTube's
+                let site = if cfg!(debug_assertions) && local.ends_with("/stand-in") {
+                    local
+                } else {
+                    "https://www.youtube.com"
+                };
+                self.put_up(&format!("{site}/watch?v={id}&t={start}s"), Some(id)).await
             }
             _ => Err("not a Canva or YouTube link".into()),
         }
     }
 
     /// Makes `url` the media tab, unless the projector or another load is asked for meanwhile.
-    async fn put_up(&self, url: &str, youtube: bool) -> Result<()> {
+    async fn put_up(&self, url: &str, video: Option<&str>) -> Result<()> {
         self.0.stop_loading.send_replace(());
         let mut stop = self.0.stop_loading.subscribe();
         let deadline = Instant::now() + LOAD;
@@ -398,8 +459,8 @@ impl Browser {
         let filled = tokio::select! {
             biased;
             _ = stop.changed() => Err("loading was stopped".into()),
-            filled = timeout_at(deadline, conn.fill(&target, url, youtube)) => filled.unwrap_or_else(|_| {
-                Err(if youtube {
+            filled = timeout_at(deadline, conn.fill(&target, url, video)) => filled.unwrap_or_else(|_| {
+                Err(if video.is_some() {
                     "YouTube did not answer. Check the internet."
                 } else {
                     "The page took too long to load. Check the internet."
@@ -412,7 +473,7 @@ impl Browser {
             if stop.has_changed()? {
                 return Err("loading was stopped".into());
             }
-            state.replace(Tab { target: target.clone(), youtube });
+            state.replace(Tab { target: target.clone(), video: video.map(String::from) });
             Ok(())
         });
         if result.is_err() {
@@ -427,8 +488,12 @@ impl Browser {
 
     pub async fn show_media(&self) -> Result<()> {
         within(COMMAND, async {
-            let (mut conn, tab, _) = self.media().await?;
+            let (mut conn, tab, session) = self.media().await?;
             conn.activate(&tab.target).await?;
+            if let Some(id) = &tab.video {
+                conn.watch(&session, id).await?;
+                self.full_screen(&mut conn, &session).await?;
+            }
             self.close_old(&mut conn).await;
             Ok(())
         })
@@ -449,16 +514,30 @@ impl Browser {
                 })
                 .await;
             }
-            let pages = conn.pages().await?;
-            let (projector, _) = pages
-                .iter()
-                .find(|(_, url)| path(url) == "/projector")
-                .ok_or("The projector page is not open.")?;
-            conn.activate(projector).await?;
+            self.to_projector(&mut conn).await?;
             self.close_old(&mut conn).await;
             Ok(())
         })
         .await
+    }
+
+    async fn to_projector(&self, conn: &mut Conn) -> Result<()> {
+        let pages = conn.pages().await?;
+        let (projector, _) = pages
+            .iter()
+            .find(|(_, url)| path(url) == "/projector")
+            .ok_or("The projector page is not open.")?;
+        conn.activate(projector).await
+    }
+
+    /// The ordinary watch page, with its comments, must never stay in front.
+    async fn full_screen(&self, conn: &mut Conn, session: &str) -> Result<()> {
+        let filled = conn.full_screen(session).await;
+        if filled.is_err() {
+            conn.run(session, PAUSE).await?;
+            self.to_projector(conn).await?;
+        }
+        filled
     }
 
     pub async fn next(&self) -> Result<()> {
@@ -473,7 +552,7 @@ impl Browser {
         within(COMMAND, async {
             let _turn = self.0.pressing.lock().await;
             let (mut conn, tab, session) = self.media().await?;
-            if tab.youtube {
+            if tab.video.is_some() {
                 return Ok(()); // no slides; on the watch page the arrows would seek
             }
             let forward = key == "ArrowRight";
@@ -483,7 +562,7 @@ impl Browser {
             if forward && before.0.is_some_and(|(current, total)| current >= total) {
                 return Ok(());
             }
-            press(&mut conn, &session, key, code).await?;
+            press(&mut conn, &session, key, key, code).await?;
             // Wait to see it move. An animation step changes nothing, hence the limit.
             let end = Instant::now() + Duration::from_secs(1);
             while Instant::now() < end {
@@ -496,7 +575,7 @@ impl Browser {
             // With no `#n` either there is nothing to judge by, so the press stands.
             // shortcut: an animation step is undone when the counter is unreadable, fix the selector if Canva renames it
             if forward && before.0.is_none() && !before.1.is_empty() {
-                press(&mut conn, &session, "ArrowLeft", 37).await?;
+                press(&mut conn, &session, "ArrowLeft", "ArrowLeft", 37).await?;
             }
             Ok(())
         })
@@ -505,7 +584,7 @@ impl Browser {
 
     pub async fn slide(&self) -> Result<Option<Slide>> {
         within(COMMAND, async {
-            if self.state().media.as_ref().is_none_or(|tab| tab.youtube) {
+            if self.state().media.as_ref().is_none_or(|tab| tab.video.is_some()) {
                 return Ok(None);
             }
             let (mut conn, _, session) = self.media().await?;
@@ -518,46 +597,69 @@ impl Browser {
     /// `None` when the item is not a video.
     pub async fn video(&self) -> Result<Option<Video>> {
         within(COMMAND, async {
-            if !self.state().media.as_ref().is_some_and(|tab| tab.youtube) {
+            if self.state().media.as_ref().is_none_or(|tab| tab.video.is_none()) {
                 return Ok(None);
             }
-            let (mut conn, _, session) = self.media().await?;
-            Ok(Some(conn.probe(&session).await?.1.unwrap_or(Video::Loading)))
+            let (mut conn, tab, session) = self.media().await?;
+            let id = tab.video.ok_or("no video is loaded")?;
+            Ok(Some(conn.watch(&session, &id).await?.unwrap_or(Video::Loading)))
         })
         .await
     }
 
     pub async fn play(&self) -> Result<()> {
-        self.command("command('playVideo')", "window.held = false; v.play()").await
+        within(COMMAND, async {
+            let (mut conn, session, state) = self.video_tab().await?;
+            if let Video::Failed(why) = state {
+                return Err(why.into());
+            }
+            if conn.run(&session, "document.hidden").await? == true {
+                return Err("Show the video before playing it.".into());
+            }
+            self.full_screen(&mut conn, &session).await?;
+            conn.run(&session, "ep.hold = false; void document.querySelector('video')?.play()").await?;
+            Ok(())
+        })
+        .await
     }
 
     pub async fn pause(&self) -> Result<()> {
-        self.command("command('pauseVideo')", "v.pause()").await
+        within(COMMAND, async {
+            let (mut conn, session, _) = self.video_tab().await?;
+            conn.run(&session, PAUSE).await?;
+            Ok(())
+        })
+        .await
     }
 
+    /// Never to the very end, which would start another video.
     pub async fn seek(&self, seconds: f64) -> Result<()> {
         if !seconds.is_finite() {
             return Err("not a time".into());
         }
         let seconds = seconds.max(0.0);
-        let player = format!("command('seekTo', [{seconds}, true])");
-        self.command(&player, &format!("v.currentTime = {seconds}")).await
-    }
-
-    /// `player` uses `web/youtube.js`; `watch` acts on the watch page's video `v`.
-    async fn command(&self, player: &str, watch: &str) -> Result<()> {
-        let script = format!(
-            "location.pathname === '/youtube.html' ? {player} : void (v => {{ {watch} }})(document.querySelector('video'))"
-        );
         within(COMMAND, async {
-            let (mut conn, tab, session) = self.media().await?;
-            if !tab.youtube {
-                return Err("no video is loaded".into());
+            let (mut conn, session, _) = self.video_tab().await?;
+            let script = format!(
+                "document.querySelector('.html5-video-player.ad-showing') ? false : (v => {{
+                    v.currentTime = Math.max(0, Math.min({seconds}, v.duration - 2 || {seconds}));
+                    return true;
+                }})(document.querySelector('video'))"
+            );
+            if conn.run(&session, &script).await? != true {
+                return Err("An advertisement is playing. Try again when it ends.".into());
             }
-            conn.run(&session, &script).await?;
             Ok(())
         })
         .await
+    }
+
+    /// The video's tab with the listeners in place.
+    async fn video_tab(&self) -> Result<(Conn, String, Video)> {
+        let (mut conn, tab, session) = self.media().await?;
+        let id = tab.video.ok_or("no video is loaded")?;
+        let state = conn.watch(&session, &id).await?.unwrap_or(Video::Loading);
+        Ok((conn, session, state))
     }
 
     /// JPEG of the media tab.
@@ -573,14 +675,17 @@ impl Browser {
 
     /// Canva's sign-in page, in front, in place of the media tab.
     pub async fn open_canva_login(&self) -> Result<()> {
-        self.put_up("https://www.canva.com/login", false).await?;
+        self.put_up("https://www.canva.com/login", None).await?;
         self.show_media().await
     }
 }
 
-async fn press(conn: &mut Conn, session: &str, key: &str, code: u32) -> Result<()> {
+async fn press(conn: &mut Conn, session: &str, key: &str, code: &str, number: u32) -> Result<()> {
     for kind in ["keyDown", "keyUp"] {
-        let params = json!({ "type": kind, "key": key, "code": key, "windowsVirtualKeyCode": code });
+        let mut params = json!({ "type": kind, "key": key, "code": code, "windowsVirtualKeyCode": number });
+        if key.len() == 1 && kind == "keyDown" {
+            params["text"] = key.into();
+        }
         conn.call(Some(session), "Input.dispatchKeyEvent", params).await?;
     }
     Ok(())

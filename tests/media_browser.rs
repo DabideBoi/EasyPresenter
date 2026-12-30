@@ -32,48 +32,47 @@ const PROJECTOR: &str = r#"<!DOCTYPE html><script>
 document.onvisibilitychange = () => fetch('/report/projector-' + document.visibilityState);
 </script>"#;
 
-/// Stands in for YouTube's player inside the real `web/youtube.js`: it answers the messages
-/// the page posts. The id picks how it behaves.
-const FAKE_PLAYER: &str = r#"<script>
-{ // its names must not clash with youtube.js
-const port = new MessageChannel().port1;
-Object.defineProperty(HTMLIFrameElement.prototype, 'contentWindow', { get: () => port });
-const id = new URLSearchParams(location.search).get('v');
-const say = s => fetch('/report/' + encodeURIComponent(s));
-const send = (data, origin = 'https://www.youtube.com', source = port) =>
-  dispatchEvent(new MessageEvent('message', { data: JSON.stringify(data), origin, source }));
-port.postMessage = (text, origin) => {
-  const m = JSON.parse(text);
-  say('post ' + origin + ' ' + text);
-  if (id === 'silent00000') return;
-  if (m.event === 'listening') {
-    send({ event: 'onError', info: 150 }, 'https://evil.example');
-    send({ event: 'onError', info: 150 }, undefined, window);
-    send({ event: 'onReady', info: null });
-  }
-  if (id === 'forbidden00' && m.func === 'addEventListener' && m.args[0] === 'onError') send({ event: 'onError', info: 150 });
-  if (id === 'removed0000' && m.func === 'addEventListener' && m.args[0] === 'onError') send({ event: 'onError', info: 100 });
-  if (m.func === 'playVideo') send({ event: 'onStateChange', info: 1 });
-  if (m.func === 'pauseVideo') send({ event: 'infoDelivery', info: { playerState: 2 } });
+/// Stands in for YouTube's watch page: it starts by itself, loads at `t`, goes full screen on
+/// `f` and moves to another video when its own ends. The id picks how it misbehaves.
+const WATCH: &str = r#"<!DOCTYPE html><div id="movie_player" class="html5-video-player"><video></video></div><script>
+const query = new URLSearchParams(location.search), id = query.get('v');
+const say = s => fetch('/report/' + s), v = document.querySelector('video'), player = movie_player;
+/** silence, so that length, position and the end are real */
+const clip = seconds => {
+  const n = seconds * 8000, b = new DataView(new ArrayBuffer(44 + n));
+  const text = (at, t) => [...t].forEach((c, i) => b.setUint8(at + i, c.charCodeAt(0)));
+  text(0, 'RIFF'); b.setUint32(4, 36 + n, true); text(8, 'WAVEfmt '); b.setUint32(16, 16, true);
+  b.setUint16(20, 1, true); b.setUint16(22, 1, true); b.setUint32(24, 8000, true); b.setUint32(28, 8000, true);
+  b.setUint16(32, 1, true); b.setUint16(34, 8, true); text(36, 'data'); b.setUint32(40, n, true);
+  for (let i = 0; i < n; i++) b.setUint8(44 + i, 128);
+  return URL.createObjectURL(new Blob([b], { type: 'audio/wav' }));
 };
-window.leave = url => { say(url); location.replace('/watch'); };
+const feature = () => {
+  player.classList.remove('ad-showing');
+  v.src = clip(130);
+  v.addEventListener('loadedmetadata', () => v.currentTime = parseInt(query.get('t')) || 0, { once: true });
+};
+if (id === 'botcheck000') {
+  player.innerHTML = '<div class="ytp-error">Sign in to confirm you are not a bot</div>';
+} else {
+  if (id === 'advert00000') { player.classList.add('ad-showing'); v.src = clip(4); } else feature();
+  v.play();
+  setTimeout(() => v.play(), 1500);
 }
-</script>"#;
-
-/// The normal watch page as YouTube behaves: it wants to start by itself, loads nothing while
-/// in the background, and tries again if stopped.
-const WATCH: &str = r#"<!DOCTYPE html><video muted></video><canvas></canvas><script>
-const say = s => fetch('/report/' + s);
-const v = document.querySelector('video'), cv = document.querySelector('canvas');
-cv.getContext('2d').fillRect(0, 0, 9, 9);
-Object.defineProperty(v, 'currentTime', { set: t => say('watch-seek-' + t) });
-v.onplaying = () => v.paused || say('watch-playing');
-v.onpause = () => say('watch-paused');
-const show = () => { if (document.visibilityState === 'visible') v.srcObject ??= cv.captureStream(5); };
-document.onvisibilitychange = show;
-v.play();
-setTimeout(() => v.play(), 2500);
-show();
+v.addEventListener('seeked', () => say('at-second-' + Math.round(v.currentTime)));
+v.addEventListener('playing', () => v.paused || say('playing'));
+v.addEventListener('pause', () => say('paused'));
+v.addEventListener('ended', () => {
+  if (player.classList.contains('ad-showing')) { say('ad-over'); feature(); v.play(); return; }
+  history.pushState(null, '', '?v=nextvideo00'); say('moved-on'); v.src = clip(30); v.play();
+});
+v.addEventListener('playing', () => {
+  if (id === 'moves000000') setTimeout(() => history.pushState(null, '', '?v=nextvideo00'), 500);
+  if (id === 'offline0000') Object.defineProperty(navigator, 'onLine', { get: () => false });
+});
+if (id === 'nofull00000') document.documentElement.requestFullscreen = player.requestFullscreen = () => Promise.reject();
+addEventListener('keydown', e => { if (e.key === 'f') document.documentElement.requestFullscreen(); });
+document.addEventListener('fullscreenchange', () => say(document.fullscreenElement ? 'full-screen' : 'windowed'));
 </script>"#;
 
 struct Chromium(Child);
@@ -116,19 +115,8 @@ async fn serve() -> (String, Log) {
     let app = Router::new()
         .route("/projector", get(|| async { Html(PROJECTOR) }))
         .route("/slides", get(|| async { Html(SLIDES) }))
-        .route("/youtube.html", get(|| async {
-            let page = include_str!("../web/youtube.html");
-            Html(page.replace("<script src=", &format!("{FAKE_PLAYER}<script src=")))
-        }))
-        .route("/youtube.js", get(|| async {
-            ([("content-type", "text/javascript")], include_str!("../web/youtube.js"))
-        }))
-        .route("/watch", get(|| async { Html(WATCH) }))
+        .route("/stand-in/watch", get(|| async { Html(WATCH) }))
         .route("/hang", get(std::future::pending::<()>))
-        .route("/real/youtube.html", get(|| async { Html(include_str!("../web/youtube.html")) }))
-        .route("/real/youtube.js", get(|| async {
-            ([("content-type", "text/javascript")], include_str!("../web/youtube.js"))
-        }))
         .route("/report/{what}", get(|State(log): State<Log>, Seg(what): Seg<String>| async move {
             log.lock().unwrap().push(what);
         }))
@@ -203,32 +191,6 @@ async fn drives_slides_video_and_tabs() {
     assert_eq!(at(&b).await, Some((1, 3)));
 }
 
-#[tokio::test]
-#[ignore = "needs Chromium"]
-async fn youtube_page_takes_only_an_id() {
-    let (local, _) = serve().await;
-    let dump = async |query: &str| {
-        let profile = tempfile::tempdir().unwrap();
-        let out = tokio::process::Command::new("chromium")
-            .args(["--headless=new", "--dump-dom", "--password-store=basic"])
-            .arg("--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1")
-            .arg(format!("--user-data-dir={}", profile.path().display()))
-            .arg(format!("{local}/real/youtube.html?{query}"))
-            .kill_on_drop(true)
-            .output();
-        let out = tokio::time::timeout(Duration::from_secs(30), out).await.unwrap().unwrap();
-        String::from_utf8(out.stdout).unwrap()
-    };
-    let good = dump("v=aqz-KE-bpKQ&start=90").await;
-    assert!(
-        good.contains(r#"src="https://www.youtube.com/embed/aqz-KE-bpKQ?enablejsapi=1&amp;start=90""#),
-        "{good}"
-    );
-    for bad in ["v=%22%3E%3Cimg%20src%3Dx%3E", "v=aqz-KE-bpK", "v=../../watch01", ""] {
-        let dom = dump(bad).await;
-        assert!(!dom.contains("<iframe") && !dom.contains("<img"), "{bad}: {dom}");
-    }
-}
 
 fn video(id: &str) -> Media {
     Media::YouTube { id: id.into(), start: 30 }
@@ -280,64 +242,99 @@ async fn without_a_counter_next_never_leaves_the_end_screen() {
 
 #[tokio::test]
 #[ignore = "needs Chromium"]
-async fn youtube_states_and_the_watch_page() {
+async fn every_video_plays_full_screen_on_its_watch_page() {
     let (local, log) = serve().await;
+    let stand_in = format!("{local}/stand-in");
+    let profile = tempfile::tempdir().unwrap();
+    let _chromium = chromium(profile.path(), &format!("{local}/projector"));
+    let b = connect(profile.path()).await;
+    let count = |what: &str| log.lock().unwrap().iter().filter(|s| *s == what).count();
+
+    let media = Media::YouTube { id: "aqz-KE-bpKQ".into(), start: 120 };
+    b.load(&media, &stand_in).await.unwrap();
+    assert_eq!(b.video().await.unwrap(), Some(Video::Paused));
+    assert_eq!(b.play().await.unwrap_err().to_string(), "Show the video before playing it.");
+
+    b.show_media().await.unwrap();
+    wait_for(&log, "full-screen").await;
+    wait_for(&log, "at-second-120").await; // nothing loads before the tab is seen
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(b.video().await.unwrap(), Some(Video::Paused)); // until Play
+    b.play().await.unwrap();
+    wait_video(&b, Video::Playing).await;
+    b.pause().await.unwrap();
+    wait_video(&b, Video::Paused).await;
+
+    // away and back: full screen again
+    b.show_projector().await.unwrap();
+    wait_for(&log, "projector-visible").await;
+    log.lock().unwrap().clear();
+    b.show_media().await.unwrap();
+    wait_for(&log, "full-screen").await;
+
+    // the end, reached by seeking past it, goes nowhere
+    b.seek(10_000.0).await.unwrap();
+    wait_for(&log, "at-second-128").await;
+    b.play().await.unwrap();
+    wait_video(&b, Video::Ended).await;
+    sleep(Duration::from_secs(3)).await;
+    assert_eq!(count("moved-on"), 0);
+    assert_eq!(b.video().await.unwrap(), Some(Video::Ended));
+    b.seek(5.0).await.unwrap();
+    wait_video(&b, Video::Paused).await;
+    assert_eq!(b.slide().await.unwrap(), None);
+    b.next().await.unwrap(); // nothing to do for a video
+}
+
+#[tokio::test]
+#[ignore = "needs Chromium"]
+async fn a_watch_page_that_misbehaves_is_stopped() {
+    let (local, log) = serve().await;
+    let stand_in = format!("{local}/stand-in");
     let profile = tempfile::tempdir().unwrap();
     let _chromium = chromium(profile.path(), &format!("{local}/projector"));
     let b = connect(profile.path()).await;
 
-    b.load(&video("aqz-KE-bpKQ"), &local).await.unwrap();
+    // a page in the way of the video is named, and nothing is put up
+    let error = b.load(&video("botcheck000"), &stand_in).await.unwrap_err().to_string();
+    assert!(error.contains("Sign in to confirm you are not a bot"), "{error}");
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(tabs(profile.path()).len(), 1);
+
+    // another video in the same tab is paused at once
+    b.load(&video("moves000000"), &stand_in).await.unwrap();
     b.show_media().await.unwrap();
-    wait_video(&b, Video::Paused).await;
     b.play().await.unwrap();
-    wait_video(&b, Video::Playing).await;
-    b.pause().await.unwrap();
-    wait_video(&b, Video::Paused).await;
-    b.seek(75.5).await.unwrap();
-    for message in [
-        r#"{"event":"listening","id":1,"channel":"widget"}"#,
-        r#"{"event":"command","func":"addEventListener","args":["onStateChange"]}"#,
-        r#"{"event":"command","func":"playVideo","args":[]}"#,
-        r#"{"event":"command","func":"pauseVideo","args":[]}"#,
-        r#"{"event":"command","func":"seekTo","args":[75.5,true]}"#,
-    ] {
-        wait_for(&log, &format!("post https://www.youtube.com {message}")).await;
-    }
-    assert_eq!(b.slide().await.unwrap(), None);
-    b.next().await.unwrap(); // nothing to do for a video
+    wait_for(&log, "playing").await;
+    sleep(Duration::from_millis(1500)).await;
+    assert_eq!(log.lock().unwrap().last().unwrap(), "paused");
+    let moved = Video::Failed("YouTube moved to another video, so it was paused.".into());
+    assert_eq!(b.video().await.unwrap(), Some(moved));
+    assert!(b.play().await.is_err());
 
-    // a video that cannot be played is not put up, and the last one stays
-    let error = b.load(&video("removed0000"), &local).await.unwrap_err().to_string();
-    assert!(error.contains("100"), "{error}");
-    let started = Instant::now();
-    let error = b.load(&video("silent00000"), &local).await.unwrap_err().to_string();
-    assert_eq!(error, "YouTube did not answer. Check the internet.");
-    assert!(started.elapsed() < Duration::from_secs(23));
-    assert_eq!(tabs(profile.path()).len(), 2, "{:?}", tabs(profile.path()));
-
-    // embedding forbidden: the watch page, paused until asked
-    log.lock().unwrap().clear();
-    b.load(&video("forbidden00"), &local).await.unwrap();
-    wait_for(&log, "https://www.youtube.com/watch?v=forbidden00&t=30s").await;
-    wait_video(&b, Video::Paused).await;
+    b.load(&video("offline0000"), &stand_in).await.unwrap();
     b.show_media().await.unwrap();
-    sleep(Duration::from_secs(2)).await;
-    // nothing starts until Play is pressed
+    b.play().await.unwrap();
+    wait_video(&b, Video::Failed("There is no internet connection.".into())).await;
+
+    // an advertisement is left to run, and its end is not the video's
+    log.lock().unwrap().clear();
+    b.load(&video("advert00000"), &stand_in).await.unwrap();
+    b.show_media().await.unwrap();
     assert_eq!(b.video().await.unwrap(), Some(Video::Paused));
-    assert!(!log.lock().unwrap().iter().any(|s| s == "watch-playing"));
-    log.lock().unwrap().clear();
-    b.play().await.unwrap();
-    wait_for(&log, "watch-playing").await;
-    wait_video(&b, Video::Playing).await;
-    b.pause().await.unwrap();
-    wait_for(&log, "watch-paused").await;
-    b.seek(75.0).await.unwrap();
-    wait_for(&log, "watch-seek-75").await;
+    assert!(b.seek(60.0).await.unwrap_err().to_string().contains("advertisement"));
     b.play().await.unwrap();
     wait_video(&b, Video::Playing).await;
+    sleep(Duration::from_secs(5)).await;
+    wait_for(&log, "ad-over").await;
+    assert_eq!(b.video().await.unwrap(), Some(Video::Playing));
+
+    // no full screen, no ordinary page on the projector
+    b.load(&video("nofull00000"), &stand_in).await.unwrap();
     log.lock().unwrap().clear();
-    b.show_projector().await.unwrap();
-    wait_for(&log, "watch-paused").await;
+    let error = b.show_media().await.unwrap_err().to_string();
+    assert_eq!(error, "The video could not be shown full screen.");
+    wait_for(&log, "projector-visible").await;
 }
 
 #[tokio::test]
@@ -385,7 +382,7 @@ async fn a_restarted_program_closes_leftover_video() {
     let profile = tempfile::tempdir().unwrap();
     let _chromium = chromium(profile.path(), &format!("{local}/projector"));
     let b = connect(profile.path()).await;
-    b.load(&video("aqz-KE-bpKQ"), &local).await.unwrap();
+    b.load(&video("aqz-KE-bpKQ"), &format!("{local}/stand-in")).await.unwrap();
     assert_eq!(tabs(profile.path()).len(), 2);
     drop(b);
     connect(profile.path()).await;
