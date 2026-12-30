@@ -97,7 +97,9 @@ fn run() -> Result<()> {
     };
     let lib = Arc::new(Library::open(&file).map_err(unusable)?);
     let today: String =
-        lib.with(|db| Ok(db.query_row("SELECT date('now', 'localtime')", [], |r| r.get(0))?))?;
+        lib
+        .with(|db| Ok(db.query_row("SELECT date('now', 'localtime')", [], |r| r.get(0))?))
+        .map_err(unusable)?;
     // the church service matters more than today's copy
     if let Err(e) = lib.backup(&data.join("backups"), &today) {
         eprintln!("easypresenter: the backup failed: {e}");
@@ -122,7 +124,7 @@ fn run() -> Result<()> {
         projector: projector.clone(),
         follow_url: format!("http://{ip}:{port}/"),
     };
-    let pin_needed = Auth::new(lib.clone()).setup_needed()?;
+    let pin_needed = Auth::new(lib.clone()).setup_needed().map_err(unusable)?;
     // outside the runtime: the sleep blocker makes blocking calls of its own
     let _awake = platform::keep_awake();
 

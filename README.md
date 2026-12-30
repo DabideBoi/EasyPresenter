@@ -50,7 +50,7 @@ The address can change if the router gives the computer a new one. Reserving the
 1. Close the projector from the control page's settings.
 2. Press **Ctrl+C** in the program's window.
 
-Do not just close the window. On Windows that can leave the projector open; **Alt+F4** closes it.
+Do not close the program's window instead: on Windows the projector can then stay open. If that happens, click the projector and press **Alt+F4**.
 
 ## If something is wrong
 
