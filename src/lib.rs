@@ -1,3 +1,4 @@
+pub mod files;
 pub mod words;
 pub mod saved;
 pub mod music;

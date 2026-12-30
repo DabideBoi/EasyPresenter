@@ -858,3 +858,24 @@ fn a_load_names_the_queue_item_only_when_it_came_from_the_queue() {
     until("on screen", || s.media()["up"] == true);
     assert_eq!(s.queue()["on"], id);
 }
+
+#[test]
+fn the_queue_goes_from_media_to_a_file_and_back() {
+    let s = server();
+    std::fs::create_dir_all(s._dir.path().join("files")).unwrap();
+    std::fs::write(s._dir.path().join("files/p.png"), b"bytes").unwrap();
+    let listed = "INSERT INTO files(file, name) VALUES ('p.png', 'Picnic')";
+    s.lib.with(|db| Ok(db.execute_batch(listed)?)).unwrap();
+    assert_eq!(s.post("/api/queue/add", json!({"link": VIDEO, "name": "Sermon"})).0, 200);
+    assert_eq!(s.post("/api/queue/add", json!({"file": "p.png"})).0, 200);
+    let show = |id: u32| assert_eq!(s.post("/api/queue/show", json!({"id": id})).0, 200);
+    show(1);
+    until("video up", || s.media()["up"] == true);
+    show(2);
+    until("the projector page is back", || s.fake.front() == "projector");
+    let screen = s.screen();
+    assert_eq!((&screen["kind"], &screen["media"]), (&json!("file"), &Value::Null));
+    show(1);
+    until("video up again", || s.media()["up"] == true);
+    assert_eq!(s.screen()["file"], Value::Null);
+}

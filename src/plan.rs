@@ -1,6 +1,7 @@
 //! The queue: the line-up for a service.
 
 use crate::Result;
+use crate::files;
 use crate::library::Library;
 use crate::live::{Item, Live, render};
 use crate::media::Media;
@@ -36,6 +37,8 @@ pub fn about(item: Option<&Item>) -> &'static str {
         Some(Item::Passage { .. }) => "Verses · ready offline",
         Some(Item::Hymn { .. }) => "Hymn · ready offline",
         Some(Item::Definition { .. }) => "Word · ready offline",
+        Some(Item::File { file }) if files::is_video(file) => "Video · ready offline",
+        Some(Item::File { .. }) => "Picture · ready offline",
         Some(Item::Media { media: Media::Canva { .. }, .. }) => "Canva · needs internet",
         Some(Item::Media { media: Media::YouTube { .. }, .. }) => "YouTube · needs internet",
         Some(_) => "Item",

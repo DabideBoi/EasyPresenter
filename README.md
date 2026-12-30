@@ -10,6 +10,7 @@ It can:
 - let others follow along on their phones
 - show hymns, and play their accompaniment on the church computer
 - show Canva designs and YouTube videos (these two need internet)
+- show your own pictures and videos
 - show musicians the whole song with its chords
 - show the Greek or Hebrew words behind a verse, and their meanings
 
@@ -80,7 +81,7 @@ These two need internet. Under **Add media** on the control page, press **Canva*
 
 ## Lining up a service
 
-Press **Add to queue** beside **Show**, under a verse preview, a hymn preview, a definition, or a Canva or YouTube link. The queue can be prepared before the service and is still there after a restart. It holds 200 items.
+Press **Add to queue** beside **Show**, under a verse preview, a hymn preview, a definition, a Canva or YouTube link, or a file. The queue can be prepared before the service and is still there after a restart. It holds 200 items.
 
 - **See it:** press **Queue** at the top of the control page. Use **▲** and **▼** to change the order, **✕** to remove one item, and **Clear all** to empty it. **▲ Search** takes you back.
 - **During the service:** press **Next** at the top, which names the item it will show. It follows the item you last showed from the queue. **NEXT** and **BACK** at the bottom still move inside the item on screen. You can also tap any item in the queue.
@@ -88,6 +89,18 @@ Press **Add to queue** beside **Show**, under a verse preview, a hymn preview, a
 - If an item cannot be shown (a deleted song, no internet), the page says why. Press **Next** again to go on.
 
 Two hymns with the same title are shown with the name of their tune.
+
+## Your own pictures and videos
+
+Under **Add media**, press **Local file**, choose a picture or video on the phone or computer you are holding, give it a name if you like, and press **Add**. It is copied to the church computer, so showing it later needs no internet. Keep the page open until the copy is finished. **Cancel** stops it.
+
+- **What is accepted:** JPG and PNG pictures, MP4 and WebM videos, up to 4 GB each, as long as 1 GB stays free on the disk. iPhone HEIC pictures and MOV videos are not: send pictures as JPG (on the iPhone: Settings, Camera, Formats, Most Compatible), and save or convert videos as MP4 first.
+- **Show:** files already copied are listed there. A picture fills the screen. A video waits until you press **Play**; **Pause** and **Go to** work too, and the projector turns black when it ends. **BLANK** pauses it where it is. The line under "On screen" says whether it is really playing, and if the projector's browser cannot play it.
+- **Delete** removes the copy from the church computer. The file that is on the projector cannot be deleted.
+- Phones following along see a picture; for a video they are told to watch the main screen.
+- **Add to queue** puts a file in the queue, where it shows like any other item. Deleting a file leaves its queue entry, marked as deleted, for you to remove or replace.
+
+**The daily backups do not contain your pictures and videos.** They are in the `files` folder next to the backups; keep your own copies.
 
 ## To stop
 

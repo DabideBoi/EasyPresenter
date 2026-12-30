@@ -560,6 +560,7 @@ dependencies = [
  "base64 0.22.1",
  "futures-util",
  "keepawake",
+ "libc",
  "qrcode",
  "rand",
  "rusqlite",
@@ -572,6 +573,7 @@ dependencies = [
  "tokio-stream",
  "tokio-tungstenite",
  "ureq",
+ "windows-sys 0.61.2",
  "zip",
 ]
 
