@@ -90,7 +90,8 @@ fn label(first: &str) -> (&str, &str) {
 /// The sections in singing order, refrains repeated.
 pub fn sections(lyrics: &str) -> Vec<Section> {
     let all: Vec<&str> = lyrics.lines().map(str::trim).collect();
-    let blocks: Vec<(&str, Vec<&str>)> = all
+    let marker = |l: &str| l.eq_ignore_ascii_case("(Refrain)");
+    let mut blocks: Vec<(&str, Vec<&str>)> = all
         .split(|l| l.is_empty())
         .filter(|block| !block.is_empty())
         .map(|block| {
@@ -101,7 +102,15 @@ pub fn sections(lyrics: &str) -> Vec<Section> {
             (name, lines)
         })
         .collect();
-    let marker = |l: &str| l.eq_ignore_ascii_case("(Refrain)");
+    // a label alone above a blank line: the words below the line are its words
+    let mut i = 1;
+    while i < blocks.len() {
+        let (above, below) = (&blocks[i - 1], &blocks[i]);
+        if above.1.is_empty() && below.0.is_empty() && !marker(below.1[0]) {
+            blocks[i - 1].1 = blocks.remove(i).1;
+        }
+        i += 1;
+    }
     let marked = all.iter().any(|l| marker(l));
     let refrain = blocks
         .iter()
@@ -413,8 +422,9 @@ fn import_one(
     };
     all.execute(
         "UPDATE hymns SET music = COALESCE(music, ?1), score = COALESCE(score, ?2),
-         incomplete = ?3 WHERE id = ?4",
-        params![music, score, incomplete, id],
+         incomplete = ?3 WHERE id = ?4 AND source = ?5",
+        // the source too: a deleted hymn's id may now belong to a typed song
+        params![music, score, incomplete, id, hymn.source],
     )?;
     all.commit()?;
     Ok(stored.is_none())
@@ -555,6 +565,21 @@ mod tests {
     fn refrain_written_after_the_first_stanza_is_sung_there() {
         let s = sections("1. one\n\nRefrain:\nsing\n\n2. two\n(Refrain)\n\n3. three");
         assert_eq!(labels(&s), ["1", "Refrain", "2", "Refrain", "3"]);
+    }
+
+    #[test]
+    fn a_blank_line_under_a_label_does_not_cut_it_from_its_words() {
+        for (apart, together) in [
+            ("1. one\n\nRefrain:\n\nsing\n\n2. two", "1. one\n\nRefrain:\nsing\n\n2. two"),
+            ("1.\n\n\none\n\n2.\n\ntwo", "1.\none\n\n2.\ntwo"),
+        ] {
+            assert_eq!(sections(apart), sections(together), "{apart}");
+        }
+        // a label or the marker after the blank line is not taken in
+        let s = sections("1.\n\n2. two");
+        assert_eq!(labels(&s), ["2"]);
+        let s = sections("Refrain:\nsing\n\n1.\n\n(Refrain)\n\n2. two");
+        assert_eq!(labels(&s), ["Refrain", "Refrain", "2"]);
     }
 
     #[test]
@@ -797,6 +822,31 @@ mod tests {
         };
         assert_eq!(count("SELECT count(*) FROM hymns WHERE number = 518"), 1);
         assert_eq!(count("SELECT count(*) FROM hymns WHERE title = 'New title'"), 1);
+    }
+
+    #[test]
+    fn a_retry_never_writes_on_a_typed_song() {
+        let db = Mutex::new(db());
+        let no_files = |url: &str| match url {
+            u if u.ends_with(".mid") || u.ends_with(".pdf") => Err("500".into()),
+            u => site(u),
+        };
+        import(&db, &no_files, &|| true, &|_, _| {}).unwrap();
+        let id = find(&db.lock().unwrap(), "gather", false, 1).unwrap()[0].0.id;
+        let typed = Cell::new(0);
+        // while the files are fetched, the hymn is deleted and a typed song takes its id
+        let fetch = |url: &str| {
+            if url.ends_with(".mid") {
+                let db = db.lock().unwrap();
+                delete(&db, id).unwrap();
+                typed.set(save(&db, &hymn(518, "Mine", "la")).unwrap());
+            }
+            site(url)
+        };
+        import(&db, &fetch, &|| true, &|_, _| {}).unwrap();
+        assert_eq!(typed.get(), id);
+        let mine = get(&db.lock().unwrap(), id).unwrap().unwrap();
+        assert!(!mine.has_music && !mine.has_score);
     }
 
     /// A sitemap of `hymns` hymns, with only the pages numbered in `up` answering.

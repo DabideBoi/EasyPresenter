@@ -680,6 +680,31 @@ fn an_import_backs_up_first_and_leaves_edits_alone() {
 }
 
 #[test]
+fn an_unfinished_import_keeps_the_backup_from_before_it() {
+    let s = server_on(Duration::ZERO, |url| {
+        if url.ends_with(".mid") {
+            return Err("busy".into());
+        }
+        web(url)
+    });
+    let cookie = s.sign_in();
+    let import = || {
+        assert_eq!(s.post("/api/import", &cookie, json!({"run": true})).0, 200);
+        until(|| json_of(&s, "/api/import", &cookie)["running"] == false);
+    };
+    import();
+    import();
+    // still the library without any hymn
+    let copy = s._dir.path().join("backups/library-before-import.db");
+    assert!(copy.is_file(), "no copy from before the import");
+    let copy = Library::open(&copy).unwrap();
+    let count: i64 = copy
+        .with(|db| Ok(db.query_row("SELECT count(*) FROM hymns", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[test]
 fn an_import_does_not_start_without_a_backup() {
     let s = server();
     let cookie = s.sign_in();

@@ -962,8 +962,11 @@ fn run_import(shared: &Arc<Shared>) -> String {
         Ok(added) => {
             let missed = added + refills < progress(shared).total;
             let again = if missed || incomplete() > 0 {
+                // the run that fills them in only continues this one
                 " Some could not be fetched completely: run the import again to fill them in."
             } else {
+                // if this is not saved, the older copy is kept: the safe side
+                let _ = app.lib.import_finished();
                 ""
             };
             format!("Done. Hymns added: {added}.{again}")
