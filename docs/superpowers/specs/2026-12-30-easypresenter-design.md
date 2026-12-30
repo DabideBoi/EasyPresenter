@@ -147,7 +147,7 @@ Topics are English only, so Tagalog phrases rely on the full-text signal and pop
 
 - **Source:** the Baptist Hymnal section of HymnSite: 333 hymns with plain-text lyrics, plus title, author, composer, tune and meter from each hymn page. HymnSite says its text and MIDI files were prepared from public-domain sources and may be downloaded.
 - 172 hymns have a PDF score. MIDI is linked from the hymn page; not every hymn has it (2 of 4 sampled pages did).
-- Hymn numbers come from HymnSite's Baptist Hymnal section and can be edited per hymn, in case the church's book numbers them differently. Added songs can have a number too. **(call)**
+- Hymns are listed by title. HymnSite's number is stored with each hymn but never shown.
 - One-time import, one request every 3 seconds, resumable: a restart skips what is already stored.
 - Lyrics parse into numbered stanzas and a refrain. A `(Refrain)` marker expands to the refrain on screen.
 - **Other songs:** paste or edit on the control page, including Tagalog hymns, for which no free collection was found. Chords use ChordPro brackets, such as `[G]Amazing [C]grace`.
