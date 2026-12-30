@@ -98,7 +98,7 @@ One item is live at a time: blank, hymn (stanza n), passage (page n), Canva or Y
 - Tapping a verse opens its Greek or Hebrew words with definitions. A definition can also be put on screen.
 - Keyboard: arrows for back/next, B for blank.
 
-**Search filter.** Under the search box: All, Bible, Dictionary, Hymns. Dictionary searches the Greek and Hebrew definitions by English word, transliteration, original word or Strong's number.
+**Search filter.** Under the search box: Bible, Dictionary, Hymns. Every search is limited to the one that is chosen; there is no "All". It starts on Bible and remembers the last choice on that device. Dictionary searches the Greek and Hebrew definitions by English word, transliteration, original word or Strong's number.
 
 **Add media.** Three kinds: local file, Canva, YouTube. A local file is picked on the phone or computer that has the control page open and is copied to the church computer, so it works offline afterwards. Pictures (JPG, PNG) and videos (MP4, WebM) first. **(call)**
 
