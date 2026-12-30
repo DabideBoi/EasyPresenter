@@ -98,6 +98,12 @@ One item is live at a time: blank, hymn (stanza n), passage (page n), Canva or Y
 - Tapping a verse opens its Greek or Hebrew words with definitions. A definition can also be put on screen.
 - Keyboard: arrows for back/next, B for blank.
 
+**Search filter.** Under the search box: All, Bible, Dictionary, Hymns. Dictionary searches the Greek and Hebrew definitions by English word, transliteration, original word or Strong's number.
+
+**Add media.** Three kinds: local file, Canva, YouTube. A local file is picked on the phone or computer that has the control page open and is copied to the church computer, so it works offline afterwards. Pictures (JPG, PNG) and videos (MP4, WebM) first. **(call)**
+
+**Queue.** The line-up for a service: one ordered list of verses, hymns, definitions, Canva, YouTube and local files. "Add to queue" sits beside every Show button. Items can be moved and removed from a phone, one press shows an item, and "Next item" shows the one after it. The queue is kept after a restart. It is also the service plan the Bible section speaks of: a queued passage in a saved translation is fetched ahead of time.
+
 **Projector** (`/projector`) is full screen, with text sized to fit. Long passages split into pages between verses. Every passage shows its reference and translation initials; the publishers require the initials.
 
 **Follow-along** (`/`, no PIN) shows the live text with large A-/A+ buttons and a dark/light switch, remembered on that device. During Canva it shows a still picture of the current slide, refreshed on each slide change. **(call)** During YouTube it says "Watch the main screen". The control page shows a QR code for this address.
@@ -201,8 +207,10 @@ Each stage is usable on its own.
 2. **Phones:** PIN, follow-along, QR code.
 3. **Canva and YouTube:** moved ahead of hymns because it carries the most risk. **(call)**
 4. **Hymns:** import, song editor, musicians page, accompaniment.
-5. **Service plans and saved translations:** the plan, saving ahead, the 250-verse limit, permitted-copy import.
-6. **Greek and Hebrew.**
+5. **Greek and Hebrew**, with the search filter and dictionary search.
+6. **Queue.**
+7. **Local files.**
+8. **Saved translations:** saving ahead from the queue, the 250-verse limit, permitted-copy import.
 
 ## Left to the builder
 
