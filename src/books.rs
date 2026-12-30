@@ -74,14 +74,14 @@ pub const BOOKS: [Book; 66] = [
     b(43, "John", "John", "Juan", &["Jn", "Jhn", "Joh"], 21),
     b(44, "Acts", "Acts", "Mga Gawa", &["Gawa", "Ac"], 28),
     b(45, "Rom", "Romans", "Mga Taga-Roma", &["Roma", "Taga-Roma", "Ro", "Rm"], 16),
-    b(46, "1Cor", "1 Corinthians", "1 Mga Taga-Corinto", &["1 Corinto", "1 Co"], 16),
-    b(47, "2Cor", "2 Corinthians", "2 Mga Taga-Corinto", &["2 Corinto", "2 Co"], 13),
-    b(48, "Gal", "Galatians", "Mga Taga-Galacia", &["Galacia", "Ga"], 6),
-    b(49, "Eph", "Ephesians", "Mga Taga-Efeso", &["Efeso", "Ep"], 6),
-    b(50, "Phil", "Philippians", "Mga Taga-Filipos", &["Filipos", "Phil", "Php", "Pp"], 4),
-    b(51, "Col", "Colossians", "Mga Taga-Colosas", &["Colosas"], 4),
-    b(52, "1Thess", "1 Thessalonians", "1 Mga Taga-Tesalonica", &["1 Tesalonica", "1 Th"], 5),
-    b(53, "2Thess", "2 Thessalonians", "2 Mga Taga-Tesalonica", &["2 Tesalonica", "2 Th"], 3),
+    b(46, "1Cor", "1 Corinthians", "1 Mga Taga-Corinto", &["1 Corinto", "1 Taga-Corinto", "1 Co"], 16),
+    b(47, "2Cor", "2 Corinthians", "2 Mga Taga-Corinto", &["2 Corinto", "2 Taga-Corinto", "2 Co"], 13),
+    b(48, "Gal", "Galatians", "Mga Taga-Galacia", &["Galacia", "Taga-Galacia", "Ga"], 6),
+    b(49, "Eph", "Ephesians", "Mga Taga-Efeso", &["Efeso", "Taga-Efeso", "Ep"], 6),
+    b(50, "Phil", "Philippians", "Mga Taga-Filipos", &["Filipos", "Taga-Filipos", "Phil", "Php", "Pp"], 4),
+    b(51, "Col", "Colossians", "Mga Taga-Colosas", &["Colosas", "Taga-Colosas"], 4),
+    b(52, "1Thess", "1 Thessalonians", "1 Mga Taga-Tesalonica", &["1 Tesalonica", "1 Taga-Tesalonica", "1 Th"], 5),
+    b(53, "2Thess", "2 Thessalonians", "2 Mga Taga-Tesalonica", &["2 Tesalonica", "2 Taga-Tesalonica", "2 Th"], 3),
     b(54, "1Tim", "1 Timothy", "1 Kay Timoteo", &["1 Timoteo", "1 Ti", "1 Tm"], 6),
     b(55, "2Tim", "2 Timothy", "2 Kay Timoteo", &["2 Timoteo", "2 Ti", "2 Tm"], 4),
     b(56, "Titus", "Titus", "Kay Tito", &["Tito", "Tit"], 3),
@@ -93,7 +93,7 @@ pub const BOOKS: [Book; 66] = [
     b(62, "1John", "1 John", "1 Juan", &["1 Jn", "1 Jo", "1 Jhn"], 5),
     b(63, "2John", "2 John", "2 Juan", &["2 Jn", "2 Jo", "2 Jhn"], 1),
     b(64, "3John", "3 John", "3 Juan", &["3 Jn", "3 Jo", "3 Jhn"], 1),
-    b(65, "Jude", "Jude", "Judas", &["Jud", "Jde"], 1),
+    b(65, "Jude", "Jude", "Judas", &["Jde"], 1),
     b(66, "Rev", "Revelation", "Apocalipsis", &["Revelation of John", "Revelations", "Re", "Rv"], 22),
 ];
 
@@ -173,6 +173,26 @@ mod tests {
         }
         assert_eq!(books::find("xyz"), None);
         assert_eq!(books::find(""), None);
+    }
+
+    #[test]
+    fn finds_taga_names() {
+        for (s, id) in [
+            ("Taga Roma", 45),
+            ("1 Taga Corinto", 46),
+            ("2 Taga-Corinto", 47),
+            ("Taga Galacia", 48),
+            ("Taga Efeso", 49),
+            ("Taga Filipos", 50),
+            ("Taga-Colosas", 51),
+            ("1 Taga Tesalonica", 52),
+            ("2 Taga Tesalonica", 53),
+        ] {
+            assert_eq!(books::find(s), Some(id), "{s}");
+        }
+        for s in ["Taga", "tag", "Jud"] {
+            assert_eq!(books::find(s), None, "{s}");
+        }
     }
 
     #[test]
