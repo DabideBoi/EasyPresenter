@@ -1,1 +1,250 @@
+//! Downloads the Bibles and stores them in the library.
 
+use crate::library::Library;
+use crate::{Result, books};
+use rusqlite::params;
+use serde::Deserialize;
+use std::time::Duration;
+
+/// Commit of scrollmapper/bible_databases; scripts/get-testdata.sh uses the same one.
+const COMMIT: &str = "59b18c5af5845728c275d5b7178ad0d024172b1f";
+
+/// Stored name and file name of each Bible.
+const BIBLES: [(&str, &str); 2] = [("KJV", "KJV"), ("ADB1905", "TagAngBiblia")];
+
+const OFFLINE: &str =
+    "The first start needs internet to download the Bible. Connect and start again.";
+
+#[derive(Deserialize)]
+struct Bible {
+    books: Vec<Book>,
+}
+
+#[derive(Deserialize)]
+struct Book {
+    name: String,
+    chapters: Vec<Chapter>,
+}
+
+#[derive(Deserialize)]
+struct Chapter {
+    chapter: u16,
+    verses: Vec<Line>,
+}
+
+#[derive(Deserialize)]
+struct Line {
+    verse: u16,
+    text: String,
+}
+
+/// Replaces one translation with the verses in `json`; returns how many.
+pub fn import_bible(library: &Library, translation: &str, json: &str) -> Result<usize> {
+    store(library, translation, json, None)
+}
+
+/// All in one transaction: any error, or a count other than `exact`, keeps what was there.
+fn store(library: &Library, translation: &str, json: &str, exact: Option<usize>) -> Result<usize> {
+    let bible: Bible = serde_json::from_str(json)?;
+    library.with(|db| {
+        let tx = db.transaction()?;
+        tx.execute("DELETE FROM verse WHERE translation = ?1", [translation])?;
+        tx.execute(
+            "DELETE FROM verse_fts WHERE translation = ?1",
+            [translation],
+        )?;
+        let mut count = 0;
+        {
+            let mut verse = tx.prepare(
+                "INSERT INTO verse(translation, book, chapter, verse, text)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            let mut search = tx.prepare(
+                "INSERT INTO verse_fts(translation, book, chapter, verse, text)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for book in &bible.books {
+                let id = books::find(&book.name)
+                    .ok_or_else(|| format!("unknown Bible book: {}", book.name))?;
+                for chapter in &book.chapters {
+                    for line in &chapter.verses {
+                        let row = params![
+                            translation,
+                            id,
+                            chapter.chapter,
+                            line.verse,
+                            line.text.trim()
+                        ];
+                        verse.execute(row)?;
+                        search.execute(row)?;
+                        count += 1;
+                    }
+                }
+            }
+        }
+        if count == 0 || exact.is_some_and(|n| n != count) {
+            return Err(format!("the {translation} Bible is incomplete: {count} verses").into());
+        }
+        tx.commit()?;
+        Ok(count)
+    })
+}
+
+pub fn fetch(url: &str) -> Result<Vec<u8>> {
+    let mut response = ureq::get(url)
+        .config()
+        .timeout_connect(Some(Duration::from_secs(30)))
+        .timeout_global(Some(Duration::from_secs(600)))
+        .build()
+        .header("User-Agent", "easypresenter")
+        .call()?;
+    // the Bibles are near ureq's 10 MB default limit
+    Ok(response
+        .body_mut()
+        .with_config()
+        .limit(64 * 1024 * 1024)
+        .read_to_vec()?)
+}
+
+/// Downloads whatever the library lacks. A Bible is whole at exactly `minimum` verses.
+pub fn ensure_library(library: &Library, minimum: usize, progress: impl Fn(&str)) -> Result<()> {
+    let base = format!(
+        "https://raw.githubusercontent.com/scrollmapper/bible_databases/{COMMIT}/formats/json"
+    );
+    ensure_from(library, &base, minimum, progress)
+}
+
+fn ensure_from(
+    library: &Library,
+    base: &str,
+    minimum: usize,
+    progress: impl Fn(&str),
+) -> Result<()> {
+    for (translation, file) in BIBLES {
+        if library.verse_count(translation)? == minimum {
+            continue;
+        }
+        progress(&format!("Downloading the {translation} Bible..."));
+        let bytes = fetch(&format!("{base}/{file}.json")).map_err(|_| OFFLINE)?;
+        let json = String::from_utf8(bytes)?;
+        store(library, translation, &json, Some(minimum))?;
+    }
+    // Topics go here (Task 3): download them only when the `topic` table is empty.
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reference::Passage;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    const JSON: &str = r#"{"books":[{"name":"John","chapters":[{"chapter":3,"verses":[
+        {"verse":16,"text":"For God so loved the world"},
+        {"verse":17,"text":"For God sent not his Son"}]}]}]}"#;
+
+    fn library() -> (tempfile::TempDir, Library) {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(&dir.path().join("library.db")).unwrap();
+        (dir, lib)
+    }
+
+    fn john(lib: &Library) -> Vec<(u16, String)> {
+        let passage = Passage {
+            book: 43,
+            chapter: 3,
+            start: 16,
+            end: 999,
+        };
+        let verses = lib.verses("KJV", &passage).unwrap();
+        verses.into_iter().map(|v| (v.n, v.text)).collect()
+    }
+
+    fn fts_rows(lib: &Library) -> i64 {
+        lib.with(|c| Ok(c.query_row("SELECT count(*) FROM verse_fts", [], |r| r.get(0))?))
+            .unwrap()
+    }
+
+    /// Answers one request with `body`, claiming it is `length` bytes long.
+    fn serve_once(body: &'static str, length: usize) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n");
+            let _ = stream.write_all(format!("{head}{body}").as_bytes());
+        });
+        url
+    }
+
+    #[test]
+    fn imports_and_reads() {
+        let (_dir, lib) = library();
+        assert_eq!(import_bible(&lib, "KJV", JSON).unwrap(), 2);
+        assert_eq!(
+            john(&lib),
+            [
+                (16, "For God so loved the world".to_string()),
+                (17, "For God sent not his Son".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn reimport_replaces() {
+        let (_dir, lib) = library();
+        import_bible(&lib, "KJV", JSON).unwrap();
+        import_bible(&lib, "KJV", JSON).unwrap();
+        assert_eq!(lib.verse_count("KJV").unwrap(), 2);
+        assert_eq!(fts_rows(&lib), 2);
+    }
+
+    #[test]
+    fn bad_import_changes_nothing() {
+        let (_dir, lib) = library();
+        import_bible(&lib, "KJV", JSON).unwrap();
+        let before = john(&lib);
+        let unknown = r#"{"books":[{"name":"John","chapters":[{"chapter":1,"verses":[
+            {"verse":1,"text":"x"}]}]},{"name":"Hezekiah","chapters":[]}]}"#;
+        for bad in [unknown, r#"{"books":[]}"#, "<html>"] {
+            assert!(import_bible(&lib, "KJV", bad).is_err(), "{bad}");
+        }
+        assert_eq!(john(&lib), before);
+        assert_eq!(lib.verse_count("KJV").unwrap(), 2);
+        assert_eq!(fts_rows(&lib), 2);
+    }
+
+    #[test]
+    fn ensure_library_rejects_short_bible() {
+        let (_dir, lib) = library();
+        assert!(store(&lib, "KJV", JSON, Some(31_102)).is_err());
+        assert_eq!(lib.verse_count("KJV").unwrap(), 0);
+        assert_eq!(fts_rows(&lib), 0);
+    }
+
+    #[test]
+    fn ensure_library_downloads_only_what_is_missing() {
+        let (_dir, lib) = library();
+        import_bible(&lib, "KJV", JSON).unwrap();
+        let url = serve_once(JSON, JSON.len());
+        let messages = std::cell::RefCell::new(Vec::new());
+        ensure_from(&lib, &url, 2, |m| messages.borrow_mut().push(m.to_string())).unwrap();
+        assert_eq!(lib.verse_count("ADB1905").unwrap(), 2);
+        assert_eq!(messages.into_inner(), ["Downloading the ADB1905 Bible..."]);
+        // nothing is missing now, so no server is needed
+        ensure_from(&lib, "http://127.0.0.1:1", 2, |m| panic!("{m}")).unwrap();
+    }
+
+    #[test]
+    fn ensure_library_stores_nothing_when_the_download_fails() {
+        let (_dir, lib) = library();
+        let cut_off = serve_once(JSON, JSON.len() + 100);
+        for url in ["http://127.0.0.1:1".to_string(), cut_off] {
+            let error = ensure_from(&lib, &url, 2, |_| {}).unwrap_err();
+            assert_eq!(error.to_string(), OFFLINE);
+            assert_eq!(lib.verse_count("KJV").unwrap(), 0);
+        }
+    }
+}
