@@ -938,7 +938,7 @@ $('queue-add').onclick = async () => {
 let presses = 0; // only the last press in the queue is followed
 // Buttons here are not disabled while on their way: that would dim them and lose the focus.
 const busy = new Set();
-async function queueCommand(path, body, key = path + JSON.stringify(body)) {
+async function queueCommand(path, body, key = path + JSON.stringify(body), row = false) {
   if (busy.has(key)) return;
   busy.add(key);
   const shows = path === '/api/queue/show';
@@ -946,13 +946,12 @@ async function queueCommand(path, body, key = path + JSON.stringify(body)) {
   const data = await command({}, path, body);
   // fetched first: the line above BACK and NEXT says so
   if (shows && data && mine === presses) followShow(data, data.sends, body.id);
-  // the message is up, so the retry must count: it cannot wait for the list
-  if (!data) {
-    busy.delete(key);
-    taken = -Infinity;
-  }
+  // A row's own Show is free once answered, so it can be chosen again on a slow link.
+  // So is a failure: its message is up and the retry cannot wait for the list.
+  const free = row || !data;
+  if (free) busy.delete(key);
   await loadQueue();
-  if (data) busy.delete(key);
+  if (!free) busy.delete(key);
   if (data && data.warning) $('error').textContent = data.warning;
 }
 
@@ -976,7 +975,7 @@ function queueRow(item) {
   const open = el('button', 'qshow',
     make('b', item.name), make('span', item.about), make('span', item.note, 'qnote'), make('span', '', 'qmark'));
   open.type = 'button';
-  open.onclick = () => queueCommand('/api/queue/show', { id: item.id });
+  open.onclick = () => queueCommand('/api/queue/show', { id: item.id }, undefined, true);
   const small = (text, label, ignored, path, body) => {
     const button = make('button', text, 'qsmall');
     button.type = 'button';
