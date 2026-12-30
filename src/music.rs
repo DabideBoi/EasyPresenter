@@ -19,6 +19,7 @@ pub enum Instrument {
 const SAMPLE_RATE: usize = 44100;
 const TAIL_SAMPLES: usize = 2 * SAMPLE_RATE;
 const MAX_VERSE_SECS: f64 = 600.0;
+const MAX_TOTAL_SECS: f64 = 1800.0;
 
 /// Renders one verse of `midi` and lays it down `verses` times, exactly one file length apart,
 /// so the beat carries on and only the fading sound overlaps the next verse.
@@ -35,6 +36,9 @@ pub fn render(midi: &[u8], bank: &[u8], verses: u32, instrument: Instrument) -> 
     let secs = midi.get_length();
     if !(secs > 0.0 && secs <= MAX_VERSE_SECS) {
         return Err(format!("MIDI length of {secs:.0} s is not a hymn verse").into());
+    }
+    if secs * f64::from(verses) > MAX_TOTAL_SECS {
+        return Err("This hymn is too long: all the verses would run over 30 minutes.".into());
     }
 
     let bank = Arc::new(SoundFont::new(&mut &bank[..])?);
@@ -67,9 +71,10 @@ fn repeat(verse: &[f32], step: usize, verses: usize) -> Vec<f32> {
 /// the way rustysynth reads them, so other bytes are never touched.
 fn force_program(midi: &[u8], program: u8) -> Result<Vec<u8>> {
     let header = midi.get(..14).ok_or("MIDI file is cut off")?;
-    let tracks = u16::from_be_bytes([header[10], header[11]]);
+    // Signed, as rustysynth reads it: a negative count would load no tracks and panic.
+    let tracks = i16::from_be_bytes([header[10], header[11]]);
     let division = i16::from_be_bytes([header[12], header[13]]);
-    if &header[..4] != b"MThd" || tracks == 0 || division <= 0 {
+    if &header[..4] != b"MThd" || tracks <= 0 || division <= 0 {
         return Err("not a usable MIDI file".into());
     }
 
@@ -108,11 +113,13 @@ fn walk_track(midi: &mut [u8], start: usize, program: u8) -> Result<usize> {
         if ticks > i32::MAX as u64 {
             return Err("MIDI track is too long".into());
         }
-        if *midi.get(at).ok_or("MIDI file is cut off")? >= 0x80 {
+        let new_status = *midi.get(at).ok_or("MIDI file is cut off")? >= 0x80;
+        if new_status {
             status = next(midi, &mut at)?;
         }
         match status {
-            0xFF => {
+            // Under running status rustysynth reads these as two ignored data bytes.
+            0xFF if new_status => {
                 let kind = next(midi, &mut at)?;
                 let length = variable(midi, &mut at)?;
                 at += length;
@@ -120,7 +127,7 @@ fn walk_track(midi: &mut [u8], start: usize, program: u8) -> Result<usize> {
                     return Ok(at.max(end));
                 }
             }
-            0xF0 | 0xF7 => {
+            0xF0 | 0xF7 if new_status => {
                 let length = variable(midi, &mut at)?;
                 at += length;
             }
@@ -318,9 +325,36 @@ mod tests {
         cases.push(smf(0, 480, &[])); // no tracks
         cases.push(smf(1, 0, &[0, 0xFF, 0x2F, 0])); // no time base
         cases.push(smf(1, 1, &[0xFF, 0xFF, 0xFF, 0x7F, 0xFF, 0x2F, 0])); // years long
+        // A track count rustysynth reads as negative, with all those tracks present.
+        let mut many = smf(0, 480, &[]);
+        many[10..12].copy_from_slice(&0x8000u16.to_be_bytes());
+        many.extend(b"MTrk\0\0\0\x04\0\xFF\x2F\0".repeat(0x8000));
+        cases.push(many);
         for midi in cases {
             let e = render(&midi, &[], 1, Instrument::Piano).unwrap_err();
             assert!(e.to_string().contains("MIDI"), "{e}: {midi:?}");
         }
+    }
+
+    #[test]
+    fn running_status_after_meta_and_sysex_takes_two_data_bytes() {
+        // rustysynth ignores both `60 100` pairs; the walker has to stay in step with it.
+        let events = [
+            0, 0xFF, 0x01, 0, 0, 60, 100, 0, 0xF0, 1, 0xF7, 0, 60, 100,
+            0, 0xC0, 40, 0, 0x90, 60, 100, 0x83, 0x60, 0x80, 60, 0, 0, 0xFF, 0x2F, 0,
+        ];
+        let out = force_program(&smf(1, 480, &events), 19).unwrap();
+        let mut want = events;
+        want[16] = 19;
+        assert!(out.ends_with(&want), "{out:?}");
+    }
+
+    #[test]
+    fn over_half_an_hour_of_verses_is_an_error() {
+        // 400 ticks at one tick per half second: a 200 s verse.
+        let midi = smf(1, 1, &[0x83, 0x10, 0xFF, 0x2F, 0]);
+        let error = |v| render(&midi, &[], v, Instrument::Piano).unwrap_err().to_string();
+        assert!(error(10).contains("30 minutes"), "{}", error(10));
+        assert!(!error(9).contains("30 minutes"), "{}", error(9)); // fails on the empty bank
     }
 }
