@@ -29,6 +29,15 @@ const SCHEMAS: &[&str] = &[SCHEMA];
 
 const BACKUPS_KEPT: usize = 7;
 
+/// `YYYY-MM-DD`: digits and dashes in those places.
+fn is_date(text: &str) -> bool {
+    text.len() == 10
+        && text.bytes().enumerate().all(|(i, b)| match i {
+            4 | 7 => b == b'-',
+            _ => b.is_ascii_digit(),
+        })
+}
+
 #[derive(Serialize, Debug)]
 pub struct Verse {
     pub n: u16,
@@ -51,6 +60,7 @@ impl Library {
         Ok(Library { db: Mutex::new(db) })
     }
 
+    /// Calling another `Library` method inside `f` deadlocks.
     pub fn with<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
         // a panic elsewhere leaves the connection usable: its transaction rolled back on drop
         f(&mut self.db.lock().unwrap_or_else(PoisonError::into_inner))
@@ -108,6 +118,9 @@ impl Library {
 
     /// Writes `dir/library-<date>.db` unless it exists, then keeps the newest seven.
     pub fn backup(&self, dir: &Path, date: &str) -> Result<()> {
+        if !is_date(date) {
+            return Err(format!("not a YYYY-MM-DD date: {date}").into());
+        }
         let file = dir.join(format!("library-{date}.db"));
         let empty = self.with(|db| {
             Ok(
@@ -133,8 +146,18 @@ impl Library {
         for entry in std::fs::read_dir(dir)? {
             let path = entry?.path();
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if name.starts_with("library-") && name.ends_with(".db") {
-                backups.push(path);
+            // only exact names are ours: anything else may be a copy someone made by hand
+            let Some((_, kind)) = name
+                .strip_prefix("library-")
+                .and_then(|n| n.rsplit_once('.'))
+                .filter(|(date, _)| is_date(date))
+            else {
+                continue;
+            };
+            match kind {
+                "db" => backups.push(path),
+                "part" => std::fs::remove_file(path)?,
+                _ => {}
             }
         }
         backups.sort();
@@ -171,12 +194,32 @@ mod tests {
         assert!(!out.exists(), "an empty library is not worth a backup");
 
         import_bible(&lib, "KJV", JSON).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        // not ours, so they stay; the last is what a cut-off backup leaves behind
+        for name in [
+            "library-2026-01-01 (good).db",
+            "library-keep.db",
+            "library-2025-12-31.part",
+        ] {
+            std::fs::write(out.join(name), "x").unwrap();
+        }
+        for bad in [
+            "",
+            "2026-1-1",
+            "2026-01-01 (good)",
+            "../2026-01",
+            "２026-01-01",
+        ] {
+            assert!(lib.backup(&out, bad).is_err(), "{bad}");
+        }
         for day in 1..=9 {
             lib.backup(&out, &format!("2026-01-0{day}")).unwrap();
         }
-        let want: Vec<String> = (3..=9)
+        let mut want: Vec<String> = (3..=9)
             .map(|d| format!("library-2026-01-0{d}.db"))
             .collect();
+        want.insert(0, "library-2026-01-01 (good).db".to_string());
+        want.push("library-keep.db".to_string());
         assert_eq!(names(), want);
         // opened and closed at once: an open copy has -wal and -shm files beside it
         let copied = |translation| {

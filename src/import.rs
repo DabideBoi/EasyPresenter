@@ -125,9 +125,17 @@ fn ensure_from(
             continue;
         }
         progress(&format!("Downloading the {translation} Bible..."));
-        let bytes = fetch(&format!("{base}/{file}.json")).map_err(|_| OFFLINE)?;
-        let json = String::from_utf8(bytes)?;
-        store(library, translation, &json, Some(minimum))?;
+        let offline = |cause: &dyn std::fmt::Display| format!("{OFFLINE} ({cause})");
+        let bytes = fetch(&format!("{base}/{file}.json")).map_err(|e| offline(&e))?;
+        let json = String::from_utf8(bytes).map_err(|e| offline(&e))?;
+        // a Wi-Fi login page arrives fine but is not a Bible
+        store(library, translation, &json, Some(minimum)).map_err(|e| {
+            if e.is::<serde_json::Error>() {
+                offline(&e).into()
+            } else {
+                e
+            }
+        })?;
     }
     // Topics go here (Task 3): download them only when the `topic` table is empty.
     Ok(())
@@ -177,6 +185,22 @@ mod tests {
             let _ = stream.write_all(format!("{head}{body}").as_bytes());
         });
         url
+    }
+
+    fn assert_needs_internet(lib: &Library, error: &dyn std::error::Error) {
+        let message = error.to_string();
+        let cause = message.strip_prefix(OFFLINE).expect(&message);
+        assert!(cause.len() > 3, "no cause in: {message}");
+        assert_eq!(lib.verse_count("KJV").unwrap(), 0);
+    }
+
+    #[test]
+    fn ensure_library_treats_a_login_page_as_no_internet() {
+        let (_dir, lib) = library();
+        let page = "<html><body>Sign in to the Wi-Fi</body></html>";
+        let url = serve_once(page, page.len());
+        let error = ensure_from(&lib, &url, 2, |_| {}).unwrap_err();
+        assert_needs_internet(&lib, &*error);
     }
 
     #[test]
@@ -243,8 +267,7 @@ mod tests {
         let cut_off = serve_once(JSON, JSON.len() + 100);
         for url in ["http://127.0.0.1:1".to_string(), cut_off] {
             let error = ensure_from(&lib, &url, 2, |_| {}).unwrap_err();
-            assert_eq!(error.to_string(), OFFLINE);
-            assert_eq!(lib.verse_count("KJV").unwrap(), 0);
+            assert_needs_internet(&lib, &*error);
         }
     }
 }
