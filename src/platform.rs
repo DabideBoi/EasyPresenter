@@ -439,6 +439,11 @@ impl ProjectorHandle {
     pub fn open(&self, monitor: Option<Monitor>) -> Result<()> {
         let generation = {
             let mut inner = self.inner.lock().unwrap();
+            // restarting a running browser would show the desktop on every screen
+            let running = inner.child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+            if running && inner.monitor == monitor {
+                return Ok(());
+            }
             inner.stop();
             inner.monitor = monitor;
             inner.generation
@@ -779,13 +784,21 @@ mod tests {
             std::thread::sleep(Duration::from_millis(3000));
         }
 
+        fn monitor(name: &str) -> Option<Monitor> {
+            Some(Monitor { name: name.into(), x: 0, y: 0, width: 1920, height: 1080, primary: true })
+        }
+
         #[test]
-        fn open_twice_leaves_one_child() {
+        fn open_again_keeps_the_browser_unless_the_monitor_differs() {
             let dir = tempfile::tempdir().unwrap();
             let (h, log) = stand_in(dir.path(), "exec sleep 30");
-            h.open(None).unwrap();
+            h.open(monitor("one")).unwrap();
             wait_for_launches(&log, 1);
-            h.open(None).unwrap();
+            let first = h.inner.lock().unwrap().child.as_ref().map(Child::id);
+            h.open(monitor("one")).unwrap();
+            assert_eq!(h.inner.lock().unwrap().child.as_ref().map(Child::id), first);
+            h.open(monitor("two")).unwrap();
+            assert_ne!(h.inner.lock().unwrap().child.as_ref().map(Child::id), first);
             wait_for_launches(&log, 2);
             settle();
             assert_eq!((pids(&log).len(), alive(&log)), (2, 1));
@@ -793,6 +806,21 @@ mod tests {
             h.close();
             assert_eq!(alive(&log), 0);
             assert!(!h.is_open());
+        }
+
+        #[test]
+        fn open_during_the_restart_wait_starts_the_browser_at_once() {
+            let dir = tempfile::tempdir().unwrap();
+            let (h, log) = stand_in(dir.path(), &format!("[ $(wc -l < \"$LOG\") -gt 1 ] || exit 1\n{STAY}"));
+            h.open(None).unwrap();
+            wait_for_launches(&log, 1);
+            std::thread::sleep(Duration::from_millis(600));
+            h.open(None).unwrap();
+            assert!(h.is_open());
+            wait_for_launches(&log, 2);
+            settle();
+            assert_eq!((pids(&log).len(), alive(&log)), (2, 1));
+            h.close();
         }
 
         #[test]

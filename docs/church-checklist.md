@@ -8,7 +8,7 @@ You need: the church computer, two phones on the church Wi-Fi, and about 45 minu
 
 - [ ] 1. Connect the computer to the internet and the church Wi-Fi. Open a terminal in the program's folder, type `./easypresenter` and press **Enter**. *You see "Press Ctrl+C to stop." (The very first time it downloads the Bible first.)*
 - [ ] 2. **First time only:** *a browser opens with "Choose a PIN". The full-screen view has not appeared yet.*
-- [ ] 3. Copy down the two addresses in the program's window: **Control page** and **Follow along**.
+- [ ] 3. The browser may cover the program's window. Press **Alt+Tab** until you see the window with the program's text, and copy down the two addresses: **Control page** and **Follow along**. **First time only:** press **Alt+Tab** back to the browser before you go on.
 - [ ] 4. **First time only:** type a PIN of 4 to 8 digits and press **Set PIN**. *The screen turns black all over: that is the projector window.*
 
 ## The screens
@@ -40,9 +40,9 @@ You need: the church computer, two phones on the church Wi-Fi, and about 45 minu
 - [ ] 20. Press **Open projector**. *The same verses return, full screen, with no desktop showing.*
 - [ ] 21. Do steps 19 and 20 two more times. *The same every time.*
 - [ ] 22. At the computer, click the projector picture and press **Alt+F4**. *The desktop shows for a few seconds, then the same verses return by themselves. No "Restore pages?" message.*
-- [ ] 23. Press **Alt+Tab** to the program's window, then **Ctrl+C**. *The projector view closes completely. Nothing comes back.*
+- [ ] 23. Press **Alt+Tab**, again if needed, until you see the window with the program's text. Then press **Ctrl+C**. *The projector view closes completely. Nothing comes back.*
 - [ ] 24. Type `./easypresenter` again. *The projector opens by itself with the same verses. No "Restore pages?" message.*
-- [ ] 25. Restart the whole computer, then start the program again. *Same as step 24, and the phone does not ask for the PIN.*
+- [ ] 25. Restart the whole computer, then start the program again. *Same as step 24, and the phone does not ask for the PIN.* If the phone cannot open the page, the computer's address has changed: press **Alt+Tab** until you see the program's window, open the new **Control page** address on the phone (it asks for the PIN again), save it, and write it down. Ask whoever looks after the router to reserve the computer's address.
 
 ## Without internet, and left alone
 

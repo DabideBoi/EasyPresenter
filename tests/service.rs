@@ -1,15 +1,15 @@
 //! A whole service without internet, on the full data: cargo test --test service -- --ignored
 //!
-//! The program gets a proxy that refuses connections, so a download would fail. To cut the
-//! network altogether, run the built test inside `unshare -rn` with `lo` brought up.
+//! Where `unshare -rn` works, the test runs itself and the program in a network of their own.
 
 use easypresenter::import::{import_bible, import_topics};
 use easypresenter::library::Library;
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 struct Program {
@@ -49,14 +49,23 @@ impl Program {
             agent: config.build().into(),
         };
 
-        // the last line comes once the library is ready
+        // the last line comes once the library is ready; read aside, so a hang can be given up
+        let (sender, lines) = mpsc::channel();
+        let out = BufReader::new(program.child.stdout.take().unwrap());
+        std::thread::spawn(move || {
+            out.lines()
+                .map_while(Result::ok)
+                .for_each(|line| drop(sender.send(line)));
+        });
+        let end = Instant::now() + Duration::from_secs(60);
         let mut said = String::new();
-        let mut out = BufReader::new(program.child.stdout.take().unwrap());
         while !said.ends_with("Press Ctrl+C to stop.\n") {
-            assert!(
-                out.read_line(&mut said).unwrap() > 0,
-                "did not start: {said}"
-            );
+            // a panic here drops `program`, which stops it
+            let line = lines
+                .recv_timeout(end.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|e| panic!("did not start ({e}): {said}"));
+            said.push_str(&line);
+            said.push('\n');
         }
         assert!(!said.contains("Downloading"), "{said}");
         let end = Instant::now() + Duration::from_secs(10);
@@ -122,9 +131,50 @@ fn fill(data: &Path) {
     import_topics(&lib, &tsv).unwrap();
 }
 
+const INSIDE: &str = "EP_TEST_OWN_NETWORK";
+const LO_UP: &str = "ip link set lo up";
+
+/// Runs this test again in a network with nothing but `lo`. False: that has to be done here.
+// println! would be hidden by the harness
+#[allow(clippy::explicit_write)]
+fn ran_without_network() -> bool {
+    let say = |how: &str| writeln!(std::io::stderr(), "no internet by: {how}").unwrap();
+    if std::env::var_os(INSIDE).is_some() {
+        say("a network namespace of its own");
+        return false;
+    }
+    let works = Command::new("unshare")
+        .args(["-rn", "sh", "-c", LO_UP])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !works {
+        // shortcut: the proxy settings only stop clients that obey them, as ureq does; run this
+        // where `unshare -rn` works, or in a container without network, to be sure
+        say("proxy settings only, as `unshare -rn` does not work here");
+        return false;
+    }
+    let status = Command::new("unshare")
+        .args(["-rn", "sh", "-c", &format!("{LO_UP} && exec \"$0\" \"$@\"")])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_service_without_internet",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(INSIDE, "1")
+        .status()
+        .unwrap();
+    assert!(status.success(), "failed without network: {status}");
+    true
+}
+
 #[test]
 #[ignore = "needs testdata/"]
 fn a_service_without_internet() {
+    if ran_without_network() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     fill(dir.path());
     let port = TcpListener::bind("0.0.0.0:0")
