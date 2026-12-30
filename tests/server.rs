@@ -679,6 +679,112 @@ fn an_import_backs_up_first_and_leaves_edits_alone() {
     assert_eq!(lyrics, "1. our own words");
 }
 
+/// Runs an import to its end.
+fn run_import(s: &Server, cookie: &str) {
+    assert_eq!(s.post("/api/import", cookie, json!({"run": true})).0, 200);
+    until(|| json_of(s, "/api/import", cookie)["running"] == false);
+}
+
+/// How many hymns the copy from before the import holds.
+fn hymns_before_import(s: &Server) -> i64 {
+    let copy = s._dir.path().join("backups/library-before-import.db");
+    assert!(copy.is_file(), "no copy from before the import");
+    let count = |db: &mut rusqlite::Connection| {
+        Ok(db.query_row("SELECT count(*) FROM hymns", [], |r| r.get(0))?)
+    };
+    Library::open(&copy).unwrap().with(count).unwrap()
+}
+
+#[test]
+fn what_can_never_be_fetched_does_not_freeze_the_backup() {
+    let no_music: fn(&str) -> _ = |url| match url {
+        url if url.ends_with(".mid") => Err("gone".into()),
+        url => web(url),
+    };
+    let no_page: fn(&str) -> _ = |url| match url {
+        url if url.ends_with("tbh008.shtml") => Err("gone".into()),
+        url => web(url),
+    };
+    for (fetch, stored) in [(no_music, 2), (no_page, 1)] {
+        let s = server_on(Duration::ZERO, fetch);
+        let cookie = s.sign_in();
+        run_import(&s, &cookie);
+        // the run that fills in still keeps the copy
+        run_import(&s, &cookie);
+        assert_eq!(hymns_before_import(&s), 0);
+        run_import(&s, &cookie);
+        assert_eq!(hymns_before_import(&s), stored);
+    }
+}
+
+#[test]
+fn a_run_that_imported_nothing_does_not_keep_its_backup() {
+    static ONLINE: AtomicBool = AtomicBool::new(false);
+    let s = server_on(Duration::ZERO, |url| {
+        if !ONLINE.load(Ordering::Relaxed) {
+            return Err("no internet".into());
+        }
+        web(url)
+    });
+    let cookie = s.sign_in();
+    run_import(&s, &cookie);
+    let song = json!({"title": "Ours", "lyrics": "1. ours"});
+    assert_eq!(s.post("/api/hymns", &cookie, song).0, 200);
+    ONLINE.store(true, Ordering::Relaxed);
+    run_import(&s, &cookie);
+    assert_eq!(hymns_before_import(&s), 1);
+}
+
+#[test]
+fn a_stopped_import_that_added_a_hymn_keeps_the_backup() {
+    static ASKED: AtomicBool = AtomicBool::new(false);
+    static RELEASE: AtomicBool = AtomicBool::new(false);
+    let s = server_on(Duration::ZERO, |url| {
+        if url.ends_with("tbh008.shtml") {
+            ASKED.store(true, Ordering::Relaxed);
+            for _ in 0..400 {
+                if RELEASE.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        web(url)
+    });
+    let cookie = s.sign_in();
+    assert_eq!(s.post("/api/import", &cookie, json!({"run": true})).0, 200);
+    until(|| ASKED.load(Ordering::Relaxed));
+    assert_eq!(s.post("/api/import", &cookie, json!({"run": false})).0, 200);
+    RELEASE.store(true, Ordering::Relaxed);
+    until(|| json_of(&s, "/api/import", &cookie)["running"] == false);
+    assert_eq!(json_of(&s, "/api/import", &cookie)["hymns"], 1);
+    run_import(&s, &cookie);
+    assert_eq!(hymns_before_import(&s), 0);
+}
+
+#[test]
+fn an_import_given_up_after_adding_a_hymn_keeps_the_backup() {
+    let s = server_on(Duration::ZERO, |url| {
+        if url == SITEMAP {
+            let locs: String = (7..13)
+                .map(|n| format!("<loc>https://www.hymnsite.com/baptist/tbh{n:03}.shtml</loc>"))
+                .collect();
+            return Ok(locs.into_bytes());
+        }
+        if url.ends_with(".shtml") && !url.ends_with("tbh007.shtml") {
+            return Err("refused".into());
+        }
+        web(url)
+    });
+    let cookie = s.sign_in();
+    run_import(&s, &cookie);
+    let status = json_of(&s, "/api/import", &cookie);
+    assert!(status["message"].as_str().unwrap().contains("not answering"), "{status}");
+    assert_eq!(status["hymns"], 1);
+    run_import(&s, &cookie);
+    assert_eq!(hymns_before_import(&s), 0);
+}
+
 #[test]
 fn an_import_does_not_start_without_a_backup() {
     let s = server();

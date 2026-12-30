@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-const SCHEMA: &str = "
+pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS verse(translation TEXT, book INT, chapter INT, verse INT, text TEXT NOT NULL,
   PRIMARY KEY(translation, book, chapter, verse)) WITHOUT ROWID;
 CREATE VIRTUAL TABLE IF NOT EXISTS verse_fts USING fts5(translation UNINDEXED, book UNINDEXED,
@@ -31,6 +31,8 @@ const SCHEMAS: &[&str] = &[
     crate::files::SCHEMA,
 ];
 
+/// The setting that is "1" from an import's first new hymn until a run finishes it.
+pub(crate) const UNFINISHED_IMPORT: &str = "import-unfinished";
 const BACKUPS_KEPT: usize = 7;
 
 /// `YYYY-MM-DD`: digits and dashes in those places.
@@ -134,54 +136,19 @@ impl Library {
         })
     }
 
-    /// Writes `dir/library-<date>.db` unless it exists, then keeps the newest seven.
+    /// Writes `dir/library-<date>.db` unless it exists, then keeps it and the six newest others.
     pub fn backup(&self, dir: &Path, date: &str) -> Result<()> {
-        self.copy_to(dir, date, false)
-    }
-
-    /// Today's date here, as YYYY-MM-DD.
-    pub fn today(&self) -> Result<String> {
-        self.with(|db| Ok(db.query_row("SELECT date('now', 'localtime')", [], |r| r.get(0))?))
-    }
-
-    /// Like [`Library::backup`] for today, but replaces a copy made earlier in the day.
-    pub fn backup_before_import(&self, dir: &Path) -> Result<()> {
-        self.copy_to(dir, &self.today()?, true)
-    }
-
-    fn copy_to(&self, dir: &Path, date: &str, replace: bool) -> Result<()> {
         if !is_date(date) {
             return Err(format!("not a YYYY-MM-DD date: {date}").into());
         }
         let file = dir.join(format!("library-{date}.db"));
-        let empty = self.with(|db| {
-            Ok(
-                !db.query_row("SELECT EXISTS(SELECT 1 FROM verse)", [], |r| {
-                    r.get::<_, bool>(0)
-                })?,
-            )
-        })?;
-        if empty || (!replace && file.exists()) {
+        if !self.copy_to(&file, false)? {
             return Ok(());
         }
-        std::fs::create_dir_all(dir)?;
-        // write under another name, so a cut-off copy never counts as the day's backup
-        let part = file.with_extension("part");
-        if part.exists() {
-            std::fs::remove_file(&part)?;
-        }
-        let target = part.to_str().ok_or("the backup folder name is not UTF-8")?;
-        self.with(|db| Ok(db.execute("VACUUM INTO ?1", [target])?))?;
-        // on the disk before it may replace a good copy
-        std::fs::File::options()
-            .write(true)
-            .open(&part)?
-            .sync_all()?;
-        std::fs::rename(&part, &file)?;
-
         let mut backups = Vec::new();
         for entry in std::fs::read_dir(dir)? {
-            let path = entry?.path();
+            let entry = entry?;
+            let path = entry.path();
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             // only exact names are ours: anything else may be a copy someone made by hand
             let Some((_, kind)) = name
@@ -191,17 +158,74 @@ impl Library {
             else {
                 continue;
             };
+            if entry.file_type()?.is_dir() {
+                continue;
+            }
             match kind {
-                "db" => backups.push(path),
+                // the one just written stays, even if the clock is behind the older names
+                "db" if path != file => backups.push(path),
                 "part" => std::fs::remove_file(path)?,
                 _ => {}
             }
         }
         backups.sort();
-        for old in &backups[..backups.len().saturating_sub(BACKUPS_KEPT)] {
+        for old in &backups[..backups.len().saturating_sub(BACKUPS_KEPT - 1)] {
             std::fs::remove_file(old)?;
         }
         Ok(())
+    }
+
+    /// Today's date here, as YYYY-MM-DD.
+    pub fn today(&self) -> Result<String> {
+        self.with(|db| Ok(db.query_row("SELECT date('now', 'localtime')", [], |r| r.get(0))?))
+    }
+
+    /// Writes `dir/library-before-import.db`, apart from the daily copies. While an import is
+    /// unfinished the copy is kept: the library now holds half of that import.
+    pub fn backup_before_import(&self, dir: &Path) -> Result<()> {
+        let unfinished = self.setting(UNFINISHED_IMPORT)?.as_deref() == Some("1");
+        self.copy_to(&dir.join("library-before-import.db"), !unfinished)?;
+        Ok(())
+    }
+
+    /// The import has nothing more to add, so the next import may replace the copy from before this one.
+    pub fn import_finished(&self) -> Result<()> {
+        self.set_setting(UNFINISHED_IMPORT, "0")
+    }
+
+    /// True if `file` was written: not for a library without a Bible, nor over a file unless
+    /// `replace`.
+    fn copy_to(&self, file: &Path, replace: bool) -> Result<bool> {
+        let empty = self.with(|db| {
+            Ok(
+                !db.query_row("SELECT EXISTS(SELECT 1 FROM verse)", [], |r| {
+                    r.get::<_, bool>(0)
+                })?,
+            )
+        })?;
+        if empty || (!replace && file.is_file()) {
+            return Ok(false);
+        }
+        std::fs::create_dir_all(file.parent().ok_or("no backup folder")?)?;
+        // write under another name, so a cut-off copy never counts as a backup
+        let part = file.with_extension("part");
+        if part.is_file() {
+            std::fs::remove_file(&part)?;
+        }
+        let target = part.to_str().ok_or("the backup folder name is not UTF-8")?;
+        let copy = || -> Result<()> {
+            self.with(|db| Ok(db.execute("VACUUM INTO ?1", [target])?))?;
+            // on the disk before it may replace a good copy
+            std::fs::File::options()
+                .write(true)
+                .open(&part)?
+                .sync_all()?;
+            Ok(std::fs::rename(&part, file)?)
+        };
+        copy().inspect_err(|_| {
+            let _ = std::fs::remove_file(&part);
+        })?;
+        Ok(true)
     }
 }
 
@@ -289,6 +313,84 @@ mod tests {
         lib.backup(&out, "2026-01-09").unwrap();
         assert_eq!(names(), want);
         assert_eq!(copied("ADB1905"), 0);
+    }
+
+    fn files(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn with_bible(dir: &Path) -> Library {
+        let lib = Library::open(&dir.join("library.db")).unwrap();
+        import_bible(&lib, "KJV", JSON).unwrap();
+        lib
+    }
+
+    #[test]
+    fn a_backup_survives_its_own_cleanup_when_the_clock_is_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = with_bible(dir.path());
+        let out = dir.path().join("backups");
+        for day in 1..=7 {
+            lib.backup(&out, &format!("2030-01-0{day}")).unwrap();
+        }
+        lib.backup(&out, "2026-01-01").unwrap();
+        let names = files(&out);
+        assert_eq!(names.len(), 7, "{names:?}");
+        assert_eq!(names[0], "library-2026-01-01.db");
+        assert_eq!(names[1], "library-2030-01-02.db");
+    }
+
+    #[test]
+    fn the_pre_import_backup_is_apart_from_the_daily_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = with_bible(dir.path());
+        let out = dir.path().join("backups");
+        for day in 1..=7 {
+            lib.backup(&out, &format!("2026-01-0{day}")).unwrap();
+        }
+        let mut want = files(&out);
+        lib.backup_before_import(&out).unwrap();
+        // the import was cut off after adding a hymn, and is started again
+        lib.set_setting(UNFINISHED_IMPORT, "1").unwrap();
+        import_bible(&lib, "ADB1905", JSON).unwrap();
+        lib.backup_before_import(&out).unwrap();
+        want.push("library-before-import.db".into());
+        assert_eq!(files(&out), want);
+        let copy = Library::open(&out.join("library-before-import.db")).unwrap();
+        assert_eq!(copy.verse_count("ADB1905").unwrap(), 0);
+    }
+
+    #[test]
+    fn a_failed_copy_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = with_bible(dir.path());
+        let out = dir.path().join("backups");
+        // folders where the copies should go, so the last step fails
+        let today = format!("library-{}.db", lib.today().unwrap());
+        for name in [today.as_str(), "library-before-import.db"] {
+            std::fs::create_dir_all(out.join(name)).unwrap();
+        }
+        let before = files(&out);
+        assert!(lib.backup_before_import(&out).is_err());
+        assert_eq!(files(&out), before);
+    }
+
+    #[test]
+    fn a_folder_named_like_a_backup_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = with_bible(dir.path());
+        let out = dir.path().join("backups");
+        std::fs::create_dir_all(out.join("library-2020-01-01.db")).unwrap();
+        std::fs::create_dir_all(out.join("library-2020-01-02.part")).unwrap();
+        for day in 1..=9 {
+            lib.backup(&out, &format!("2026-01-0{day}")).unwrap();
+        }
+        assert_eq!(files(&out).len(), 7 + 2);
     }
 
     #[test]

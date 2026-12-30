@@ -106,7 +106,7 @@ Do not close the program's window instead: on Windows the projector can then sta
 - **Phones cannot connect:** check they are on the same Wi-Fi. On Windows, check that the firewall allows the program on private networks.
 - **The address shows 127.0.0.1:** the computer was not on a network. Connect it, then start the program again.
 
-Your settings and Bibles are kept in `~/.local/share/easypresenter` (Ubuntu) or `%LOCALAPPDATA%\EasyPresenter` (Windows). The `backups` folder inside holds up to seven daily copies.
+Your settings and Bibles are kept in `~/.local/share/easypresenter` (Ubuntu) or `%LOCALAPPDATA%\EasyPresenter` (Windows). The `backups` folder inside holds up to seven daily copies, and one from before the last hymn import (`library-before-import.db`).
 
 ## About the Windows version
 

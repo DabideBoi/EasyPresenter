@@ -961,7 +961,13 @@ fn run_import(shared: &Arc<Shared>) -> String {
     match done {
         Ok(added) => {
             let missed = added + refills < progress(shared).total;
-            let again = if missed || incomplete() > 0 {
+            let left = missed || incomplete() > 0;
+            // A run that adds nothing is finished too: some files may never come. If this is
+            // not saved, the older copy is kept: the safe side.
+            if added == 0 || !left {
+                let _ = app.lib.import_finished();
+            }
+            let again = if left {
                 " Some could not be fetched completely: run the import again to fill them in."
             } else {
                 ""
