@@ -56,6 +56,7 @@ onScreen((screen) => {
   // the whole song and the music are for other pages, and must not move the reader
   delete screen.song;
   delete screen.music;
+  delete screen.queue;
   // of Canva and YouTube only what is drawn here counts, or each notice would move the reader
   const media = screen.media;
   delete screen.media;

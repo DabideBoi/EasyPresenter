@@ -828,6 +828,8 @@ pub struct Staged {
     pub up: bool,
     /// The browser's media tab still holds the live item.
     pub tab: bool,
+    /// While something loads: `tab` as it was, until the load has replaced what the tab holds.
+    pub had: bool,
     /// The projector page may not be in front.
     pub away: bool,
     /// Why something is not on screen.
@@ -910,6 +912,8 @@ pub enum Command {
     Back,
     /// Toggles.
     Blank,
+    /// Blank, or not: what a button that says so asks for.
+    SetBlank(bool),
 }
 
 struct Inner {
@@ -1014,11 +1018,29 @@ impl Hub {
         mark_of(&self.lock())
     }
 
+    /// A press for text: a load it cannot replace at once is stopped now, and the older item's
+    /// tab is wanted again. `mark`: of this press, if taken already; a newer press leaves all as
+    /// it is. Returns the press's mark, and whether a load was stopped.
+    pub fn stop_load(&self, mark: Option<u64>) -> (u64, bool) {
+        let mut inner = self.lock();
+        inner.acted += u64::from(mark.is_none());
+        let mark = mark.unwrap_or_else(|| mark_of(&inner));
+        if mark_of(&inner) != mark || inner.staged.loading.is_none() {
+            return (mark, false);
+        }
+        inner.staged.interrupt(false);
+        inner.staged.tab = inner.staged.had;
+        let mut screen = self.current();
+        screen.media = inner.staged.told(&inner.live);
+        self.screen.send_replace(screen);
+        (mark_of(&inner), true)
+    }
+
     fn apply_to(&self, inner: &mut Inner, command: Command, queued: i64) -> Result<Screen> {
         inner.acted += 1;
         let mut next = inner.live.clone();
-        let interrupts = matches!(command, Command::Show(_) | Command::Blank);
-        let moves = !matches!(command, Command::Blank);
+        let moves = !matches!(command, Command::Blank | Command::SetBlank(_));
+        let interrupts = !matches!(command, Command::Next | Command::Back);
         let shows = matches!(command, Command::Show(_));
         match command {
             Command::Show(item) => {
@@ -1031,6 +1053,7 @@ impl Hub {
             Command::Next => next.page += 1,
             Command::Back => next.page = next.page.saturating_sub(1),
             Command::Blank => next.blank = !next.blank,
+            Command::SetBlank(blank) => next.blank = blank,
         }
         // a Show reads the library anew; the rest keep to what is on screen
         let held = inner.held.as_ref().filter(|_| !shows);

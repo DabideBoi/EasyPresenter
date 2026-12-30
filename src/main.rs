@@ -151,7 +151,7 @@ fn run() -> Result<()> {
         lib: lib.clone(),
         hub,
         projector: projector.clone(),
-        follow_url: format!("http://{ip}:{port}/"),
+        follow_url: Arc::new(move || format!("http://{}:{port}/", local_ip())),
         data: data.clone(),
         fetch: Arc::new(fetch),
         // HymnSite is asked for one file at a time, this far apart

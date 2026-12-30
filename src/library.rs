@@ -411,6 +411,15 @@ impl Library {
         let target = part.to_str().ok_or("the backup folder name is not UTF-8")?;
         let copy = || -> Result<()> {
             self.with(|db| Ok(db.execute("VACUUM INTO ?1", [target])?))?;
+            // backups together must not add up to more of a translation than may be stored;
+            // the verses can be fetched again. VACUUM leaves none of them in a freed page.
+            let copied = Connection::open(&part)?;
+            let fetched = "DELETE FROM saved_verse
+                WHERE translation NOT IN (SELECT translation FROM saved_permission)";
+            if copied.execute(fetched, [])? > 0 {
+                copied.execute("VACUUM", [])?;
+            }
+            drop(copied);
             // on the disk before it may replace a good copy
             std::fs::File::options()
                 .write(true)
@@ -448,6 +457,35 @@ mod tests {
             std::fs::read(&path).unwrap() == before,
             "library.db changed"
         );
+    }
+
+    #[test]
+    fn a_backup_holds_copyrighted_verses_only_with_a_permission() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = with_bible(dir.path());
+        lib.with(|db| {
+            Ok(db.execute_batch(
+                "INSERT INTO saved_verse VALUES ('ESV', 43, 3, 16, 16, 'fetched-words', 1),
+                   ('NASB', 43, 3, 16, 16, 'permitted-words', 1);
+                 INSERT INTO saved_permission VALUES ('NASB', 'a letter');",
+            )?)
+        })
+        .unwrap();
+        lib.backup(&dir.path().join("daily"), "2026-01-01").unwrap();
+        lib.backup_before_import(&dir.path().join("import")).unwrap();
+        let kept = |db: &Connection| {
+            let sql = "SELECT group_concat(translation) FROM saved_verse";
+            db.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap()
+        };
+        for copy in ["daily/library-2026-01-01.db", "import/library-before-import.db"] {
+            let bytes = std::fs::read(dir.path().join(copy)).unwrap();
+            // not in a freed page either
+            assert!(!bytes.windows(13).any(|w| w == b"fetched-words"), "{copy}");
+            let copy = Library::open(&dir.path().join(copy)).unwrap();
+            assert_eq!(copy.with(|db| Ok(kept(db))).unwrap(), "NASB");
+            assert_eq!(copy.verse_count("KJV").unwrap(), 1);
+        }
+        assert_eq!(lib.with(|db| Ok(kept(db))).unwrap(), "ESV,NASB", "the library is left alone");
     }
 
     #[test]

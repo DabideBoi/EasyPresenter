@@ -134,7 +134,7 @@ fn server(dir: &Path, pause: Duration) -> Server {
         lib: lib.clone(),
         hub: hub.clone(),
         projector: None,
-        follow_url: String::new(),
+        follow_url: Arc::new(String::new),
         data: dir.into(),
         fetch: Arc::new(|_| Err("no network".into())),
         pause: Duration::ZERO,
@@ -155,9 +155,9 @@ fn server(dir: &Path, pause: Duration) -> Server {
         .timeout_global(Some(Duration::from_secs(5)));
     let mut s = Server { base, agent: config.build().into(), cookie: String::new(), hub, lib, fake, _runtime: runtime };
     // refused when the PIN is there already, after a restart
-    s.post("/api/setup", json!({"pin": "1234"}));
+    s.post("/api/setup", json!({"pin": "123456"}));
     let url = format!("{}/api/login", s.base);
-    let r = s.agent.post(url).header("content-type", "application/json").send(json!({"pin": "1234"}).to_string()).unwrap();
+    let r = s.agent.post(url).header("content-type", "application/json").send(json!({"pin": "123456"}).to_string()).unwrap();
     s.cookie = r.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().into();
     s
 }
