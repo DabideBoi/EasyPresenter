@@ -1,6 +1,6 @@
 # EasyPresenter design
 
-Status: draft, waiting for approval
+Status: approved with the Ubuntu and Windows change, 2026-12-30
 Date: 2026-12-30
 
 Items marked **(call)** were chosen by the designer, not stated by the church. They can be changed.
@@ -36,7 +36,7 @@ The church currently juggles several applications during a service. EasyPresente
 ## Constraints
 
 - Written in Rust.
-- First target is Linux (Debian 13, Hyprland, Chromium 143). The church computer's system is not confirmed. Nothing in the server may depend on Hyprland; only window placement may.
+- The church computer runs Ubuntu, so Ubuntu is the first target. A Windows version is prepared alongside it: the code must build for Windows at every stage, and system-specific code stays in one small module (finding the browser, placing the window, preventing sleep, data folder). Windows counts as supported only after a test on a real Windows computer. Development happens on Debian 13 with Hyprland.
 - **Copyrighted translations** (AMP, ESV, NASB, LSB, MBBTAG): Bible Gateway's terms forbid downloading or archiving, and allow quoting up to 250 verses, never a complete book. The app enforces this limit (see Bible).
 - Phones must be able to reach the church computer over the local network. Guest Wi-Fi often blocks this. Test it on the church's Wi-Fi at the start of stage 2; the fallback is a dedicated router, which needs no internet. **(call)**
 - Bible Gateway's crawl rules ask for 15 seconds between automated requests.
@@ -159,7 +159,15 @@ One dedicated Chromium window runs full screen on the projector with its own pro
 - **No internet:** the control page says so and the projector stays on the current item.
 - **Only** `https` links to Canva and YouTube are accepted.
 
-Launch with `--kiosk --class=ep-proj --autoplay-policy=no-user-gesture-required --remote-debugging-port=0` and the dedicated `--user-data-dir`. Hyprland window rules matching `ep-proj` choose the monitor. Other desktops use `--ozone-platform=x11 --window-position`. The program prevents screen sleep while running.
+Launch with `--kiosk --class=ep-proj --autoplay-policy=no-user-gesture-required --remote-debugging-port=0` and the dedicated `--user-data-dir`. The program prevents screen sleep while running. By system:
+
+| System | Browser | Choosing the projector screen |
+|---|---|---|
+| Ubuntu (GNOME) | Google Chrome from Google's `.deb`, else Chromium. Ubuntu's own Chromium is a snap, which restricts where the profile folder can be, so prefer Chrome. **(call)** | `--ozone-platform=x11 --window-position=X,Y` |
+| Windows | Chrome, else Edge, which comes with Windows. **(call)** | `--window-position=X,Y` |
+| Hyprland (development) | Chromium | window rules matching `ep-proj` |
+
+The operator picks the projector screen once on the control page, and the choice is saved.
 
 If Chromium closes, the program restarts it and restores the live item.
 
@@ -181,7 +189,7 @@ Automated:
 - Commands without a PIN are refused; read-only pages cannot change state.
 - A full service with the network off: hymn, saved verse, unsaved verse, blank.
 
-By hand, on the church's equipment: second-monitor placement, flashes when switching tabs, sound, a real Canva login and private design, animations and videos inside slides, several phones at once.
+By hand, on the church's Ubuntu computer, and again on a Windows computer before calling Windows supported: second-monitor placement, flashes when switching tabs, sound, a real Canva login and private design, animations and videos inside slides, several phones at once.
 
 ## Build order
 
