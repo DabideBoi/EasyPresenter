@@ -6,12 +6,14 @@
 use crate::auth::{Auth, Refused, is_this_computer};
 use crate::files;
 use crate::hymns::{self, Hymn};
+use crate::import::WordsImport;
 use crate::library::Library;
-use crate::live::{ClipHeard, ClipReport, Command, Hub, Item, Live, Report, Screen, hymn_title, render};
+use crate::live::{ClipHeard, ClipReport, Command, Hub, Item, Live, Report, Screen, render};
 use crate::music::{self, Instrument};
 use crate::platform::{self, Monitor, ProjectorHandle};
 use crate::reference::{Passage, parse};
 use crate::search::search;
+use crate::words;
 use crate::stage::{self, Player, Stage};
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{ConnectInfo, Path, Query, Request, State};
@@ -35,8 +37,6 @@ use tokio_stream::wrappers::WatchStream;
 const MONITOR: &str = "monitor";
 const COOKIE: &str = "ep";
 const FOUND: usize = 20;
-/// Hymns listed among the verses for words.
-const FOUND_HYMNS: usize = 5;
 const LYRICS_CHARS: usize = 20_000;
 const NAME_CHARS: usize = 200;
 /// The projector reports every 3 s while it plays.
@@ -56,6 +56,8 @@ pub struct App {
     pub fetch: Fetch,
     /// Between requests to HymnSite.
     pub pause: Duration,
+    /// The download of the Greek and Hebrew words.
+    pub words: Arc<Mutex<WordsImport>>,
     /// The browser that shows Canva and YouTube; none without a projector window.
     pub player: Option<Arc<dyn Player>>,
     /// How long a loaded video page is left alone before it is shown.
@@ -128,6 +130,10 @@ pub fn router(app: App) -> Router {
         .route("/api/files/check", post(check_file))
         .route("/api/files/rename", post(rename_file))
         .route("/api/files/delete", post(delete_file))
+        // Greek and Hebrew
+        .route("/api/words", get(verse_words))
+        .route("/api/words/status", get(words_status))
+        .route("/api/definition", get(definition))
         .route_layer(from_fn_with_state(shared.clone(), need_session));
     let api = Router::new()
         .route("/api/events", get(events))
@@ -147,6 +153,7 @@ pub fn router(app: App) -> Router {
         .route("/projector", get(|| file("projector.html")))
         .route("/control", get(|| file("control.html")))
         .route("/musicians", get(|| file("musicians.html")))
+        .route("/about", get(|| file("about.html")))
         .route(
             "/web/{file}",
             get(|Path(name): Path<String>| async move { file(&name).await }),
@@ -310,6 +317,7 @@ async fn file(name: &str) -> Response {
     built_in!(
         "control.html" "text/html",
         "control.js" "text/javascript",
+        "about.html" "text/html",
         "projector.html" "text/html",
         "projector.js" "text/javascript",
         "follow.html" "text/html",
@@ -417,26 +425,47 @@ fn item(lib: &Library, passage: Passage, translations: Vec<String>) -> Answer<It
 #[derive(Deserialize)]
 struct Find {
     q: String,
+    #[serde(rename = "in", default)]
+    within: Within,
+    /// 1: hymns are searched by their words too.
+    #[serde(default)]
+    lyrics: u8,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+enum Within {
+    #[default]
+    Bible,
+    Dictionary,
+    Hymn,
+}
+
+#[derive(Serialize, Default)]
 struct Found {
     #[serde(skip_serializing_if = "Option::is_none")]
     passage: Option<Passage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     hymn: Option<i64>,
+    /// A Strong's number, and the word it stands for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    definition: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lemma: Option<String>,
     title: String,
     preview: String,
 }
 
-fn found_hymn(hymn: Hymn) -> Found {
+/// Under the title: the line that matched, or the first one.
+fn found_hymn((hymn, line): (Hymn, Option<String>)) -> Found {
     let sections = hymns::sections(&hymn.lyrics);
     let first = sections.first().and_then(|s| s.lines.first());
     Found {
         passage: None,
         hymn: Some(hymn.id),
-        title: hymn_title(&hymn),
-        preview: first.map(|l| l.text.clone()).unwrap_or_default(),
+        preview: line.unwrap_or_else(|| first.map(|l| l.text.clone()).unwrap_or_default()),
+        title: hymn.title,
+        ..Found::default()
     }
 }
 
@@ -464,6 +493,7 @@ fn find_verses(lib: &Library, q: &str) -> Answer<Vec<Found>> {
                 hymn: None,
                 title: passage.display(translation == "ADB1905"),
                 preview: verse.text,
+                ..Found::default()
             });
         }
         if found.len() == FOUND {
@@ -473,23 +503,38 @@ fn find_verses(lib: &Library, q: &str) -> Answer<Vec<Found>> {
     Ok(found)
 }
 
+fn find_words(shared: &Shared, q: &str) -> Answer<Vec<Found>> {
+    let complete = words_progress(shared).complete;
+    let entries = words::dictionary(&shared.app.lib, complete)?;
+    let found = words::search(&entries, q, FOUND);
+    let found = found.into_iter().map(|d| Found {
+        title: format!("{} · {}", d.translit, d.strongs),
+        preview: d.gloss,
+        lemma: Some(d.lemma),
+        definition: Some(d.strongs),
+        ..Found::default()
+    });
+    Ok(found.collect())
+}
+
 async fn find(State(shared): S, query: Result<Query<Find>, QueryRejection>) -> Answer<Response> {
-    let Query(Find { q }) = query?;
-    let found = blocking(shared, move |s| {
-        let lib = &s.app.lib;
-        // a bare number is a hymn number
-        let number = q.trim().parse::<u32>().is_ok();
-        let limit = if number { FOUND } else { FOUND_HYMNS };
-        let songs = lib.with(|db| hymns::find(db, &q, limit))?;
-        let songs = songs.into_iter().map(found_hymn);
-        if number {
-            return Ok(songs.collect());
+    let Query(Find { q, within, lyrics }) = query?;
+    let found = blocking(shared, move |s| match within {
+        Within::Bible => find_verses(&s.app.lib, &q),
+        Within::Hymn => {
+            let songs = s
+                .app
+                .lib
+                .with(|db| hymns::find(db, &q, lyrics == 1, FOUND))?;
+            Ok(songs.into_iter().map(found_hymn).collect())
         }
-        let mut found = find_verses(lib, &q)?;
-        // the best verse stays first, and the hymns stay in sight
-        let at = found.len().min(1);
-        found.splice(at..at, songs);
-        Ok(found)
+        Within::Dictionary => {
+            let found = find_words(s, &q)?;
+            match words_note(s) {
+                note if found.is_empty() && !note.is_empty() => Err(bad(note)),
+                _ => Ok(found),
+            }
+        }
     })
     .await?;
     Ok(Json(found).into_response())
@@ -542,6 +587,8 @@ struct Show {
     passage: Option<Passage>,
     #[serde(default)]
     translations: Vec<String>,
+    /// A Strong's number.
+    definition: Option<String>,
 }
 
 async fn show(State(shared): S, body: Body<Show>) -> Answer<Json<Screen>> {
@@ -550,9 +597,14 @@ async fn show(State(shared): S, body: Body<Show>) -> Answer<Json<Screen>> {
         file,
         passage,
         translations,
+        definition,
     }) = body?;
     let shared_after = shared.clone();
     let item = blocking(shared, move |s| {
+        if let Some(wanted) = definition {
+            let strongs = stored_definition(s, &wanted)?.strongs;
+            return Ok(Item::Definition { strongs });
+        }
         let item = match (hymn, passage, file) {
             (None, None, Some(file)) => file_item(&s.app, file)?,
             (Some(id), None, None) => Item::Hymn { id },
@@ -760,7 +812,6 @@ async fn read_hymn(State(shared): S, Path(id): Path<i64>) -> Answer<Response> {
         let h = stored_hymn(&s.app.lib, id)?;
         Ok(Json(json!({
             "id": h.id,
-            "number": h.number,
             "title": h.title,
             "author": h.author,
             "composer": h.composer,
@@ -777,7 +828,6 @@ async fn read_hymn(State(shared): S, Path(id): Path<i64>) -> Answer<Response> {
 struct Edited {
     #[serde(default)]
     id: i64,
-    number: Option<u32>,
     title: String,
     #[serde(default)]
     author: String,
@@ -807,7 +857,6 @@ async fn save_hymn(State(shared): S, body: Body<Edited>) -> Answer<impl IntoResp
             id => stored_hymn(&s.app.lib, id).map_err(|_| bad("That hymn no longer exists."))?,
         };
         let hymn = Hymn {
-            number: edit.number,
             title,
             author: edit.author.trim().into(),
             composer: edit.composer.trim().into(),
@@ -965,6 +1014,90 @@ async fn import(State(shared): S, body: Body<Run>) -> Answer<impl IntoResponse> 
         now.message = message;
     });
     Ok(Json(json!({})))
+}
+
+// ── Greek and Hebrew ─────────────────────────────────────────────────────────
+
+fn words_progress(shared: &Shared) -> WordsImport {
+    let words = &shared.app.words;
+    words.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// Why words or definitions may be missing; empty once every file is in the library.
+fn words_note(shared: &Shared) -> &'static str {
+    let now = words_progress(shared);
+    match (now.complete, now.running) {
+        (true, _) => "",
+        (false, true) => "The Greek and Hebrew words are still being downloaded.",
+        (false, false) => "The Greek and Hebrew words are not downloaded yet.",
+    }
+}
+
+async fn words_status(State(shared): S) -> Json<WordsImport> {
+    Json(words_progress(&shared))
+}
+
+#[derive(Deserialize)]
+struct Verses {
+    book: u8,
+    chapter: u16,
+    start: u16,
+    end: u16,
+}
+
+/// The words of each verse of a passage, whatever translations are shown.
+async fn verse_words(
+    State(shared): S,
+    query: Result<Query<Verses>, QueryRejection>,
+) -> Answer<Response> {
+    let Query(v) = query?;
+    blocking(shared, move |s| {
+        let lib = &s.app.lib;
+        let passage = Passage {
+            book: v.book,
+            chapter: v.chapter,
+            start: v.start,
+            end: v.end,
+        };
+        // any stored Bible says which verses there are; KJV is the one the words follow
+        let mut names = stored(lib)?;
+        names.sort_by_key(|n| n != "KJV");
+        let mut verses = Vec::new();
+        if let Some(translation) = names.first() {
+            for verse in lib.verses(translation, &passage)? {
+                let found = lib.with(|db| words::words(db, v.book, v.chapter, verse.n))?;
+                verses.push(json!({"n": verse.n, "words": found}));
+            }
+        }
+        Ok(Json(json!({"note": words_note(s), "verses": verses})).into_response())
+    })
+    .await
+}
+
+fn stored_definition(shared: &Shared, strongs: &str) -> Answer<words::Definition> {
+    let found = shared.app.lib.with(|db| words::definition(db, strongs))?;
+    found.ok_or_else(|| match words_note(shared) {
+        "" => bad("There is no definition for that word."),
+        note => bad(note),
+    })
+}
+
+#[derive(Deserialize)]
+struct Wanting {
+    strongs: String,
+}
+
+async fn definition(
+    State(shared): S,
+    query: Result<Query<Wanting>, QueryRejection>,
+) -> Answer<Json<words::Definition>> {
+    let Query(Wanting { strongs }) = query?;
+    blocking(shared, move |s| {
+        let found = stored_definition(s, &strongs)
+            .map_err(|Fail(_, why)| Fail(StatusCode::NOT_FOUND, why))?;
+        Ok(Json(found))
+    })
+    .await
 }
 
 // ── Music ────────────────────────────────────────────────────────────────────
@@ -1352,6 +1485,7 @@ mod tests {
             data: dir.into(),
             fetch: Arc::new(|_| Err("no network".into())),
             pause: Duration::ZERO,
+            words: Arc::default(),
             player: None,
             settle: Duration::ZERO,
         };
@@ -1394,6 +1528,71 @@ mod tests {
         let answer = wav(State(shared(dir.path())), from, name, Ok(wanted)).await;
         let status = answer.map_or_else(|f| f.0, |r| r.status());
         assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    /// The dictionary search as the route runs it, past the guards (they read the database).
+    fn words_for_love(shared: Arc<Shared>) -> Vec<serde_json::Value> {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let wanted = Find {
+                q: "love".into(),
+                within: Within::Dictionary,
+                lyrics: 0,
+            };
+            let answer = find(State(shared), Ok(Query(wanted))).await;
+            let body = answer
+                .unwrap_or_else(|_| panic!("search failed"))
+                .into_body();
+            let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        })
+    }
+
+    fn define(shared: &Shared, strongs: &str) {
+        let add = |db: &mut rusqlite::Connection| {
+            db.execute(
+                "INSERT INTO definitions VALUES (?1, 'ἀγάπη', 'agapē', 'love', '')",
+                [strongs],
+            )?;
+            Ok(())
+        };
+        shared.app.lib.with(add).unwrap();
+    }
+
+    fn words_complete(shared: &Shared) {
+        shared.app.words.lock().unwrap().complete = true;
+    }
+
+    #[test]
+    fn a_warm_dictionary_search_needs_no_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = shared(dir.path());
+        define(&shared, "G0026");
+        words_complete(&shared);
+        assert_eq!(words_for_love(shared.clone()).len(), 1);
+        let (done, wait) = std::sync::mpsc::channel();
+        let other = shared.clone();
+        let found = shared.app.lib.with(move |_| {
+            std::thread::spawn(move || done.send(words_for_love(other)));
+            Ok(wait.recv_timeout(Duration::from_secs(10)))
+        });
+        let found = found.unwrap().expect("the search waited for the database");
+        assert_eq!(found.len(), 1);
+    }
+
+    #[test]
+    fn a_half_imported_dictionary_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = shared(dir.path());
+        shared.app.words.lock().unwrap().running = true;
+        define(&shared, "G0001");
+        assert_eq!(words_for_love(shared.clone()).len(), 1);
+        define(&shared, "G0002");
+        assert_eq!(words_for_love(shared.clone()).len(), 2);
+        // the last of it arrives, then the import ends
+        define(&shared, "G0003");
+        words_complete(&shared);
+        assert_eq!(words_for_love(shared).len(), 3);
     }
 
     #[tokio::test]

@@ -1,11 +1,12 @@
 //! Downloads the Bibles and stores them in the library.
 
 use crate::library::Library;
-use crate::{Result, books};
+use crate::{Result, books, words};
 use rusqlite::params;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 /// Commit of scrollmapper/bible_databases; scripts/get-testdata.sh uses the same one.
@@ -295,6 +296,77 @@ fn osis(text: &str) -> Option<(u8, u16, u16)> {
     ))
 }
 
+// ── Greek and Hebrew ──
+
+/// How the download of the word study files is going.
+#[derive(Default, Clone, Serialize, Debug)]
+pub struct WordsImport {
+    pub running: bool,
+    /// Every file is in the library.
+    pub complete: bool,
+    pub done: usize,
+    pub total: usize,
+    /// Why it is not complete, once it has given up.
+    pub message: String,
+}
+
+/// Downloads the word study files the library lacks. A file that fails is tried again at the
+/// next start; a complete library is only read.
+pub fn ensure_words(
+    library: &Library,
+    urls: &[&str],
+    fetch: &dyn Fn(&str) -> Result<Vec<u8>>,
+    progress: &Mutex<WordsImport>,
+) {
+    let now = || progress.lock().unwrap_or_else(PoisonError::into_inner);
+    let key = |url: &str| format!("words {url}");
+    // last first: the definitions are there before the words that need them
+    let missing: Vec<&str> = urls
+        .iter()
+        .rev()
+        .copied()
+        .filter(|url| !matches!(library.setting(&key(url)), Ok(Some(_))))
+        .collect();
+    *now() = WordsImport {
+        running: !missing.is_empty(),
+        complete: missing.is_empty(),
+        done: urls.len() - missing.len(),
+        total: urls.len(),
+        message: String::new(),
+    };
+    let (mut offline, mut bad) = (false, false);
+    for url in missing {
+        let bytes = match fetch(url) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                eprintln!("Greek and Hebrew not downloaded: {url}: {e}");
+                offline = true;
+                continue;
+            }
+        };
+        let loaded = String::from_utf8(bytes)
+            .map_err(Into::into)
+            .and_then(|text| words::import_in_turns(library.connection(), url, &text))
+            .and_then(|_| library.set_setting(&key(url), "done"));
+        match loaded {
+            Ok(()) => now().done += 1,
+            Err(e) => {
+                eprintln!("Greek and Hebrew not loaded: {url}: {e}");
+                bad = true;
+            }
+        }
+    }
+    let mut end = now();
+    end.running = false;
+    end.complete = !offline && !bad;
+    let why = match (bad, offline) {
+        (true, _) => "Greek and Hebrew words: a file could not be loaded.",
+        (false, true) => "Greek and Hebrew words are not downloaded yet.",
+        (false, false) => return,
+    };
+    end.message = format!("{why} The program will try again at its next start.");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,5 +585,107 @@ mod tests {
         assert_eq!(unzip(zipped("12345678"), 8).unwrap(), "12345678");
         let error = unzip(zipped("123456789"), 8).unwrap_err();
         assert_eq!(error.to_string(), "the search topics file is too large");
+    }
+
+    /// The word study samples, padded to the sizes the real files have.
+    fn word_file(url: &str) -> Vec<u8> {
+        let (name, size) = [
+            ("Mat-Jhn", 14_188_364),
+            ("Act-Rev", 15_938_967),
+            ("Gen-Deu", 18_190_495),
+            ("Jos-Est", 24_500_357),
+            ("Job-Sng", 9_540_663),
+            ("Isa-Mal", 17_977_558),
+            ("TBESG", 4_736_983),
+            ("TBESH", 3_288_115),
+            ("strongs-hebrew", 2_003_130),
+        ]
+        .into_iter()
+        .find(|(part, _)| url.contains(part))
+        .unwrap();
+        let file = match name {
+            "TBESG" | "TBESH" => format!("{name}.txt"),
+            "strongs-hebrew" => "strongs-hebrew-dictionary.js".into(),
+            _ if url.contains("TAGNT") => format!("TAGNT {name}.txt"),
+            _ => format!("TAHOT {name}.txt"),
+        };
+        let mut bytes = std::fs::read(format!("tests/samples/words/{file}")).unwrap();
+        bytes.push(b'\n');
+        bytes.resize(size, b' ');
+        bytes
+    }
+
+    #[test]
+    fn words_are_fetched_once_and_a_failed_file_again_next_time() {
+        let (_dir, lib) = library();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let progress = Mutex::new(WordsImport::default());
+        let run = |broken: &str| {
+            asked.borrow_mut().clear();
+            let fetch = |url: &str| {
+                asked.borrow_mut().push(url.to_string());
+                match url.contains(broken) {
+                    true => Err("no network".into()),
+                    false => Ok(word_file(url)),
+                }
+            };
+            ensure_words(&lib, &words::FILES, &fetch, &progress);
+            progress.lock().unwrap().clone()
+        };
+        let love = || lib.with(|db| words::words(db, 43, 3, 16)).unwrap().len();
+
+        let first = run("TAGNT%20Mat-Jhn");
+        assert_eq!(
+            (first.running, first.complete, first.done, first.total),
+            (false, false, 8, 9)
+        );
+        assert!(
+            first.message.contains("not downloaded yet"),
+            "{}",
+            first.message
+        );
+        assert_eq!(asked.borrow().len(), 9);
+        // definitions first, so no word is offered without its meaning
+        assert!(asked.borrow()[0].contains("strongs-hebrew"));
+        assert_eq!(love(), 0);
+
+        let second = run("nothing is broken");
+        assert_eq!(
+            (second.complete, second.done, second.message.as_str()),
+            (true, 9, "")
+        );
+        assert_eq!(*asked.borrow(), [words::FILES[0]]);
+        assert!(love() > 0);
+
+        let changes = || lib.with(|db| Ok(db.total_changes())).unwrap();
+        let before = changes();
+        assert!(run("nothing is broken").complete);
+        assert!(asked.borrow().is_empty());
+        assert_eq!(changes(), before, "a complete library was written to");
+    }
+
+    #[test]
+    fn a_bad_word_file_is_reported_and_tried_again() {
+        let (_dir, lib) = library();
+        let progress = Mutex::new(WordsImport::default());
+        ensure_words(
+            &lib,
+            &words::FILES[..1],
+            &|_| Ok(b"<html>".to_vec()),
+            &progress,
+        );
+        let now = progress.lock().unwrap().clone();
+        assert!(
+            !now.complete && now.message.contains("could not be loaded"),
+            "{}",
+            now.message
+        );
+        ensure_words(
+            &lib,
+            &words::FILES[..1],
+            &|url| Ok(word_file(url)),
+            &progress,
+        );
+        assert!(progress.lock().unwrap().complete);
     }
 }

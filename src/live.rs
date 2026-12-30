@@ -8,6 +8,7 @@ use crate::media::{Media, Slide, Video};
 use crate::music::Instrument;
 use crate::reference::Passage;
 use crate::stage::Press;
+use crate::words;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -19,6 +20,10 @@ const PAGE_CHARS: usize = 320;
 const SETTING: &str = "live";
 /// A longer section of a hymn takes two screens.
 const SCREEN_LINES: usize = 8;
+/// What one screen of a definition takes in.
+const DEFINITION_CHARS: usize = 420;
+/// A short line of a definition takes a whole line of the screen.
+const LINE_CHARS: usize = 60;
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
 #[serde(tag = "kind", rename_all = "lowercase")]
@@ -31,6 +36,9 @@ pub enum Item {
     },
     Hymn {
         id: i64,
+    },
+    Definition {
+        strongs: String,
     },
     /// A Canva design or a YouTube video, in its own browser tab.
     Media {
@@ -70,6 +78,9 @@ pub struct Screen {
     /// "stanza 2 of 4" or "refrain".
     #[serde(skip_serializing_if = "String::is_empty")]
     pub note: String,
+    /// The Greek or Hebrew word whose definition is in `lines`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub word: Option<Headword>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub song: Option<Song>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -78,6 +89,15 @@ pub struct Screen {
     pub media: Option<OnMedia>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<Clip>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Headword {
+    pub lemma: String,
+    pub translit: String,
+    pub gloss: String,
+    /// Written right to left.
+    pub hebrew: bool,
 }
 
 /// The whole of the hymn on screen, for the musicians.
@@ -146,6 +166,7 @@ pub fn render(lib: &Library, live: &Live) -> Result<Screen> {
             columns: Vec::new(),
             lines: Vec::new(),
             note: String::new(),
+            word: None,
             song: None,
             music: None,
             media: None,
@@ -160,6 +181,7 @@ pub fn render(lib: &Library, live: &Live) -> Result<Screen> {
             columns: Vec::new(),
             lines: Vec::new(),
             note: String::new(),
+            word: None,
             song: None,
             music: None,
             media: None,
@@ -179,6 +201,7 @@ pub fn render(lib: &Library, live: &Live) -> Result<Screen> {
                 song: None,
                 music: None,
                 media: None,
+                word: None,
                 file: None,
             })
         }
@@ -187,6 +210,7 @@ pub fn render(lib: &Library, live: &Live) -> Result<Screen> {
             let hymn = hymn.ok_or("that hymn no longer exists")?;
             render_hymn(&hymn, live.page, live.blank)
         }
+        Item::Definition { strongs } => render_definition(lib, strongs, live.page, live.blank),
         Item::Passage {
             passage,
             translations,
@@ -254,19 +278,12 @@ fn render_passage(
         columns,
         lines: Vec::new(),
         note: String::new(),
+        word: None,
         song: None,
         music: None,
         media: None,
         file: None,
     })
-}
-
-/// A hymn's title with its number.
-pub fn hymn_title(hymn: &Hymn) -> String {
-    match hymn.number {
-        Some(n) => format!("Hymn {n} · {}", hymn.title),
-        None => hymn.title.clone(),
-    }
 }
 
 /// Cut in half until every part fits a screen.
@@ -312,7 +329,7 @@ fn render_hymn(hymn: &Hymn, page: usize, blank: bool) -> Result<Screen> {
     };
     Ok(Screen {
         kind: "hymn".into(),
-        title: hymn_title(hymn),
+        title: hymn.title.clone(),
         blank,
         page,
         pages: pages.len(),
@@ -322,15 +339,91 @@ fn render_hymn(hymn: &Hymn, page: usize, blank: bool) -> Result<Screen> {
             .map(|l| l.text.clone())
             .collect(),
         note,
+        word: None,
         song: Some(Song {
             id: hymn.id,
-            title: hymn_title(hymn),
+            title: hymn.title.clone(),
             stanzas,
             has_music: hymn.has_music,
             has_score: hymn.has_score,
             sections,
             section,
         }),
+        music: None,
+        media: None,
+        file: None,
+    })
+}
+
+/// The meaning's lines cut into screens, long lines between words.
+fn definition_pages(meaning: &str) -> Vec<Vec<String>> {
+    let mut lines = Vec::new();
+    for line in meaning.lines() {
+        let mut part = String::new();
+        for word in line.split_whitespace() {
+            if !part.is_empty() {
+                if part.chars().count() + 1 + word.chars().count() > DEFINITION_CHARS {
+                    lines.push(std::mem::take(&mut part));
+                } else {
+                    part.push(' ');
+                }
+            }
+            part.push_str(word);
+        }
+        if !part.is_empty() {
+            lines.push(part);
+        }
+    }
+    let mut pages = vec![Vec::new()];
+    let mut used = 0;
+    for line in lines {
+        let cost = line.chars().count().max(LINE_CHARS);
+        if used + cost > DEFINITION_CHARS && used > 0 {
+            pages.push(Vec::new());
+            used = 0;
+        }
+        used += cost;
+        if let Some(page) = pages.last_mut() {
+            page.push(line);
+        }
+    }
+    // a last screen with only an editor's initials is not worth a press of Next
+    if pages.len() > 1
+        && used <= LINE_CHARS
+        && let Some(last) = pages.pop()
+        && let Some(before) = pages.last_mut()
+    {
+        before.extend(last);
+    }
+    pages
+}
+
+fn render_definition(lib: &Library, strongs: &str, page: usize, blank: bool) -> Result<Screen> {
+    let found = lib.with(|db| words::definition(db, strongs))?;
+    let d = found.ok_or("there is no definition for that word")?;
+    let mut pages = definition_pages(&d.meaning);
+    let count = pages.len();
+    let page = page.min(count - 1);
+    Ok(Screen {
+        kind: "definition".into(),
+        title: format!("{} · {}", d.gloss, d.strongs),
+        blank,
+        page,
+        pages: count,
+        columns: Vec::new(),
+        lines: pages.swap_remove(page),
+        note: if count > 1 {
+            format!("part {} of {count}", page + 1)
+        } else {
+            String::new()
+        },
+        word: Some(Headword {
+            hebrew: d.strongs.starts_with('H'),
+            lemma: d.lemma,
+            translit: d.translit,
+            gloss: d.gloss,
+        }),
+        song: None,
         music: None,
         media: None,
         file: None,
@@ -1261,7 +1354,7 @@ mod tests {
             ("refrain", "sing", 3),
         ] {
             assert_eq!(screen.kind, "hymn");
-            assert_eq!(screen.title, "Hymn 7 · Joyful");
+            assert_eq!(screen.title, "Joyful");
             assert_eq!((screen.note.as_str(), screen.pages), (note, 4));
             assert_eq!(screen.lines, [line]);
             let song = screen.song.as_ref().unwrap();
@@ -1305,7 +1398,7 @@ mod tests {
         let id = song(&lib, "Nothing", "Refrain:");
         let error = hub.apply(Command::Show(Item::Hymn { id })).unwrap_err();
         assert!(error.to_string().contains("no words"), "{error}");
-        assert_eq!(hub.current().title, "Hymn 7 · Apart");
+        assert_eq!(hub.current().title, "Apart");
     }
 
     #[test]
@@ -1385,13 +1478,69 @@ mod tests {
         })
         .unwrap();
         hub.refresh();
-        assert_eq!(hub.current().title, "Hymn 7 · Renamed");
+        assert_eq!(hub.current().title, "Renamed");
         assert!(hub.current().music.is_some());
         lib.with(|db| crate::hymns::delete(db, id)).unwrap();
         hub.refresh();
         assert_eq!(hub.current().kind, "empty");
         assert!(hub.current().music.is_none());
         assert_eq!(Hub::load(lib).unwrap().current().kind, "empty");
+    }
+
+    #[test]
+    fn a_long_definition_is_walked_in_parts() {
+        let (_dir, lib) = library(&[20]);
+        let meaning = format!("first\n{}\nlast", "word ".repeat(300));
+        lib.with(|db| {
+            db.execute(
+                "INSERT INTO definitions VALUES ('H0001', 'אָב', 'av', 'father', ?1)",
+                [&meaning],
+            )?;
+            // only Greek meanings live in `definitions`; an empty one takes Strong's
+            db.execute(
+                "INSERT INTO definitions VALUES ('G0025', 'ἀγαπάω', 'agapaō', 'to love', 'short')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let hub = Hub::load(lib.clone()).unwrap();
+        let show = |strongs: &str| {
+            Command::Show(Item::Definition {
+                strongs: strongs.into(),
+            })
+        };
+        let mut screen = hub.apply(show("H0001")).unwrap();
+        assert_eq!(screen.kind, "definition");
+        assert_eq!(screen.title, "father · H0001");
+        let word = screen.word.clone().unwrap();
+        assert!(word.hebrew && word.lemma == "אָב");
+        assert!(screen.pages > 2);
+        assert_eq!(screen.note, format!("part 1 of {}", screen.pages));
+        let mut all = screen.lines.clone();
+        for _ in 1..screen.pages {
+            assert!(
+                screen
+                    .lines
+                    .iter()
+                    .map(|l| l.chars().count())
+                    .sum::<usize>()
+                    <= DEFINITION_CHARS + LINE_CHARS
+            );
+            screen = hub.apply(Command::Next).unwrap();
+            all.extend(screen.lines.clone());
+        }
+        // nothing lost, nothing twice
+        let text = |s: &str| s.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+        assert_eq!(text(&all.join(" ")), text(&meaning));
+        assert_eq!(hub.apply(Command::Back).unwrap().page, screen.page - 1);
+        // it survives a restart
+        assert_eq!(Hub::load(lib).unwrap().current().kind, "definition");
+
+        let short = hub.apply(show("G0025")).unwrap();
+        assert_eq!((short.pages, short.note.as_str()), (1, ""));
+        assert!(!short.word.unwrap().hebrew);
+        assert!(hub.apply(show("G9999")).is_err());
     }
 
     // ── Files ──
@@ -1478,6 +1627,31 @@ mod tests {
         // and hymn music stops when a file is shown
         hub.prepare(id, 1, Instrument::Piano).unwrap();
         assert!(hub.apply(file("p.png")).unwrap().music.is_none());
+    }
+
+    #[test]
+    fn a_definition_takes_a_video_off_and_a_file_takes_media_off() {
+        let (_dir, lib, hub) = playing();
+        lib.with(|db| {
+            db.execute(
+                "INSERT INTO definitions VALUES ('G0025', 'ἀγαπάω', 'agapaō', 'to love', ?1)",
+                ["word ".repeat(300)],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let word = Item::Definition { strongs: "G0025".into() };
+        let screen = hub.apply(Command::Show(word)).unwrap();
+        assert!(screen.file.is_none() && screen.music.is_none() && screen.pages > 1);
+        assert_eq!(hub.apply(Command::Next).unwrap().page, 1);
+        assert_eq!(hub.apply(Command::Back).unwrap().page, 0);
+        let video = Item::Media {
+            media: Media::YouTube { id: "aaaaaaaaaaa".into(), start: 0 },
+            name: "Song".into(),
+        };
+        assert!(hub.apply(Command::Show(video)).unwrap().media.is_some());
+        let screen = hub.apply(file("p.png")).unwrap();
+        assert!(screen.media.is_none() && screen.file.is_some());
     }
 
     #[test]

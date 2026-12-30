@@ -209,6 +209,7 @@ fn server() -> Server {
         pause: Duration::ZERO,
         player: Some(fake.clone()),
         settle: Duration::from_millis(50),
+        words: Default::default(),
     };
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
@@ -299,6 +300,23 @@ fn shows_after_loading_and_commands_reach_the_browser() {
     }
     // another phone's button for an item that has gone
     assert_eq!(s.post("/api/media/play", json!({"serial": 1})).0, 400);
+}
+
+#[test]
+fn a_definition_replaces_the_slides_and_next_walks_its_parts() {
+    let s = server();
+    s.define();
+    s.put_up(DESIGN);
+    s.fake.set(|k| k.calls.clear());
+    assert_eq!(s.post("/api/show", json!({"definition": "G25"})).0, 200);
+    assert_eq!(s.fake.front(), "projector");
+    assert_eq!(s.screen()["kind"], "definition");
+    assert_eq!(s.media(), Value::Null);
+    assert_eq!(s.post("/api/next", json!({})).0, 200);
+    assert_eq!(s.screen()["page"], 1);
+    assert_eq!(s.post("/api/back", json!({})).0, 200);
+    assert_eq!(s.screen()["page"], 0);
+    assert_eq!((s.fake.count("next"), s.fake.count("back")), (0, 0));
 }
 
 #[test]
@@ -405,14 +423,29 @@ enum Leave {
     Verse,
     Blank,
     Hymn(i64),
+    Definition,
 }
 
 impl Server {
+    /// A word whose meaning takes several screens.
+    fn define(&self) {
+        let meaning = "to love and to esteem\n".repeat(60);
+        self.lib
+            .with(|db| {
+                db.execute(
+                    "INSERT OR REPLACE INTO definitions VALUES ('G0025', 'ἀγαπάω', 'agapaō', 'to love', ?1)",
+                    [&meaning],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
     fn leave(&self, how: Leave) {
         let code = match how {
             Leave::Verse => self.verse().0,
             Leave::Blank => self.post("/api/blank", json!({})).0,
             Leave::Hymn(id) => self.post("/api/show", json!({"hymn": id})).0,
+            Leave::Definition => self.post("/api/show", json!({"definition": "G25"})).0,
         };
         assert_eq!(code, 200);
     }
@@ -422,6 +455,7 @@ impl Server {
             Leave::Verse => assert_eq!(self.screen()["title"], "John 3:16"),
             Leave::Blank => assert_eq!(self.screen()["blank"], true),
             Leave::Hymn(_) => assert_eq!(self.screen()["title"], "Song"),
+            Leave::Definition => assert_eq!(self.screen()["title"], "to love · G0025"),
         }
         assert_eq!(self.fake.front(), "projector", "{how:?} {:?}", self.fake.calls());
     }
@@ -436,12 +470,13 @@ impl Server {
 }
 
 #[test]
-fn a_verse_blank_or_hymn_during_the_switch_to_media_wins() {
-    for n in 0..3 {
+fn a_verse_blank_hymn_or_definition_during_the_switch_to_media_wins() {
+    for n in 0..4 {
         let s = server();
         let hymn = json!({"title": "Song", "lyrics": "1. words"});
         let id = s.post("/api/hymns", hymn).1["id"].as_i64().unwrap();
-        let how = [Leave::Verse, Leave::Blank, Leave::Hymn(id)][n];
+        s.define();
+        let how = [Leave::Verse, Leave::Blank, Leave::Hymn(id), Leave::Definition][n];
         s.fake.hold("show_media");
         s.post("/api/media", json!({"link": VIDEO, "name": "Sermon"}));
         s.waiting("show_media");
