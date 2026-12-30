@@ -2,7 +2,14 @@
 
 Do this once on the church computer, on a quiet day, with the screens on. Go in order. Tick a box only if you see what it says. If you do not, see the end of this page, then carry on.
 
-You need: the church computer, two phones on the church Wi-Fi, and about 45 minutes.
+You need: the church computer, two phones on the church Wi-Fi, the internet, and about two hours.
+
+Get these ready first:
+
+- the hymns imported (**Settings**, **Import hymns**; it takes an hour or more, so do it the day before)
+- a private Canva design of your own, and its link
+- a YouTube link, and a second one longer than an hour
+- one photo and one short MP4 video of your own, on a phone
 
 ## Start
 
@@ -50,9 +57,67 @@ You need: the church computer, two phones on the church Wi-Fi, and about 45 minu
 - [ ] 27. With the internet still unplugged, stop the program (step 23) and start it again (step 24). *It works.* Plug the cable back in.
 - [ ] 28. Leave everything alone for 15 minutes. *All four screens stay on, with no screen saver, lock screen or pop-up.*
 
+## Hymns and music
+
+- [ ] 29. Choose **Hymns**, type a word from a title, tap a hymn and press **Show on projector**. Press **NEXT ▶** and **◀ BACK**. *Stanzas and refrain follow in order. No music yet.*
+- [ ] 30. Press **♪ Play**. *The music comes from the church speakers.*
+- [ ] 31. Listen from the back while others sing. Set the computer's volume so it leads without being too loud. Try **Piano** and **Organ**. Write down the volume.
+- [ ] 32. While it plays press **BLANK**, **UNBLANK** and **NEXT ▶**. *The music goes on.* Show a Bible verse. *The music stops.*
+
+## Canva
+
+- [ ] 33. Open **Add media**, **Canva**, press **Sign in to Canva** and **OK**. *The sign-in page is on the church screens.* Sign in at the church computer. Do this when nobody is watching.
+- [ ] 34. Paste the link of your private design and press **Show**. *Your first slide is on the screens.* Press **NEXT ▶** and **◀ BACK**. *The slides change.*
+- [ ] 35. Show a Bible verse. *The verse returns at once.*
+
+## YouTube
+
+- [ ] 36. Under **YouTube**, paste a link and press **Show**. *The video is on the screens and does not move yet.* Press **▶ Play**. *Picture and sound.* Write down any advert you saw.
+- [ ] 37. Press **❚❚ Pause**, then **▶ Play**. *It stops and goes on.*
+- [ ] 38. Show the long video and press **▶ Play**. Type `1:00:00` and press **Go to**. *It goes on from there, still filling the screen.* Leave it playing for 10 minutes.
+
+## Your own picture and video
+
+- [ ] 39. Under **Add media**, **Local file**, choose your photo and press **Add**. Press **Show** beside it. *The photo fills the screen.*
+- [ ] 40. Do the same with your MP4 video. *It waits.* Press **▶ Play**. *Picture and sound, to the end, then black.*
+
+## The queue, on a real phone
+
+- [ ] 41. Add a verse, a hymn, your photo, your video and a YouTube link with **Add to queue**. Press **Queue** at the top. *All five are listed and you can read them.*
+- [ ] 42. Move one with **▲** and remove one with **✕**, then add it again. *Your finger hits the button you meant.*
+- [ ] 43. Press **Next** at the top, again and again. *Each item appears in order. Nothing plays until you press Play.*
+
+## Passages without internet
+
+- [ ] 44. At home, or with internet: set **Bible** to ESV, find a passage and press **Add to queue**. Wait until its row says **ready offline**.
+- [ ] 45. Unplug the **internet** cable from the router. Tap that row. *The passage is on the screens.*
+- [ ] 46. Still unplugged, search a passage you have never shown in ESV and press **Show on projector**. *After a few seconds the phone says it isn't saved, and the screens do not change.* Press **Show it in KJV**. *The passage appears.* Plug the cable back in.
+
+## Hebrew
+
+- [ ] 47. Find `Genesis 1:1`, tap it, press **Hebrew words**, tap a word and press **Show on projector**.
+- [ ] 48. Stand at the back. *The Hebrew letters and the small vowel points under them are clear, with no empty boxes.*
+
+## When the screen is covered or stuck
+
+- [ ] 49. At the church computer press **Alt+Tab** so another window covers the projector. On the phone, in **Settings**, press **Close projector**, **OK**, then **Open projector**. *The same picture returns on top, full screen.*
+
+## Phones on the church Wi-Fi
+
+- [ ] 50. Ask three or four people, with different kinds of phone, to scan the code. *Each sees what is on the screens. Show a hymn: the musicians' page (the address with* `musicians` *added) shows the whole song.*
+
+## A restart
+
+- [ ] 51. Turn the church computer off and on, and start the program. *The queue and your files are still there, nothing plays by itself, and the phone does not ask for the PIN.* Show your Canva design. *It does not ask you to sign in again.*
+
+## Keeping copies
+
+- Your pictures and videos are **not** part of the backups. Keep your own copies of them.
+- The library and each backup are about 33 MB.
+
 ## Windows
 
-- [ ] 29. Before relying on a Windows computer, do this whole page on it. Differences: start with a double-click on `easypresenter.exe`, and allow **Private networks** if the firewall asks. Do not close the program's window to stop it; use **Ctrl+C**.
+- [ ] 52. Before relying on a Windows computer, do this whole page on it. Differences: start with a double-click on `easypresenter.exe`, and allow **Private networks** if the firewall asks. Do not close the program's window to stop it; use **Ctrl+C**.
 
 ## If something fails
 
