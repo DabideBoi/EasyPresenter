@@ -43,10 +43,15 @@ function onScreen(callback, onConnection = () => {}) {
       if (source.readyState === EventSource.CLOSED) retry = setTimeout(connect, 2000);
     };
   }
+  // after sleep or a new Wi-Fi the screen shown may be old until the server answers
+  function rejoin() {
+    onConnection(false);
+    connect();
+  }
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) connect();
+    if (!document.hidden) rejoin();
   });
-  addEventListener('online', connect);
+  addEventListener('online', rejoin);
   addEventListener('offline', () => onConnection(false));
   connect();
 }
