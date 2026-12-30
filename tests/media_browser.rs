@@ -33,8 +33,8 @@ const PROJECTOR: &str = r#"<!DOCTYPE html><script>
 document.onvisibilitychange = () => fetch('/report/projector-' + document.visibilityState);
 </script>"#;
 
-/// Stands in for YouTube's watch page: it starts by itself, loads at `t`, goes full screen on
-/// `f` and moves to another video when its own ends. The id picks how it misbehaves.
+/// Stands in for YouTube's watch page: it starts by itself, loads at `t`, goes in and out of full
+/// screen on `f` and moves to another video when its own ends. The id picks how it misbehaves.
 const WATCH: &str = r#"<!DOCTYPE html><div id="movie_player" class="html5-video-player"><video></video></div><script>
 const query = new URLSearchParams(location.search), id = query.get('v');
 const say = s => fetch('/report/' + s), v = document.querySelector('video'), player = movie_player;
@@ -85,7 +85,24 @@ v.addEventListener('playing', () => {
   if (id === 'offline0000') Object.defineProperty(navigator, 'onLine', { get: () => false });
 });
 if (id === 'nofull00000') document.documentElement.requestFullscreen = player.requestFullscreen = () => Promise.reject();
-addEventListener('keydown', e => { if (e.key === 'f') document.documentElement.requestFullscreen(); });
+if (id === 'slowfull000') {
+  const enter = player.requestFullscreen;
+  player.requestFullscreen = async () => { await new Promise(done => setTimeout(done, 1500)); return enter.call(player); };
+}
+addEventListener('keydown', e => {
+  if (e.key !== 'f') return;
+  setTimeout(() => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen(),
+    id === 'slowfull000' ? 1500 : 0);
+});
+if (id === 'losesfull00') v.addEventListener('playing', () => setTimeout(() => document.exitFullscreen(), 1000), { once: true });
+// a page that reloads itself, once: some time after loading, or while playing
+const reload = after => {
+  if (sessionStorage.reloaded) return;
+  setTimeout(() => { sessionStorage.reloaded = 1; location.reload(); }, after);
+};
+if (sessionStorage.reloaded) say('reloaded');
+if (id === 'reloads0000') reload(3500);
+if (id === 'reloadplay0') v.addEventListener('playing', () => setTimeout(() => v.paused || reload(0), 1000));
 document.addEventListener('fullscreenchange', () => say(document.fullscreenElement ? 'full-screen' : 'windowed'));
 </script>"#;
 
@@ -300,6 +317,81 @@ async fn every_video_plays_full_screen_on_its_watch_page() {
     wait_video(&b, Video::Paused).await;
     assert_eq!(b.slide().await.unwrap(), None);
     b.next().await.unwrap(); // nothing to do for a video
+}
+
+/// The stand-in `id` loaded and put in front.
+async fn shown(id: &str) -> (Browser, Log, tempfile::TempDir, Chromium) {
+    let (local, log) = serve().await;
+    let profile = tempfile::tempdir().unwrap();
+    let chromium = chromium(profile.path(), &format!("{local}/projector"));
+    let b = connect(profile.path()).await;
+    b.load(&video(id), &format!("{local}/stand-in")).await.unwrap();
+    b.show_media().await.unwrap();
+    (b, log, profile, chromium)
+}
+
+fn count(log: &Log, what: &str) -> usize {
+    log.lock().unwrap().iter().filter(|s| *s == what).count()
+}
+
+#[tokio::test]
+#[ignore = "needs Chromium"]
+async fn full_screen_that_comes_late_stays() {
+    let (b, log, _profile, _chromium) = shown("slowfull000").await;
+    wait_for(&log, "full-screen").await;
+    b.play().await.unwrap();
+    for _ in 0..4 {
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(b.video().await.unwrap(), Some(Video::Playing));
+    }
+    assert_eq!(count(&log, "windowed"), 0, "{:?}", log.lock().unwrap());
+}
+
+#[tokio::test]
+#[ignore = "needs Chromium"]
+async fn full_screen_lost_while_playing_comes_back() {
+    let (b, log, _profile, _chromium) = shown("losesfull00").await;
+    b.play().await.unwrap();
+    wait_for(&log, "windowed").await;
+    log.lock().unwrap().clear();
+    assert_eq!(b.video().await.unwrap(), Some(Video::Playing));
+    wait_for(&log, "full-screen").await;
+    assert_eq!(b.video().await.unwrap(), Some(Video::Playing));
+    assert_eq!(count(&log, "paused"), 0, "{:?}", log.lock().unwrap());
+}
+
+#[tokio::test]
+#[ignore = "needs Chromium"]
+async fn a_page_that_reloads_itself_waits_for_play() {
+    let (b, log, _profile, _chromium) = shown("reloads0000").await;
+    log.lock().unwrap().clear();
+    wait_for(&log, "reloaded").await;
+    sleep(Duration::from_secs(2)).await; // nobody asks for the state meanwhile
+    assert_eq!(count(&log, "playing"), 0);
+    assert_eq!(b.video().await.unwrap(), Some(Video::Paused));
+    b.play().await.unwrap();
+    wait_video(&b, Video::Playing).await;
+}
+
+#[tokio::test]
+#[ignore = "needs Chromium"]
+async fn a_reload_while_playing_ends_paused() {
+    let (b, log, _profile, _chromium) = shown("reloadplay0").await;
+    b.play().await.unwrap();
+    wait_video(&b, Video::Playing).await;
+    log.lock().unwrap().clear();
+    wait_for(&log, "reloaded").await;
+    sleep(Duration::from_secs(2)).await; // nobody asks for the state meanwhile
+    assert_eq!(count(&log, "playing"), 0);
+    assert_eq!(b.video().await.unwrap(), Some(Video::Paused));
+    wait_for(&log, "full-screen").await;
+
+    // and the end still goes nowhere
+    b.seek(10_000.0).await.unwrap();
+    b.play().await.unwrap();
+    sleep(Duration::from_secs(8)).await;
+    assert_eq!(count(&log, "moved-on"), 0);
+    assert_eq!(b.video().await.unwrap(), Some(Video::Ended));
 }
 
 #[tokio::test]

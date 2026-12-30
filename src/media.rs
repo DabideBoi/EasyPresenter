@@ -142,10 +142,16 @@ type Position = (Option<(u32, u32)>, String);
 
 const PAUSE: &str = "window.ep && (ep.hold = true); document.querySelectorAll('video').forEach(v => v.pause())";
 
-/// Run in the watch page with the video's id. It switches YouTube's Autoplay off with the player's
-/// own switch, and otherwise only listens to the video so that nothing starts before Play, the
-/// video stops short of its end and another video is paused at once. An advertisement is left
-/// alone, apart from the wait for Play. Returns the state, and why when it failed.
+/// Asks for full screen unless it is there already, and says whether it is. Safe to repeat, unlike
+/// the player's `f` key or button: those switch it off again when full screen is slow to come.
+const FULL_SCREEN: &str = "!!document.fullscreenElement
+    || (document.querySelector('#movie_player')?.requestFullscreen().catch(() => {}), false)";
+
+/// Run in the watch page with the video's id, before anything else in it and again with every
+/// command. It switches YouTube's Autoplay off with the player's own switch, and otherwise only
+/// listens to the video so that nothing starts before Play, the video stops short of its end and
+/// another video is paused at once. An advertisement is left alone, apart from the wait for Play.
+/// Returns the state, and why when it failed.
 const WATCH: &str = r#"(id => {
     const moved = () => new URL(location.href).searchParams.get('v') !== id;
     const ad = () => !!document.querySelector('.html5-video-player.ad-showing');
@@ -160,7 +166,7 @@ const WATCH: &str = r#"(id => {
         document.addEventListener('timeupdate', e => {
             const v = e.target;
             autoplayOff();
-            if (moved()) return v.pause();
+            if (ep.hold || moved()) return v.pause();
             if (ad()) return;
             ep.ended = v.duration - v.currentTime < 1;
             if (ep.ended) v.pause();
@@ -249,27 +255,25 @@ impl Conn {
         }))
     }
 
-    /// Full screen by the player's own `f` key, as a person would; failing that, by asking the
-    /// player. Only the tab in front can do it.
+    /// Only the tab in front can be full screen, and the real page can take over a second to do it.
     async fn full_screen(&mut self, session: &str) -> Result<()> {
-        for attempt in 0..3 {
-            if attempt < 2 {
-                if self.run(session, "!!document.fullscreenElement").await? == true {
-                    return Ok(());
-                }
-                press(self, session, "f", "KeyF", 70).await?;
-            } else {
-                self.run(session, "void document.querySelector('#movie_player')?.requestFullscreen()").await?;
+        let end = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < end {
+            if self.run(session, FULL_SCREEN).await? == true {
+                return Ok(());
             }
-            let end = Instant::now() + Duration::from_millis(900);
-            while Instant::now() < end {
-                if self.run(session, "!!document.fullscreenElement").await? == true {
-                    return Ok(());
-                }
-                sleep(Duration::from_millis(50)).await;
-            }
+            sleep(Duration::from_millis(200)).await;
         }
         Err("The video could not be shown full screen.".into())
+    }
+
+    /// Holds the connection until its tab is closed: the script `fill` registered lives only as long.
+    async fn keep(mut self) {
+        while let Some(Ok(message)) = self.socket.next().await {
+            if message.to_text().is_ok_and(|text| text.contains(r#""method":"Target.detachedFromTarget""#)) {
+                return;
+            }
+        }
     }
 
     /// Ids and addresses of the open tabs.
@@ -318,6 +322,12 @@ impl Conn {
     /// Opens `url` in a background tab and waits until it is fit to be seen.
     async fn fill(&mut self, target: &str, url: &str, video: Option<&str>) -> Result<()> {
         let session = self.attach(target).await?;
+        if let Some(id) = video {
+            // a page that reloads itself starts playing, so the listeners must be there first, every time
+            let source = format!("window === top && {WATCH}('{id}')");
+            self.call(Some(&session), "Page.enable", json!({})).await?;
+            self.call(Some(&session), "Page.addScriptToEvaluateOnNewDocument", json!({ "source": source })).await?;
+        }
         let reply = self.call(Some(&session), "Page.navigate", json!({ "url": url })).await?;
         if let Some(error) = reply["errorText"].as_str() {
             return Err(format!("Could not open the page. Is the internet working? ({error})").into());
@@ -507,6 +517,8 @@ impl Browser {
                 Ok(())
             })
             .await;
+        } else if video.is_some() {
+            tokio::spawn(conn.keep());
         }
         result
     }
@@ -619,7 +631,7 @@ impl Browser {
         .await
     }
 
-    /// `None` when the item is not a video.
+    /// `None` when the item is not a video. Puts a video in front back in full screen if it lost it.
     pub async fn video(&self) -> Result<Option<Video>> {
         within(COMMAND, async {
             if self.state().media.as_ref().is_none_or(|tab| tab.video.is_none()) {
@@ -627,7 +639,10 @@ impl Browser {
             }
             let (mut conn, tab, session) = self.media().await?;
             let id = tab.video.ok_or("no video is loaded")?;
-            Ok(Some(conn.watch(&session, &id).await?.unwrap_or(Video::Loading)))
+            let state = conn.watch(&session, &id).await?.unwrap_or(Video::Loading);
+            // lost to a reload or YouTube's own scripts; the next call sees whether it came back
+            let _ = conn.run(&session, &format!("document.hidden || {FULL_SCREEN}")).await;
+            Ok(Some(state))
         })
         .await
     }
@@ -707,10 +722,7 @@ impl Browser {
 
 async fn press(conn: &mut Conn, session: &str, key: &str, code: &str, number: u32) -> Result<()> {
     for kind in ["keyDown", "keyUp"] {
-        let mut params = json!({ "type": kind, "key": key, "code": code, "windowsVirtualKeyCode": number });
-        if key.len() == 1 && kind == "keyDown" {
-            params["text"] = key.into();
-        }
+        let params = json!({ "type": kind, "key": key, "code": code, "windowsVirtualKeyCode": number });
         conn.call(Some(session), "Input.dispatchKeyEvent", params).await?;
     }
     Ok(())
