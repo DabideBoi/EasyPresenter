@@ -230,7 +230,9 @@ fn screens(section: usize, from: usize, to: usize, out: &mut Vec<(usize, usize, 
 }
 
 fn render_hymn(hymn: &Hymn, page: usize, blank: bool) -> Result<Screen> {
-    let sections = hymns::sections(&hymn.lyrics);
+    let mut sections = hymns::sections(&hymn.lyrics);
+    // a label with no words would be a black screen in the middle of singing
+    sections.retain(|s| !s.lines.is_empty());
     let mut pages = Vec::new();
     // each section's stanza number; 0 for the refrain
     let mut numbers = Vec::new();
@@ -433,6 +435,13 @@ impl Hub {
         if (music.state, &music.note) != (before.0, &before.1) {
             self.send_music(&inner);
         }
+    }
+
+    /// Whether the music numbered `serial` is still waited for.
+    pub fn wanted(&self, serial: u64) -> bool {
+        let inner = self.lock();
+        let music = inner.music.as_ref();
+        music.is_some_and(|m| m.serial == serial && m.state != State::Stopped)
     }
 
     /// The rendered file, or the sentence that says why there is none.
@@ -826,6 +835,26 @@ mod tests {
         let (_dir, _lib, hub, _) = hymn_hub(&lines(40));
         assert!(hub.current().pages >= 5);
         assert!(hub.current().lines.len() <= 8);
+    }
+
+    #[test]
+    fn a_section_without_words_takes_no_screen() {
+        let (_dir, lib, hub, _) = hymn_hub("1. one\n\nRefrain:\n\n2. two");
+        let mut screen = hub.current();
+        for (note, line) in [("stanza 1 of 2", "one"), ("stanza 2 of 2", "two")] {
+            assert_eq!((screen.note.as_str(), screen.pages), (note, 2));
+            assert_eq!(screen.lines, [line]);
+            screen = hub.apply(Command::Next).unwrap();
+        }
+        // the words after a blank line are not lost
+        let id = song(&lib, "Apart", "Refrain:\n\nsing");
+        let screen = hub.apply(Command::Show(Item::Hymn { id })).unwrap();
+        assert_eq!((screen.pages, screen.lines), (1, vec!["sing".to_string()]));
+        // and a song of labels only is refused, leaving what was on screen
+        let id = song(&lib, "Nothing", "Refrain:");
+        let error = hub.apply(Command::Show(Item::Hymn { id })).unwrap_err();
+        assert!(error.to_string().contains("no words"), "{error}");
+        assert_eq!(hub.current().title, "Hymn 7 · Apart");
     }
 
     #[test]

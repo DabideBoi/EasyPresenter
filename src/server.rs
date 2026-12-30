@@ -98,9 +98,11 @@ pub fn router(app: App) -> Router {
         .route("/api/music", post(play))
         .route(
             "/api/music/stop",
-            post(|State(s): S| async move {
-                s.app.hub.stop();
-                Json(json!({}))
+            post(|State(s): S| {
+                blocking(s, |s| {
+                    s.app.hub.stop();
+                    Ok(Json(json!({})))
+                })
             }),
         )
         .route_layer(from_fn_with_state(shared.clone(), need_session));
@@ -717,12 +719,33 @@ async fn import_status(State(shared): S) -> Answer<impl IntoResponse> {
     .await
 }
 
+const STOPPED: &str = "Stopped. Press Import to continue where it left off.";
+
 /// Runs the import to its end and returns the sentence that says how it went.
-fn run_import(shared: &Shared) -> String {
+fn run_import(shared: &Arc<Shared>) -> String {
     let app = &shared.app;
     let stopped = || shared.stop_import.load(Ordering::Relaxed);
-    // music can wait; the next Play tries again
-    let _ = music::ensure_bank(&app.data, &*app.fetch);
+    if let Err(e) = app.lib.backup_before_import(&app.data.join("backups")) {
+        eprintln!("no backup, so no import: {e}");
+        return format!(
+            "The library could not be backed up, so the import did not start. \
+             Check that the disk is not full. ({e})"
+        );
+    }
+    progress(shared).message = "Getting the sound bank".into();
+    // shortcut: the download cannot be cut off, so Stop only stops waiting for it (it is kept
+    // if it arrives whole); make `Fetch` cancellable if the traffic matters
+    let other = shared.clone();
+    let bank = std::thread::spawn(move || {
+        // music can wait; the next Play tries again
+        let _ = music::ensure_bank(&other.app.data, &*other.app.fetch);
+    });
+    while !bank.is_finished() {
+        if stopped() {
+            return STOPPED.into();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
     progress(shared).message = "Importing hymns".into();
     // the module has no way to stop it, but it gives up after five failed pages
     let fetch = |url: &str| {
@@ -747,7 +770,7 @@ fn run_import(shared: &Shared) -> String {
         }
     });
     if stopped() {
-        return "Stopped. Press Import to continue where it left off.".into();
+        return STOPPED.into();
     }
     match done {
         Ok(added) => {
@@ -790,7 +813,7 @@ async fn import(State(shared): S, body: Body<Run>) -> Answer<impl IntoResponse> 
         }
         *now = Import {
             running: true,
-            message: "Getting the sound bank".into(),
+            message: "Backing up the library".into(),
             ..Import::default()
         };
         shared.stop_import.store(false, Ordering::Relaxed);
@@ -817,13 +840,22 @@ struct Play {
 }
 
 /// Makes the file; the error is a sentence for the control page.
-fn rendered(app: &App, midi: &[u8], play: &Play) -> Result<PathBuf, String> {
+fn rendered(app: &App, midi: &[u8], play: &Play, serial: u64) -> Result<PathBuf, String> {
     let plain = |e: Box<dyn std::error::Error + Send + Sync>| {
         eprintln!("music not made: {e}");
         Fail::from(e).1
     };
     music::ensure_bank(&app.data, &*app.fetch).map_err(plain)?;
-    music::cached(&app.data, play.hymn, midi, play.verses, play.instrument).map_err(plain)
+    let wanted = || app.hub.wanted(serial);
+    music::cached(
+        &app.data,
+        play.hymn,
+        midi,
+        play.verses,
+        play.instrument,
+        &wanted,
+    )
+    .map_err(plain)
 }
 
 async fn play(State(shared): S, body: Body<Play>) -> Answer<impl IntoResponse> {
@@ -841,7 +873,7 @@ async fn play(State(shared): S, body: Body<Play>) -> Answer<impl IntoResponse> {
         let serial = s.app.hub.prepare(play.hymn, play.verses, play.instrument)?;
         // the first time takes a download, so the answer does not wait for it
         tokio::task::spawn_blocking(move || {
-            let file = rendered(&renderer.app, &midi, &play);
+            let file = rendered(&renderer.app, &midi, &play, serial);
             renderer.app.hub.ready(serial, file);
         });
         Ok(serial)
@@ -893,10 +925,16 @@ fn numbered(name: &str, end: &str) -> Option<i64> {
 /// Never renders: only the file of the music an operator asked for is served.
 async fn wav(
     State(shared): S,
+    ConnectInfo(from): ConnectInfo<SocketAddr>,
     Path(name): Path<String>,
     query: Result<Query<Wanted>, QueryRejection>,
 ) -> Answer<Response> {
     let Query(w) = query?;
+    // the file is read whole into memory, and only the projector here plays it
+    if !is_this_computer(from.ip()) {
+        let sentence = "Only the projector can play that.";
+        return Err(Fail(StatusCode::FORBIDDEN, sentence.into()));
+    }
     blocking(shared, move |s| {
         let file =
             numbered(&name, ".wav").and_then(|id| s.app.hub.music_file(id, w.verses, w.instrument));
@@ -926,6 +964,57 @@ async fn score(State(shared): S, Path(name): Path<String>) -> Answer<Response> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shared(dir: &std::path::Path) -> Arc<Shared> {
+        let lib = Arc::new(Library::open(&dir.join("library.db")).unwrap());
+        let app = App {
+            lib: lib.clone(),
+            hub: Arc::new(Hub::load(lib.clone()).unwrap()),
+            projector: None,
+            follow_url: String::new(),
+            data: dir.into(),
+            fetch: Arc::new(|_| Err("no network".into())),
+            pause: Duration::ZERO,
+        };
+        Arc::new(Shared {
+            auth: Auth::new(lib),
+            app,
+            import: Mutex::default(),
+            stop_import: AtomicBool::new(false),
+        })
+    }
+
+    /// Another device on the church Wi-Fi.
+    const OTHER: ([u8; 4], u16) = ([192, 168, 1, 7], 5000);
+
+    #[tokio::test]
+    async fn a_report_from_another_computer_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let heard = Heard {
+            serial: 1,
+            state: Report::Playing,
+        };
+        let from = ConnectInfo(SocketAddr::from(OTHER));
+        let answer = report(State(shared(dir.path())), from, Ok(Json(heard))).await;
+        let Err(Fail(status, _)) = answer else {
+            panic!("believed");
+        };
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn another_computer_cannot_fetch_the_music() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = ConnectInfo(SocketAddr::from(OTHER));
+        let wanted = Query(Wanted {
+            verses: 1,
+            instrument: Instrument::Piano,
+        });
+        let name = Path("1.wav".to_string());
+        let answer = wav(State(shared(dir.path())), from, name, Ok(wanted)).await;
+        let status = answer.map_or_else(|f| f.0, |r| r.status());
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
 
     #[tokio::test]
     async fn keep_alive_is_a_named_ping() {

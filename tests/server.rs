@@ -9,7 +9,8 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 struct Server {
     base: String,
@@ -593,6 +594,84 @@ fn import_runs_once_at_a_time_stops_and_continues() {
     let (code, pdf) = s.get(&format!("/score/{id}.pdf"), "");
     assert!(code == 200 && pdf.starts_with("%PDF"), "{pdf}");
     assert_eq!(s.get("/score/999.pdf", "").0, 404);
+}
+
+#[test]
+fn an_import_backs_up_first_and_leaves_edits_alone() {
+    let s = server();
+    let cookie = s.sign_in();
+    let import = || {
+        assert_eq!(s.post("/api/import", &cookie, json!({"run": true})).0, 200);
+        until(|| json_of(&s, "/api/import", &cookie)["running"] == false);
+    };
+    import();
+    let id = json_of(&s, "/api/search?q=7", &cookie)[0]["hymn"]
+        .as_i64()
+        .unwrap();
+    let body = json!({"id": id, "number": 7, "title": "Ours", "lyrics": "1. our own words"});
+    assert_eq!(s.post("/api/hymns", &cookie, body).0, 200);
+    import();
+    let path = format!("/api/hymns/{id}");
+    assert_eq!(json_of(&s, &path, &cookie)["lyrics"], "1. our own words");
+    // the copy is from just before this import, not from the first one of the day
+    let copy = std::fs::read_dir(s._dir.path().join("backups"))
+        .unwrap()
+        .next()
+        .expect("no backup")
+        .unwrap()
+        .path();
+    let copy = Library::open(&copy).unwrap();
+    let lyrics: String = copy
+        .with(|db| {
+            let sql = "SELECT lyrics FROM hymns WHERE id = ?1";
+            Ok(db.query_row(sql, [id], |r| r.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(lyrics, "1. our own words");
+}
+
+#[test]
+fn an_import_does_not_start_without_a_backup() {
+    let s = server();
+    let cookie = s.sign_in();
+    std::fs::write(s._dir.path().join("backups"), "in the way").unwrap();
+    assert_eq!(s.post("/api/import", &cookie, json!({"run": true})).0, 200);
+    until(|| json_of(&s, "/api/import", &cookie)["running"] == false);
+    let status = json_of(&s, "/api/import", &cookie);
+    assert_eq!(status["hymns"], 0, "{status}");
+    let message = status["message"].as_str().unwrap();
+    assert!(message.contains("backed up"), "{message}");
+}
+
+#[test]
+fn stop_ends_an_import_that_is_downloading_the_sound_bank() {
+    static RELEASE: AtomicBool = AtomicBool::new(false);
+    // a download that goes on for up to 20 s
+    let s = server_on(Duration::ZERO, |url| {
+        if url == music::BANK_URL {
+            for _ in 0..400 {
+                if RELEASE.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            return Err("cut off".into());
+        }
+        web(url)
+    });
+    let cookie = s.sign_in();
+    let status = || json_of(&s, "/api/import", &cookie);
+    assert_eq!(s.post("/api/import", &cookie, json!({"run": true})).0, 200);
+    until(|| status()["message"] == "Getting the sound bank");
+    std::thread::sleep(Duration::from_millis(300));
+    let asked = Instant::now();
+    assert_eq!(s.post("/api/import", &cookie, json!({"run": false})).0, 200);
+    until(|| status()["running"] == false);
+    let waited = asked.elapsed();
+    RELEASE.store(true, Ordering::Relaxed);
+    assert!(waited < Duration::from_secs(5), "{waited:?}");
+    assert!(status()["message"].as_str().unwrap().contains("Stopped"));
+    assert!(!music::bank_path(s._dir.path()).exists());
 }
 
 #[test]

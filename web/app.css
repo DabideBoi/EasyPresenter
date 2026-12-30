@@ -32,6 +32,7 @@ p { margin: 0; }
 .projector .column { overflow-wrap: normal; }
 .projector .initials { display: none; }
 .projector .hymn { text-align: center; }
+.projector .nowrap .line { white-space: nowrap; }
 .projector .n { color: #ffd54a; }
 .projector .reference { flex: none; padding-top: 2vh; font-size: 4.5vmin; font-size: max(24px, 4.5vmin); text-align: center; color: #ffd54a; }
 

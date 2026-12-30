@@ -1,6 +1,7 @@
 use crate::Result;
 use rustysynth::{MidiFile, MidiFileSequencer, SoundFont, Synthesizer, SynthesizerSettings};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
@@ -43,12 +44,20 @@ pub fn ensure_bank(data: &Path, fetch: &dyn Fn(&str) -> Result<Vec<u8>>) -> Resu
     write(&bank_path(data), &bytes)
 }
 
-/// Under another name first, so a cut-off file is never taken for a whole one.
+/// Under another name and on the disk first, so a cut-off file is never taken for a whole one.
 fn write(path: &Path, bytes: &[u8]) -> Result<()> {
     let part = path.with_extension("part");
-    std::fs::write(&part, bytes)?;
-    std::fs::rename(part, path)?;
-    Ok(())
+    let written = std::fs::File::create(&part)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&part, path));
+    if written.is_err() {
+        // a full disk must not stay full
+        let _ = std::fs::remove_file(&part);
+    }
+    Ok(written?)
 }
 
 /// The rendered file for this hymn, made now unless it is already in the cache.
@@ -58,13 +67,24 @@ pub fn cached(
     midi: &[u8],
     verses: u32,
     instrument: Instrument,
+    wanted: &dyn Fn() -> bool,
 ) -> Result<PathBuf> {
     // one rendering at a time: each takes hundreds of MB while it runs
     static RENDER: Mutex<()> = Mutex::new(());
     let _one = RENDER.lock().unwrap_or_else(PoisonError::into_inner);
+    // the operator may have moved on while this waited behind another
+    if !wanted() {
+        return Err("that music is no longer wanted".into());
+    }
     let mut hash = DefaultHasher::new();
     midi.hash(&mut hash);
     let folder = data.join(CACHE);
+    // only a render writes here and this is the only one, so a part file is a crash's leftover
+    for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+        if entry.path().extension().is_some_and(|e| e == "part") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
     let name = format!("{hymn}-{verses}-{}-{:016x}.wav", instrument.name(), hash.finish());
     let file = folder.join(name);
     if !file.exists() {
@@ -475,6 +495,35 @@ mod tests {
         ensure_bank(dir.path(), &|_| Ok(vec![0; BANK_SIZE])).unwrap();
         ensure_bank(dir.path(), &|_| panic!("fetched twice")).unwrap();
         assert!(has_bank(dir.path()));
+    }
+
+    #[test]
+    fn a_failed_write_leaves_no_part_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("a.wav");
+        std::fs::create_dir(&target).unwrap(); // the rename cannot replace a folder
+        assert!(write(&target, b"music").is_err());
+        assert!(!dir.path().join("a.part").exists());
+    }
+
+    #[test]
+    fn part_files_left_by_a_crash_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join(CACHE);
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("old.part"), b"half").unwrap();
+        // there is no sound bank, so nothing is rendered
+        assert!(cached(dir.path(), 1, &tiny_midi(), 1, Instrument::Piano, &|| true).is_err());
+        assert!(!folder.join("old.part").exists());
+    }
+
+    #[test]
+    fn a_render_nobody_wants_any_more_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        // without a sound bank a render would fail on reading it instead
+        let error = cached(dir.path(), 1, &tiny_midi(), 1, Instrument::Piano, &|| false);
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("no longer wanted"), "{error}");
     }
 
     #[test]

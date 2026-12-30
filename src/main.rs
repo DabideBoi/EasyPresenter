@@ -97,10 +97,7 @@ fn run() -> Result<()> {
         )
     };
     let lib = Arc::new(Library::open(&file).map_err(unusable)?);
-    let today: String =
-        lib
-        .with(|db| Ok(db.query_row("SELECT date('now', 'localtime')", [], |r| r.get(0))?))
-        .map_err(unusable)?;
+    let today = lib.today().map_err(unusable)?;
     // the church service matters more than today's copy
     if let Err(e) = lib.backup(&data.join("backups"), &today) {
         eprintln!("easypresenter: the backup failed: {e}");

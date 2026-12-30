@@ -127,6 +127,20 @@ impl Library {
 
     /// Writes `dir/library-<date>.db` unless it exists, then keeps the newest seven.
     pub fn backup(&self, dir: &Path, date: &str) -> Result<()> {
+        self.copy_to(dir, date, false)
+    }
+
+    /// Today's date here, as YYYY-MM-DD.
+    pub fn today(&self) -> Result<String> {
+        self.with(|db| Ok(db.query_row("SELECT date('now', 'localtime')", [], |r| r.get(0))?))
+    }
+
+    /// Like [`Library::backup`] for today, but replaces a copy made earlier in the day.
+    pub fn backup_before_import(&self, dir: &Path) -> Result<()> {
+        self.copy_to(dir, &self.today()?, true)
+    }
+
+    fn copy_to(&self, dir: &Path, date: &str, replace: bool) -> Result<()> {
         if !is_date(date) {
             return Err(format!("not a YYYY-MM-DD date: {date}").into());
         }
@@ -138,7 +152,7 @@ impl Library {
                 })?,
             )
         })?;
-        if empty || file.exists() {
+        if empty || (!replace && file.exists()) {
             return Ok(());
         }
         std::fs::create_dir_all(dir)?;
@@ -149,6 +163,11 @@ impl Library {
         }
         let target = part.to_str().ok_or("the backup folder name is not UTF-8")?;
         self.with(|db| Ok(db.execute("VACUUM INTO ?1", [target])?))?;
+        // on the disk before it may replace a good copy
+        std::fs::File::options()
+            .write(true)
+            .open(&part)?
+            .sync_all()?;
         std::fs::rename(&part, &file)?;
 
         let mut backups = Vec::new();
