@@ -32,6 +32,8 @@ struct Knobs {
     /// What the browser's media tab holds, and which tab is in front.
     tab: &'static str,
     front: &'static str,
+    /// How the fake Bible Gateway answers: "ok", "broken", or anything else for no network.
+    pages: &'static str,
 }
 
 /// Records what it is asked. A held load ends, as the real one does, when the projector is asked for.
@@ -190,7 +192,32 @@ struct Server {
     _dir: tempfile::TempDir,
 }
 
+/// An invented page for the range asked for in `?search=John+3%3A16&version=ESV`.
+fn page(fake: &Fake, url: &str) -> easypresenter::Result<Vec<u8>> {
+    // gives up, or a failed test would never end
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(8) && fake.set(|k| k.held.contains(&"page")) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    match fake.set(|k| k.pages) {
+        "ok" => {}
+        "broken" => return Ok(b"<div>invented</div>".to_vec()),
+        _ => return Err("no network".into()),
+    }
+    let (search, version) = url.split_once("?search=").unwrap().1.split_once("&version=").unwrap();
+    let range = search.split_once("%3A").map_or("1-36", |(_, r)| r);
+    let (start, end) = range.split_once('-').unwrap_or((range, range));
+    let verses: String = (start.parse::<u16>().unwrap()..=end.parse().unwrap())
+        .map(|n| format!("<span class=\"text John-3-{n}\">invented {n}</span>"))
+        .collect();
+    Ok(format!("<div class=\"version-{version}\">{verses}</div>").into_bytes())
+}
+
 fn server() -> Server {
+    server_settling(Duration::from_millis(50))
+}
+
+fn server_settling(settle: Duration) -> Server {
     let dir = tempfile::tempdir().unwrap();
     let lib = Arc::new(Library::open(&dir.path().join("library.db")).unwrap());
     let bible = json!({"books": [{"name": "John", "chapters": [{"chapter": 3, "verses": [
@@ -208,9 +235,12 @@ fn server() -> Server {
         fetch: Arc::new(|_| Err("no network".into())),
         pause: Duration::ZERO,
         player: Some(fake.clone()),
-        settle: Duration::from_millis(50),
+        settle,
         words: Default::default(),
-        pages: Arc::new(|_| Err("no network".into())),
+        pages: {
+            let fake = fake.clone();
+            Arc::new(move |url| page(&fake, url))
+        },
         page_pause: Duration::ZERO,
     };
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -231,10 +261,10 @@ fn server() -> Server {
         _runtime: runtime,
         _dir: dir,
     };
-    server.post("/api/setup", json!({"pin": "1234"}));
+    server.post("/api/setup", json!({"pin": "123456"}));
     let url = format!("{}/api/login", server.base);
     let r = server.agent.post(url).header("content-type", "application/json");
-    let r = r.send(json!({"pin": "1234"}).to_string()).unwrap();
+    let r = r.send(json!({"pin": "123456"}).to_string()).unwrap();
     server.cookie = r.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().into();
     server
 }
@@ -880,4 +910,113 @@ fn the_queue_goes_from_media_to_a_file_and_back() {
     show(1);
     until("video up again", || s.media()["up"] == true);
     assert_eq!(s.screen()["file"], Value::Null);
+}
+
+// ── A load that is no longer wanted ──
+
+fn esv_16() -> Value {
+    json!({"passage": {"book": 43, "chapter": 3, "start": 16, "end": 16}, "translations": ["ESV"]})
+}
+
+impl Server {
+    fn hymn(&self) -> Value {
+        let hymn = json!({"title": "Song", "lyrics": "1. words\n\n2. more"});
+        self.post("/api/hymns", hymn).1["id"].clone()
+    }
+    fn loading_video(&self) {
+        self.fake.hold("load");
+        assert_eq!(self.post("/api/media", json!({"link": VIDEO, "name": "Sermon"})).0, 200);
+        until("loading", || self.fake.calls().contains(&"load".into()));
+    }
+}
+
+#[test]
+fn a_passage_still_to_be_fetched_stops_a_load() {
+    for (queued, pages) in [false, true].into_iter().flat_map(|q| ["ok", "broken", "offline"].map(|p| (q, p))) {
+        let s = server();
+        let id = s.hymn();
+        s.post("/api/show", json!({"hymn": id}));
+        s.fake.hold("page");
+        s.fake.set(|k| k.pages = pages);
+        if queued {
+            s.add(esv_16());
+        }
+        s.loading_video();
+        let (status, _) = match queued {
+            true => s.post("/api/queue/show", json!({"id": s.queue()["items"][0]["id"]})),
+            false => s.post("/api/show", esv_16()),
+        };
+        assert_eq!(status, 200, "{queued} {pages}");
+        // stopped by the press itself, not by what the fetch brings
+        until("stopped", || s.fake.calls().contains(&"load stopped".into()));
+        assert_eq!(s.media()["loading"], Value::Null);
+        s.fake.release("page");
+        let title = if pages == "ok" { "John 3:16" } else { "Song" };
+        until("settled", || s.screen()["title"] == title);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(s.screen()["title"], title, "{queued} {pages}");
+        assert!(!s.fake.calls().contains(&"show_media".into()), "{queued} {pages}");
+    }
+}
+
+#[test]
+fn a_passage_still_to_be_fetched_brings_the_older_video_back() {
+    let s = server();
+    s.put_up(VIDEO);
+    s.fake.hold("page");
+    // a load past being stopped, as one that is settling is
+    s.fake.set(|k| (k.deaf_load, k.calls) = (true, Vec::new()));
+    s.fake.hold("load");
+    s.post("/api/media", json!({"link": DESIGN, "name": "Notices"}));
+    until("loading", || s.fake.calls().contains(&"load".into()));
+    assert_eq!(s.post("/api/show", esv_16()).0, 200);
+    until("back", || s.media()["up"] == true);
+    assert_eq!((s.screen()["title"].clone(), s.fake.front()), (json!("Sermon"), "youtube"));
+    s.fake.release("load");
+    s.fake.release("page");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!((s.screen()["title"].clone(), s.fake.front()), (json!("Sermon"), "youtube"));
+}
+
+#[test]
+fn a_video_already_in_the_tab_is_not_brought_back_as_the_older_one() {
+    let s = server_settling(Duration::from_millis(1500));
+    s.put_up(DESIGN);
+    s.fake.set(|k| k.calls.clear());
+    s.fake.hold("page");
+    s.post("/api/media", json!({"link": VIDEO, "name": "Sermon"}));
+    until("settling", || s.fake.calls().contains(&"loaded".into()));
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(s.post("/api/show", esv_16()).0, 200);
+    s.fake.release("page");
+    std::thread::sleep(Duration::from_millis(1800));
+    assert_eq!(s.fake.front(), "projector");
+    assert!(!s.fake.calls().contains(&"show_media".into()), "{:?}", s.fake.calls());
+}
+
+#[test]
+fn next_and_back_on_a_hymn_stop_a_load() {
+    for path in ["/api/next", "/api/back"] {
+        let s = server();
+        let id = s.hymn();
+        s.post("/api/show", json!({"hymn": id}));
+        s.loading_video();
+        assert_eq!(s.post(path, json!({})).0, 200);
+        until("stopped", || s.fake.calls().contains(&"load stopped".into()));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!((s.screen()["title"].clone(), s.fake.front()), (json!("Song"), "projector"));
+        assert_eq!(s.media()["loading"], Value::Null);
+    }
+}
+
+#[test]
+fn next_on_canva_leaves_a_load_alone() {
+    let s = server();
+    s.put_up(DESIGN);
+    s.loading_video();
+    assert_eq!(s.post("/api/next", json!({})).0, 400);
+    assert_eq!(s.media()["loading"], "Sermon");
+    s.fake.release("load");
+    until("video up", || s.media()["up"] == true);
+    assert_eq!(s.fake.front(), "youtube");
 }

@@ -694,16 +694,24 @@ async fn fetch_first(shared: &Arc<Shared>, item: &Item, queued: i64, mark: Optio
     };
     let (passage, translations) = (*passage, translations.clone());
     shared.gateway.start(&shared.stage);
-    blocking(shared.clone(), move |s| {
+    let stage = shared.stage.clone();
+    let (status, stopped) = blocking(shared.clone(), move |s| {
         if s.gateway.missing(&passage, &translations)?.is_none() {
-            return Ok(None);
+            return Ok((None, false));
         }
         // a Show counts as doing something, so an older one is not shown after it
-        let mark = mark.unwrap_or_else(|| s.app.hub.act());
+        let (mark, stopped) = s.app.hub.stop_load(mark);
         let ticket = s.gateway.show(passage, translations, queued, mark);
-        Ok(Some(s.gateway.status(ticket)))
+        Ok((Some(s.gateway.status(ticket)), stopped))
     })
-    .await
+    .await?;
+    if stopped {
+        // spawned: a phone that goes away must not leave the load running
+        tokio::spawn(async move { stage.stopped().await })
+            .await
+            .map_err(broken)?;
+    }
+    Ok(status)
 }
 
 fn wanted_item(s: &Shared, wanted: Show) -> Answer<Item> {
@@ -747,6 +755,8 @@ async fn changed(shared: Arc<Shared>, command: Command, queued: i64) -> Answer<J
 async fn turn(State(shared): S, command: Command) -> Answer<Response> {
     let media = shared.app.hub.peek(|live, _| matches!(live.item, Item::Media { .. }));
     if !media {
+        // NEXT and BACK on text do not replace a load, so they stop it
+        shared.app.hub.stop_load(None);
         return Ok(changed(shared, command, 0).await?.into_response());
     }
     let forward = matches!(command, Command::Next);

@@ -184,6 +184,7 @@ impl Stage {
         }
         let (serial, had) = self.hub.stage(|_, staged| {
             let had = staged.tab;
+            staged.had = if staged.loading.is_some() { staged.had } else { had };
             staged.serial += 1;
             (staged.up, staged.tab, staged.away) = (false, false, true);
             staged.loading = Some(name.clone());
@@ -215,6 +216,10 @@ impl Stage {
             return;
         }
         let loaded = player.load(&media).await;
+        if loaded.is_ok() {
+            // the older item's page is gone, so a stop from now on must not bring the tab back
+            self.hub.stage(|_, staged| staged.had = false);
+        }
         if loaded.is_ok() && matches!(media, Media::YouTube { .. }) {
             sleep(self.settle).await;
         }
@@ -327,6 +332,15 @@ impl Stage {
         // not behind the turn: Blank must not wait for a poll or a key press
         let _ = player.show_projector().await;
         // answered now, so the button takes the next tap; the rest waits its turn
+        let stage = self.clone();
+        tokio::spawn(async move { stage.in_turn(&*player, true).await });
+    }
+
+    /// After a press for text stopped a load: tells the browser, and puts the older item back.
+    pub async fn stopped(self: &Arc<Self>) {
+        let Some(player) = self.player.clone() else { return };
+        // ends the load; not behind the turn, so the button takes the next tap
+        let _ = player.show_projector().await;
         let stage = self.clone();
         tokio::spawn(async move { stage.in_turn(&*player, true).await });
     }
