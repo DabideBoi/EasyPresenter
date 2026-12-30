@@ -7,7 +7,7 @@ use crate::auth::{Auth, Refused, is_this_computer};
 use crate::hymns::{self, Hymn};
 use crate::import::WordsImport;
 use crate::library::Library;
-use crate::live::{Command, Hub, Item, Live, Report, Screen, hymn_title, render};
+use crate::live::{Command, Hub, Item, Live, Report, Screen, render};
 use crate::music::{self, Instrument};
 use crate::platform::{self, Monitor, ProjectorHandle};
 use crate::reference::{Passage, parse};
@@ -401,6 +401,9 @@ struct Find {
     q: String,
     #[serde(rename = "in", default)]
     within: Within,
+    /// 1: hymns are searched by their words too.
+    #[serde(default)]
+    lyrics: u8,
 }
 
 #[derive(Deserialize, Default)]
@@ -427,14 +430,15 @@ struct Found {
     preview: String,
 }
 
-fn found_hymn(hymn: Hymn) -> Found {
+/// Under the title: the line that matched, or the first one.
+fn found_hymn((hymn, line): (Hymn, Option<String>)) -> Found {
     let sections = hymns::sections(&hymn.lyrics);
     let first = sections.first().and_then(|s| s.lines.first());
     Found {
         passage: None,
         hymn: Some(hymn.id),
-        title: hymn_title(&hymn),
-        preview: first.map(|l| l.text.clone()).unwrap_or_default(),
+        preview: line.unwrap_or_else(|| first.map(|l| l.text.clone()).unwrap_or_default()),
+        title: hymn.title,
         ..Found::default()
     }
 }
@@ -488,11 +492,14 @@ fn find_words(shared: &Shared, q: &str) -> Answer<Vec<Found>> {
 }
 
 async fn find(State(shared): S, query: Result<Query<Find>, QueryRejection>) -> Answer<Response> {
-    let Query(Find { q, within }) = query?;
+    let Query(Find { q, within, lyrics }) = query?;
     let found = blocking(shared, move |s| match within {
         Within::Bible => find_verses(&s.app.lib, &q),
         Within::Hymn => {
-            let songs = s.app.lib.with(|db| hymns::find(db, &q, FOUND))?;
+            let songs = s
+                .app
+                .lib
+                .with(|db| hymns::find(db, &q, lyrics == 1, FOUND))?;
             Ok(songs.into_iter().map(found_hymn).collect())
         }
         Within::Dictionary => {
@@ -670,7 +677,6 @@ async fn read_hymn(State(shared): S, Path(id): Path<i64>) -> Answer<Response> {
         let h = stored_hymn(&s.app.lib, id)?;
         Ok(Json(json!({
             "id": h.id,
-            "number": h.number,
             "title": h.title,
             "author": h.author,
             "composer": h.composer,
@@ -687,7 +693,6 @@ async fn read_hymn(State(shared): S, Path(id): Path<i64>) -> Answer<Response> {
 struct Edited {
     #[serde(default)]
     id: i64,
-    number: Option<u32>,
     title: String,
     #[serde(default)]
     author: String,
@@ -717,7 +722,6 @@ async fn save_hymn(State(shared): S, body: Body<Edited>) -> Answer<impl IntoResp
             id => stored_hymn(&s.app.lib, id).map_err(|_| bad("That hymn no longer exists."))?,
         };
         let hymn = Hymn {
-            number: edit.number,
             title,
             author: edit.author.trim().into(),
             composer: edit.composer.trim().into(),
@@ -1154,6 +1158,7 @@ mod tests {
             let wanted = Find {
                 q: "love".into(),
                 within: Within::Dictionary,
+                lyrics: 0,
             };
             let answer = find(State(shared), Ok(Query(wanted))).await;
             let body = answer

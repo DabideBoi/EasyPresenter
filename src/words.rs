@@ -498,7 +498,7 @@ pub fn definition(conn: &Connection, strongs: &str) -> Result<Option<Definition>
 }
 
 /// Lower case, without Greek accents, Hebrew points or the marks over a transliteration.
-fn folded(text: &str) -> impl Iterator<Item = char> + '_ {
+pub(crate) fn folded(text: &str) -> impl Iterator<Item = char> + '_ {
     text.chars()
         .filter(|c| {
             !matches!(c, '\u{300}'..='\u{36f}' | '\u{591}'..='\u{5bd}' | '\u{5bf}'..='\u{5c7}' | '\u{1fbd}')

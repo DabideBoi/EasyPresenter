@@ -456,10 +456,30 @@ fn tiny_bank() -> Vec<u8> {
 }
 
 fn save_hymn(s: &Server, cookie: &str, number: u32, title: &str, lyrics: &str) -> i64 {
-    let body = json!({"number": number, "title": title, "lyrics": lyrics});
+    let body = json!({"title": title, "lyrics": lyrics});
     let (status, saved, _) = s.post("/api/hymns", cookie, body);
     assert_eq!(status, 200, "{saved}");
-    saved["id"].as_i64().unwrap()
+    let id = saved["id"].as_i64().unwrap();
+    // as an imported hymn has
+    s.lib
+        .with(|db| {
+            db.execute(
+                &format!("UPDATE hymns SET number = {number} WHERE id = {id}"),
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    id
+}
+
+fn number_of(s: &Server, id: i64) -> Option<u32> {
+    s.lib
+        .with(|db| {
+            let sql = "SELECT number FROM hymns WHERE id = ?1";
+            Ok(db.query_row(sql, [id], |r| r.get(0))?)
+        })
+        .unwrap()
 }
 
 fn json_of(s: &Server, path: &str, cookie: &str) -> Value {
@@ -490,14 +510,11 @@ fn search_marks_hymns_apart_from_verses() {
     let found = json_of(&s, "/api/search?q=God%20loved%20the%20world", &cookie);
     assert_eq!(found[0]["title"], "John 3:16", "{found}");
     assert!(found[0]["hymn"].is_null());
-    let found = json_of(&s, "/api/search?q=God%20loved%20the%20world&in=hymn", &cookie);
+    let found = json_of(&s, "/api/search?q=God%20loved%20the%20world&in=hymn&lyrics=1", &cookie);
     assert_eq!(found[0]["hymn"], id, "{found}");
     assert!(found[0]["passage"].is_null());
-    assert_eq!(found[0]["title"], "Hymn 7 · God So Loved");
+    assert_eq!(found[0]["title"], "God So Loved");
 
-    let number = json_of(&s, "/api/search?q=7&in=hymn", &cookie);
-    assert_eq!(number[0]["hymn"], id);
-    assert_eq!(number.as_array().unwrap().len(), 1, "{number}");
     assert_eq!(
         json_of(&s, "/api/search?q=John%203:16", &cookie)[0]["title"],
         "John 3:16"
@@ -595,7 +612,7 @@ fn import_runs_once_at_a_time_stops_and_continues() {
     assert!(done["message"].as_str().unwrap().contains("Done"), "{done}");
     // the sound bank came with the hymns, and an imported hymn says so
     assert_eq!(json_of(&s, "/api/info", &cookie)["sounds"], true);
-    let found = json_of(&s, "/api/search?q=7&in=hymn", &cookie);
+    let found = json_of(&s, "/api/search?q=shall&in=hymn", &cookie);
     let id = found[0]["hymn"].as_i64().unwrap();
     let path = format!("/api/hymns/{id}");
     assert_eq!(json_of(&s, &path, &cookie)["imported"], true);
@@ -617,7 +634,7 @@ fn an_import_backs_up_first_and_leaves_edits_alone() {
         until(|| json_of(&s, "/api/import", &cookie)["running"] == false);
     };
     import();
-    let id = json_of(&s, "/api/search?q=7&in=hymn", &cookie)[0]["hymn"]
+    let id = json_of(&s, "/api/search?q=shall&in=hymn", &cookie)[0]["hymn"]
         .as_i64()
         .unwrap();
     let body = json!({"id": id, "number": 7, "title": "Ours", "lyrics": "1. our own words"});
@@ -692,7 +709,7 @@ fn music_plays_only_what_was_asked_for() {
     let cookie = s.sign_in();
     assert_eq!(s.post("/api/import", &cookie, json!({"run": true})).0, 200);
     until(|| json_of(&s, "/api/import", &cookie)["running"] == false);
-    let id = json_of(&s, "/api/search?q=7&in=hymn", &cookie)[0]["hymn"]
+    let id = json_of(&s, "/api/search?q=shall&in=hymn", &cookie)[0]["hymn"]
         .as_i64()
         .unwrap();
     let play = json!({"hymn": id, "verses": 2, "instrument": "organ"});
@@ -754,7 +771,7 @@ fn without_the_sound_bank_hymns_still_work() {
     assert_eq!(s.post("/api/import", &cookie, json!({"run": true})).0, 200);
     until(|| json_of(&s, "/api/import", &cookie)["running"] == false);
     assert_eq!(json_of(&s, "/api/info", &cookie)["sounds"], false);
-    let id = json_of(&s, "/api/search?q=7&in=hymn", &cookie)[0]["hymn"]
+    let id = json_of(&s, "/api/search?q=shall&in=hymn", &cookie)[0]["hymn"]
         .as_i64()
         .unwrap();
     assert_eq!(s.post("/api/show", &cookie, json!({"hymn": id})).0, 200);
@@ -856,20 +873,56 @@ fn the_search_takes_one_category_at_a_time() {
     // without `in` it is the Bible; neither brings in the others
     assert_eq!(titles(find("love", "")), ["John 3:16"]);
     assert_eq!(titles(find("love", "&in=bible")), ["John 3:16"]);
-    assert_eq!(titles(find("love", "&in=hymn")), ["Hymn 16 · Love divine"]);
+    assert_eq!(titles(find("love", "&in=hymn")), ["Love divine"]);
     let words = find("love", "&in=dictionary");
     assert_eq!(words.len(), 5);
     assert_eq!(
         words[0],
         json!({"definition": "G0001", "lemma": "ἀγάπη", "title": "agapē · G0001", "preview": "love"})
     );
-    // a number is the hymn in Hymns, the Strong's number in Dictionary, no hymn in the Bible
-    assert_eq!(titles(find("16", "&in=hymn")), ["Hymn 16 · Love divine"]);
+    // a number is the Strong's number in Dictionary, no hymn anywhere
+    assert!(find("16", "&in=hymn").is_empty());
     assert_eq!(titles(find("16", "&in=dictionary")), ["av · H0016"]);
     assert!(find("16", "&in=bible").iter().all(|f| f["hymn"].is_null()));
     assert_eq!(titles(find("John%203:16", "")), ["John 3:16", "John 3:17"]);
     assert_eq!(find("zzz", "&in=dictionary"), Vec::<Value>::new());
     for bad in ["films", "all", ""] {
         assert_eq!(s.get(&format!("/api/search?q=love&in={bad}"), &cookie).0, 400, "{bad}");
+    }
+}
+
+#[test]
+fn hymns_go_by_title_and_their_numbers_stay_hidden() {
+    let s = server();
+    let cookie = s.sign_in();
+    let lyrics = "1. first line\n[G]a quiet middle line\n\n2. two";
+    let id = save_hymn(&s, &cookie, 731, "Still Waters", lyrics);
+    let search = |q: &str| json_of(&s, &format!("/api/search?q={q}"), &cookie);
+
+    // a number or a line of the words finds nothing until Lyrics is on
+    for q in ["731&in=hymn", "quiet%20middle&in=hymn", "731&in=hymn&lyrics=1"] {
+        assert_eq!(search(q), json!([]), "{q}");
+    }
+    let found = search("quiet%20middle&in=hymn&lyrics=1");
+    assert_eq!(
+        found,
+        json!([{"hymn": id, "title": "Still Waters", "preview": "a quiet middle line"}])
+    );
+    assert_eq!(search("still&in=hymn")[0]["preview"], "first line");
+
+    let body = json!({"id": id, "title": "Still Water", "lyrics": lyrics});
+    assert_eq!(s.post("/api/hymns", &cookie, body).0, 200);
+    assert_eq!(number_of(&s, id), Some(731), "editing keeps it");
+
+    let (_, screen, _) = s.post("/api/show", &cookie, json!({"hymn": id}));
+    assert_eq!(screen["title"], "Still Water");
+    let shown = [
+        screen.to_string(),
+        search("still&in=hymn").to_string(),
+        s.get(&format!("/api/preview?hymn={id}"), &cookie).1,
+        s.get(&format!("/api/hymns/{id}"), &cookie).1,
+    ];
+    for text in shown {
+        assert!(!text.contains("731") && !text.contains("number"), "{text}");
     }
 }

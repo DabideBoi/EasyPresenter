@@ -52,11 +52,10 @@ The address can change if the router gives the computer a new one. Reserving the
 
 **Import them once.** On the control page open **Settings**, then **Import hymns**. It brings in the Baptist Hymnal hymns from HymnSite, and the sounds for the music (32 MB). This needs internet, this once, and takes well over 15 minutes, because HymnSite is asked for one file at a time. You may close the page meanwhile. You can stop it and continue later.
 
-- **Find a hymn:** choose **Hymns**, then type its number, its title or some of its words in the search box. Hymns are marked **HYMN**.
+- **Find a hymn:** choose **Hymns**, then type words from its title. To search the words of the hymns as well, press **Lyrics** beside the search box. Hymns are marked **HYMN**.
 - **Show it:** tap it, then **Show on projector**. **NEXT** and **BACK** move through the stanzas and the refrain. You move the words yourself; they do not follow the music.
 - **Music:** buttons appear below BACK and NEXT for hymns that have music. Choose the number of verses and piano or organ, then **Play**. The sound comes from the church computer. The line above the buttons says whether it is really playing. **BLANK**, **NEXT** and **BACK** leave it running; showing something else stops it.
 - **Your own songs:** **+ New song**, or **Edit song** under a preview. Leave a blank line between stanzas, start each with `1.` `2.` `3.`, and start the refrain with `Refrain:`. Chords go in square brackets: `[G]Amazing [C]grace`.
-- **Numbers:** they are HymnSite's. If your hymn book numbers a hymn differently, edit the number.
 - **Deleting:** an imported hymn that you delete comes back at the next import.
 - **Musicians:** they open the Follow along address with `musicians` added at the end.
 

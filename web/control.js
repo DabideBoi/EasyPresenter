@@ -165,15 +165,25 @@ function searchSoon(delay) {
 const CATEGORIES = {
   bible: ['John 3:16 or words', 'No verses found'],
   dictionary: ['love, agape or G26', 'No dictionary words found'],
-  hymn: ['Hymn number, title or words', 'No hymns found'],
+  hymn: ['Hymn title', 'No hymns found. Try Lyrics.'],
 };
 let filter = load('filter');
+let lyrics = load('lyrics') === '1';
 if (!Object.prototype.hasOwnProperty.call(CATEGORIES, filter)) filter = 'bible';
 
 function drawFilter() {
   for (const button of $('filters').children) button.setAttribute('aria-pressed', String(button.dataset.in === filter));
-  $('q').placeholder = CATEGORIES[filter][0];
+  $('q').placeholder = filter === 'hymn' && lyrics ? 'Hymn title or lyrics' : CATEGORIES[filter][0];
+  $('lyrics').hidden = filter !== 'hymn';
+  $('lyrics').setAttribute('aria-pressed', String(lyrics));
 }
+$('lyrics').onclick = () => {
+  lyrics = !lyrics;
+  save('lyrics', lyrics ? '1' : '');
+  drawFilter();
+  closePreview();
+  searchSoon(0);
+};
 for (const button of $('filters').children) {
   button.onclick = () => {
     filter = button.dataset.in;
@@ -189,8 +199,9 @@ async function runSearch(q, mine) {
   let found = [];
   let note;
   try {
-    found = await call('GET', `/api/search?q=${encodeURIComponent(q)}&in=${filter}`);
-    note = found.length ? '' : CATEGORIES[filter][1];
+    found = await call('GET', `/api/search?q=${encodeURIComponent(q)}&in=${filter}${filter === 'hymn' && lyrics ? '&lyrics=1' : ''}`);
+    const nothing = filter === 'hymn' && lyrics ? 'No hymns found' : CATEGORIES[filter][1];
+    note = found.length ? '' : nothing;
   } catch (error) {
     note = error.message;
   }
@@ -347,7 +358,7 @@ function showEditor(song) {
   closePreview();
   $('editor-title').textContent = song.id ? 'Edit song' : 'New song';
   $('delete').hidden = !song.id;
-  for (const field of ['number', 'title', 'author', 'composer', 'lyrics']) {
+  for (const field of ['title', 'author', 'composer', 'lyrics']) {
     $(`song-${field}`).value = song[field] === undefined || song[field] === null ? '' : song[field];
   }
   $('editor').scrollIntoView(true);
@@ -368,14 +379,8 @@ $('edit').onclick = async () => {
 };
 $('editor').onsubmit = async (event) => {
   event.preventDefault();
-  const number = $('song-number').value.trim();
-  if (number && !/^\d+$/.test(number)) {
-    $('error').textContent = 'The hymn number must be a number.';
-    return;
-  }
   const saved = await command($('save'), '/api/hymns', {
     id: editing.id,
-    number: number ? Number(number) : null,
     title: $('song-title').value,
     author: $('song-author').value,
     composer: $('song-composer').value,

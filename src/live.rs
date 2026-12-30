@@ -233,14 +233,6 @@ fn render_passage(
     })
 }
 
-/// A hymn's title with its number.
-pub fn hymn_title(hymn: &Hymn) -> String {
-    match hymn.number {
-        Some(n) => format!("Hymn {n} · {}", hymn.title),
-        None => hymn.title.clone(),
-    }
-}
-
 /// Cut in half until every part fits a screen.
 fn screens(section: usize, from: usize, to: usize, out: &mut Vec<(usize, usize, usize)>) {
     if to - from <= SCREEN_LINES {
@@ -284,7 +276,7 @@ fn render_hymn(hymn: &Hymn, page: usize, blank: bool) -> Result<Screen> {
     };
     Ok(Screen {
         kind: "hymn".into(),
-        title: hymn_title(hymn),
+        title: hymn.title.clone(),
         blank,
         page,
         pages: pages.len(),
@@ -297,7 +289,7 @@ fn render_hymn(hymn: &Hymn, page: usize, blank: bool) -> Result<Screen> {
         word: None,
         song: Some(Song {
             id: hymn.id,
-            title: hymn_title(hymn),
+            title: hymn.title.clone(),
             stanzas,
             has_music: hymn.has_music,
             has_score: hymn.has_score,
@@ -907,7 +899,7 @@ mod tests {
             ("refrain", "sing", 3),
         ] {
             assert_eq!(screen.kind, "hymn");
-            assert_eq!(screen.title, "Hymn 7 · Joyful");
+            assert_eq!(screen.title, "Joyful");
             assert_eq!((screen.note.as_str(), screen.pages), (note, 4));
             assert_eq!(screen.lines, [line]);
             let song = screen.song.as_ref().unwrap();
@@ -951,7 +943,7 @@ mod tests {
         let id = song(&lib, "Nothing", "Refrain:");
         let error = hub.apply(Command::Show(Item::Hymn { id })).unwrap_err();
         assert!(error.to_string().contains("no words"), "{error}");
-        assert_eq!(hub.current().title, "Hymn 7 · Apart");
+        assert_eq!(hub.current().title, "Apart");
     }
 
     #[test]
@@ -1031,7 +1023,7 @@ mod tests {
         })
         .unwrap();
         hub.refresh();
-        assert_eq!(hub.current().title, "Hymn 7 · Renamed");
+        assert_eq!(hub.current().title, "Renamed");
         assert!(hub.current().music.is_some());
         lib.with(|db| crate::hymns::delete(db, id)).unwrap();
         hub.refresh();

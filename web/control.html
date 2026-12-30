@@ -27,6 +27,7 @@
           <div class="row">
             <input id="q" type="search" aria-label="Search" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="search">
             <button type="button" id="clear" aria-label="Clear search">✕</button>
+            <button type="button" id="lyrics" aria-pressed="false" hidden>Lyrics</button>
           </div>
           <div class="row" id="filters" role="group" aria-label="Search in">
             <button type="button" data-in="bible">Bible</button>
@@ -41,7 +42,6 @@
         <button type="button" id="new">+ New song</button>
         <form id="editor" aria-label="Song editor" novalidate hidden>
           <h2 id="editor-title"></h2>
-          <label>Hymn number (may be empty) <input id="song-number" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="5" autocomplete="off"></label>
           <label>Title <input id="song-title" type="text" maxlength="200" autocomplete="off"></label>
           <label>Words by <input id="song-author" type="text" maxlength="200" autocomplete="off"></label>
           <label>Music by <input id="song-composer" type="text" maxlength="200" autocomplete="off"></label>
