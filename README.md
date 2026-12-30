@@ -1,0 +1,77 @@
+# EasyPresenter
+
+Shows Bible verses on the church projector. You control it from a phone, and people can follow along on their own phones.
+
+It can:
+
+- find a verse by its reference (John 3:16) or by words from it
+- show it on the projector, in English (KJV) and Tagalog (Ang Biblia 1905)
+- be controlled from a phone
+- let others follow along on their phones
+
+## Before you start
+
+**You need Chromium.** It draws the projector screen.
+
+- **Ubuntu:** the program uses Ubuntu's snap Chromium. If it is missing, open a terminal and type `sudo snap install chromium`.
+- **Windows:** the program uses Chromium if it is installed, otherwise Microsoft Edge, which Windows already has.
+
+**The first start needs internet**, once, to download the Bible. After that it works without internet. Phones still need to be on the same Wi-Fi as this computer.
+
+## Start it
+
+1. Start the program.
+   - **Ubuntu:** open a terminal in the program's folder and type `./easypresenter`.
+   - **Windows:** double-click `easypresenter.exe`.
+2. **Windows only:** if the firewall asks, tick **Private networks** and choose **Allow access**. Without this, phones cannot connect.
+3. Wait until the window shows the addresses. Keep this window open.
+
+## The first time
+
+This computer has one screen as far as it knows, so a few seconds after every start the projector covers the program's window. You therefore work from your phone.
+
+1. A browser opens on this computer. If it does not, type the address after "First choose the PIN" into a browser on this computer.
+2. Before you choose the PIN, copy down the **Control page** address shown in the program's window.
+3. Choose a PIN of 4 to 8 digits. This works only on the church computer itself, not from a phone.
+4. The projector window opens. On your phone, open the Control page address and type the PIN.
+5. Save that page to the phone's home screen or bookmarks.
+6. If the projector is on the wrong screen, pick the right one on the control page. The program remembers it.
+
+The address can change if the router gives the computer a new one. Reserving the computer's address in the router prevents this.
+
+## Every week
+
+1. Start the program. The projector window opens by itself.
+2. On your phone, open the saved page. If it does not open, press **Alt+Tab** on the computer before the service to see the program's window and the address.
+3. Give others the **Follow along** address, also shown in that window. They can read but cannot change anything.
+
+## To stop
+
+1. Close the projector from the control page's settings.
+2. Press **Ctrl+C** in the program's window.
+
+Do not close the program's window instead: on Windows the projector can then stay open. If that happens, click the projector and press **Alt+F4**.
+
+## If something is wrong
+
+- **"The first start needs internet":** connect to the internet and start again.
+- **"Port 7777 is already in use":** the program is probably running already. Look for the window that is already open (**Alt+Tab**).
+- **"Cannot use the library":** check that the disk is not full. Daily copies are in the `backups` folder.
+- **No projector window:** install Chromium (see above), then start the program again.
+- **Phones cannot connect:** check they are on the same Wi-Fi. On Windows, check that the firewall allows the program on private networks.
+- **The address shows 127.0.0.1:** the computer was not on a network. Connect it, then start the program again.
+
+Your settings and Bibles are kept in `~/.local/share/easypresenter` (Ubuntu) or `%LOCALAPPDATA%\EasyPresenter` (Windows). The `backups` folder inside holds up to seven daily copies.
+
+## About the Windows version
+
+It has not been proven on a real Windows computer yet. It was only tried with Wine, which imitates Windows. Try it well before relying on it in a service.
+
+## Credits
+
+- Search topics: [OpenBible.info](https://www.openbible.info), used under [CC BY](https://creativecommons.org/licenses/by/4.0/).
+- Bible text files: [scrollmapper/bible_databases](https://github.com/scrollmapper/bible_databases).
+
+## For programmers
+
+`scripts/build.sh` (needs Docker) writes `dist/easypresenter` and `dist/easypresenter.exe`. Options: `easypresenter [--data DIR] [--port N] [--no-projector]`.

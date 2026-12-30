@@ -93,10 +93,15 @@ fn store(library: &Library, translation: &str, json: &str, exact: Option<usize>)
 }
 
 pub fn fetch(url: &str) -> Result<Vec<u8>> {
+    fetch_within(url, Duration::from_secs(600))
+}
+
+/// `limit` covers the whole request, the body included.
+fn fetch_within(url: &str, limit: Duration) -> Result<Vec<u8>> {
     let mut response = ureq::get(url)
         .config()
         .timeout_connect(Some(Duration::from_secs(30)))
-        .timeout_global(Some(Duration::from_secs(600)))
+        .timeout_global(Some(limit))
         .build()
         .header("User-Agent", "easypresenter")
         .call()?;
@@ -174,7 +179,8 @@ fn load_topics(library: &Library, url: &str, progress: impl Fn(&str)) -> Result<
         return Ok(());
     }
     progress("Downloading the search topics...");
-    let zipped = fetch(url).map_err(|_| "the download failed")?;
+    // start-up waits for this, and search works without it
+    let zipped = fetch_within(url, Duration::from_secs(60)).map_err(|_| "the download failed")?;
     import_topics(library, &unzip(zipped, MAX_TOPICS)?)?;
     Ok(())
 }
@@ -299,6 +305,16 @@ mod tests {
     const JSON: &str = r#"{"books":[{"name":"John","chapters":[{"chapter":3,"verses":[
         {"verse":16,"text":"For God so loved the world"},
         {"verse":17,"text":"For God sent not his Son"}]}]}]}"#;
+
+    #[test]
+    fn a_stalled_download_is_given_up() {
+        // connects, then never answers
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", silent.local_addr().unwrap());
+        let start = std::time::Instant::now();
+        assert!(fetch_within(&url, Duration::from_millis(200)).is_err());
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
 
     fn library() -> (tempfile::TempDir, Library) {
         let dir = tempfile::tempdir().unwrap();

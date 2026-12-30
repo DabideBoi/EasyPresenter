@@ -254,6 +254,35 @@ pub fn find_browser() -> Option<PathBuf> {
     }
 }
 
+/// Opens the address in the person's usual browser.
+pub fn open_url(url: &str) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut c = Command::new("rundll32");
+        c.args(["url.dll,FileProtocolHandler", url]);
+        c
+    };
+    #[cfg(not(target_os = "windows"))]
+    let mut command = {
+        use std::os::unix::process::CommandExt;
+        let mut c = Command::new("xdg-open");
+        // its own group, so Ctrl+C here does not close the browser it starts
+        c.arg(url).process_group(0);
+        c
+    };
+    command.stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(drop)
+}
+
+/// Windows closes a double-clicked program's window when it ends, so wait until it is read.
+pub fn wait_for_enter() {
+    #[cfg(target_os = "windows")]
+    {
+        println!("Press Enter to close this window.");
+        // returns at once when stdin is closed or empty
+        let _ = std::io::stdin().read_line(&mut String::new());
+    }
+}
+
 pub fn data_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     {

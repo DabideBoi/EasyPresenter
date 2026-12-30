@@ -21,10 +21,9 @@ CREATE INDEX IF NOT EXISTS topic_verse_topic ON topic_verse(topic);
 CREATE TABLE IF NOT EXISTS popularity(book INT, chapter INT, verse INT, score REAL,
   PRIMARY KEY(book, chapter, verse)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS setting(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
-PRAGMA user_version = 1;
 ";
 
-/// Every module's tables; all statements must be safe to run at each start.
+/// Every module's tables; at each start these must be safe to run and, once made, write nothing.
 const SCHEMAS: &[&str] = &[SCHEMA];
 
 const BACKUPS_KEPT: usize = 7;
@@ -56,6 +55,11 @@ impl Library {
         db.pragma_update(None, "journal_mode", "WAL")?;
         for schema in SCHEMAS {
             db.execute_batch(schema)?;
+        }
+        // setting it writes even when unchanged, which a full disk would refuse
+        let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version != 1 {
+            db.pragma_update(None, "user_version", 1)?;
         }
         Ok(Library { db: Mutex::new(db) })
     }
@@ -175,6 +179,20 @@ mod tests {
 
     const JSON: &str = r#"{"books":[{"name":"John","chapters":[{"chapter":3,"verses":[
         {"verse":16,"text":"For God so loved the world"}]}]}]}"#;
+
+    #[test]
+    fn opening_again_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.db");
+        import_bible(&Library::open(&path).unwrap(), "KJV", JSON).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let again = Library::open(&path).unwrap();
+        // every write goes through the log first
+        let log = std::fs::metadata(dir.path().join("library.db-wal")).map_or(0, |m| m.len());
+        assert_eq!(log, 0, "bytes written by opening");
+        drop(again);
+        assert!(std::fs::read(&path).unwrap() == before, "library.db changed");
+    }
 
     #[test]
     fn backup_keeps_seven() {
