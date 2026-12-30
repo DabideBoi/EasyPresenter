@@ -946,3 +946,193 @@ fn hymns_go_by_title_and_their_numbers_stay_hidden() {
         assert!(!text.contains("731") && !text.contains("number"), "{text}");
     }
 }
+
+// ── Queue ──
+
+fn queue(s: &Server, cookie: &str) -> Value {
+    json_of(s, "/api/queue", cookie)
+}
+
+fn queued(s: &Server, cookie: &str) -> Vec<(i64, String)> {
+    let items = queue(s, cookie)["items"].as_array().unwrap().clone();
+    let of = |i: &Value| (i["id"].as_i64().unwrap(), i["name"].as_str().unwrap().into());
+    items.iter().map(of).collect()
+}
+
+fn add(s: &Server, cookie: &str, what: Value) {
+    let (status, body, _) = s.post("/api/queue/add", cookie, what);
+    assert_eq!(status, 200, "{body}");
+}
+
+/// Presses Next item: shows the one the list names.
+fn next_item(s: &Server, cookie: &str) -> (u16, Value) {
+    let id = queue(s, cookie)["next"]["id"].clone();
+    let (status, body, _) = s.post("/api/queue/show", cookie, json!({"id": id}));
+    (status, body)
+}
+
+#[test]
+fn a_service_is_queued_reordered_shown_and_cleared() {
+    let s = server();
+    let cookie = s.sign_in();
+    let hymn = save_hymn(&s, &cookie, 7, "Joyful", "1. one\n\n2. two");
+    s.lib
+        .with(|db| {
+            db.execute("INSERT INTO definitions VALUES ('G0025', 'ἀγαπάω', 'agapaō', 'to love', 'to love')", [])?;
+            Ok(())
+        })
+        .unwrap();
+    s.words.lock().unwrap().complete = true;
+    let mut events = s.events();
+    let first = events()["queue"].as_u64().unwrap();
+
+    add(&s, &cookie, show_16());
+    add(&s, &cookie, json!({"hymn": hymn}));
+    add(&s, &cookie, json!({"definition": "G25"}));
+    add(&s, &cookie, json!({"link": "https://youtu.be/aqz-KE-bpKQ", "name": "Welcome"}));
+    add(&s, &cookie, json!({"link": "https://www.canva.com/design/DAF1/abc/view"}));
+    // every phone is told, and nothing went on the projector
+    until(|| events()["queue"].as_u64().unwrap() >= first + 5);
+    assert_eq!(s.hub.current().kind, "empty");
+
+    let names: Vec<_> = queued(&s, &cookie).into_iter().map(|(_, n)| n).collect();
+    assert_eq!(names, ["John 3:16 · KJV", "Joyful", "to love · G0025", "Welcome", "Canva"]);
+    let list = queue(&s, &cookie);
+    assert_eq!(list["items"][1]["about"], "Hymn · ready offline");
+    assert_eq!(list["items"][4]["about"], "Canva · needs internet");
+    assert_eq!((&list["on"], &list["next"]["name"]), (&Value::Null, &json!("John 3:16 · KJV")));
+
+    // the second goes first; the ends stay put
+    let ids: Vec<i64> = queued(&s, &cookie).into_iter().map(|(id, _)| id).collect();
+    for (id, up) in [(ids[1], true), (ids[1], true), (ids[4], false)] {
+        assert_eq!(s.post("/api/queue/move", &cookie, json!({"id": id, "up": up})).0, 200);
+    }
+    let order: Vec<i64> = queued(&s, &cookie).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(order, [ids[1], ids[0], ids[2], ids[3], ids[4]]);
+
+    assert_eq!(next_item(&s, &cookie).1["title"], "Joyful");
+    assert_eq!(queue(&s, &cookie)["on"], ids[1]);
+    // NEXT moves inside the item; the queue stays where it was
+    assert_eq!(s.post("/api/next", &cookie, Value::Null).1["page"], 1);
+    assert_eq!(next_item(&s, &cookie).1["title"], "John 3:16");
+    // something else on screen: no mark, and Next item goes on from the last one
+    s.post("/api/show", &cookie, json!({"hymn": hymn}));
+    assert_eq!(queue(&s, &cookie)["on"], Value::Null);
+    assert_eq!(queue(&s, &cookie)["next"]["id"], ids[2]);
+    // the place goes with the last shown item when it is moved
+    for (up, next) in [(true, ids[1]), (false, ids[2])] {
+        s.post("/api/queue/move", &cookie, json!({"id": ids[0], "up": up}));
+        assert_eq!(queue(&s, &cookie)["next"]["id"], next);
+    }
+
+    assert_eq!(s.post("/api/queue/remove", &cookie, json!({"ids": [ids[0]]})).0, 200);
+    assert_eq!(queue(&s, &cookie)["next"]["id"], ids[2], "removing the last shown");
+    // a tap on an outdated list shows and removes nothing
+    let before = s.hub.current().title;
+    let (status, body, _) = s.post("/api/queue/show", &cookie, json!({"id": ids[0]}));
+    assert!(status == 400 && body["error"].as_str().unwrap().contains("no longer"), "{body}");
+    assert_eq!(s.post("/api/queue/remove", &cookie, json!({"ids": [ids[0]]})).0, 200);
+    assert_eq!((s.hub.current().title, queued(&s, &cookie).len()), (before, 4));
+    // clearing an outdated list leaves what another phone added since
+    let seen: Vec<i64> = queued(&s, &cookie).into_iter().map(|(id, _)| id).collect();
+    add(&s, &cookie, show_16());
+    assert_eq!(s.post("/api/queue/remove", &cookie, json!({"ids": seen})).0, 200);
+    assert_eq!(queued(&s, &cookie).len(), 1);
+}
+
+#[test]
+fn next_item_goes_past_one_that_cannot_be_shown_and_stops_at_the_end() {
+    let s = server();
+    let cookie = s.sign_in();
+    let hymn = save_hymn(&s, &cookie, 7, "Joyful", "1. one");
+    add(&s, &cookie, json!({"hymn": hymn}));
+    add(&s, &cookie, json!({"link": "https://youtu.be/aqz-KE-bpKQ"}));
+    add(&s, &cookie, show_16());
+    assert_eq!(s.post("/api/hymns/delete", &cookie, json!({"id": hymn})).0, 200);
+    // the next hymn gets the same number in the library, and must not take its place
+    assert_eq!(save_hymn(&s, &cookie, 8, "Another", "1. x"), hymn);
+    assert_eq!(queue(&s, &cookie)["items"][0]["note"], "This song was deleted.");
+
+    let (status, body) = next_item(&s, &cookie);
+    assert_eq!((status, body["error"].as_str()), (400, Some("This song was deleted.")));
+    assert_eq!(s.hub.current().kind, "empty");
+    // no projector window here
+    let (status, body) = next_item(&s, &cookie);
+    assert!(status == 400 && body["error"].as_str().unwrap().contains("no projector window"), "{body}");
+    assert_eq!(next_item(&s, &cookie).1["title"], "John 3:16");
+    assert_eq!(queue(&s, &cookie)["next"], Value::Null);
+    assert_eq!(queued(&s, &cookie).len(), 3, "nothing is skipped or thrown away");
+}
+
+#[test]
+fn the_queue_needs_the_pin_and_holds_200() {
+    let s = server();
+    let cookie = s.sign_in();
+    assert_eq!(s.get("/api/queue", "").0, 401);
+    for (path, body) in [
+        ("/api/queue/add", show_16()),
+        ("/api/queue/show", json!({"id": 1})),
+        ("/api/queue/move", json!({"id": 1, "up": true})),
+        ("/api/queue/remove", json!({"ids": [1]})),
+    ] {
+        assert_eq!(s.post(path, "", body).0, 401, "{path}");
+    }
+    for bad in [json!({}), json!({"link": "https://evil.example/x"}), json!({"hymn": 9})] {
+        assert_eq!(s.post("/api/queue/add", &cookie, bad).0, 400);
+    }
+    for _ in 0..200 {
+        add(&s, &cookie, show_16());
+    }
+    let (status, body, _) = s.post("/api/queue/add", &cookie, show_16());
+    assert!(status == 400 && body["error"].as_str().unwrap().contains("200"), "{body}");
+    assert_eq!(queued(&s, &cookie).len(), 200);
+}
+
+#[test]
+fn hymns_of_one_title_are_told_apart_by_their_tunes() {
+    let s = server();
+    let cookie = s.sign_in();
+    let tune = |id: i64, tune: &str, composer: &str| {
+        s.lib
+            .with(|db| {
+                let sql = "UPDATE hymns SET tune = ?1, composer = ?2 WHERE id = ?3";
+                db.execute(sql, rusqlite::params![tune, composer, id])?;
+                Ok(())
+            })
+            .unwrap()
+    };
+    let a = save_hymn(&s, &cookie, 301, "All Hail", "1. power");
+    let b = save_hymn(&s, &cookie, 302, "ALL HAIL", "1. power");
+    let c = save_hymn(&s, &cookie, 303, "All Hail", "1. power");
+    let d = save_hymn(&s, &cookie, 304, "Unique", "1. power");
+    tune(a, "MILES LANE", "William Shrubsole");
+    tune(b, "ST. ANNE-DOWN", "");
+    tune(c, "", "Oliver Holden");
+    tune(d, "DIADEM", "James Ellor");
+
+    let found = json_of(&s, "/api/search?q=hail&in=hymn", &cookie);
+    let mut titles: Vec<_> = found.as_array().unwrap().iter().map(|f| f["title"].as_str().unwrap()).collect();
+    titles.sort();
+    assert_eq!(
+        titles,
+        ["ALL HAIL · tune: St. Anne-Down", "All Hail · music: Oliver Holden", "All Hail · tune: Miles Lane"]
+    );
+    assert_eq!(json_of(&s, "/api/search?q=unique&in=hymn", &cookie)[0]["title"], "Unique");
+
+    let preview = json_of(&s, &format!("/api/preview?hymn={a}"), &cookie);
+    assert_eq!(preview["song"]["which"], "tune: Miles Lane");
+    let (_, screen, _) = s.post("/api/show", &cookie, json!({"hymn": a}));
+    // the projector and the follow-along page draw the title alone
+    assert_eq!(screen["title"], "All Hail");
+    assert_eq!(screen["song"]["which"], "tune: Miles Lane");
+    assert_eq!(screen["song"]["tune"], "Miles Lane");
+    // the musicians are told the tune of any hymn
+    let (_, screen, _) = s.post("/api/show", &cookie, json!({"hymn": d}));
+    assert_eq!((&screen["song"]["tune"], &screen["song"]["which"]), (&json!("Diadem"), &Value::Null));
+
+    add(&s, &cookie, json!({"hymn": a}));
+    add(&s, &cookie, json!({"hymn": d}));
+    let names: Vec<_> = queued(&s, &cookie).into_iter().map(|(_, n)| n).collect();
+    assert_eq!(names, ["All Hail · tune: Miles Lane", "Unique"]);
+    assert_eq!(queue(&s, &cookie)["next"]["name"], "All Hail · tune: Miles Lane");
+}

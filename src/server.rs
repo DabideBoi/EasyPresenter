@@ -9,6 +9,7 @@ use crate::import::WordsImport;
 use crate::library::Library;
 use crate::live::{Command, Hub, Item, Live, Report, Screen, render};
 use crate::music::{self, Instrument};
+use crate::plan;
 use crate::platform::{self, Monitor, ProjectorHandle};
 use crate::reference::{Passage, parse};
 use crate::search::search;
@@ -121,6 +122,12 @@ pub fn router(app: App) -> Router {
                 })
             }),
         )
+        // queue
+        .route("/api/queue", get(queue))
+        .route("/api/queue/add", post(queue_add))
+        .route("/api/queue/show", post(queue_show))
+        .route("/api/queue/move", post(queue_move))
+        .route("/api/queue/remove", post(queue_remove))
         // Greek and Hebrew
         .route("/api/words", get(verse_words))
         .route("/api/words/status", get(words_status))
@@ -318,10 +325,21 @@ async fn file(name: &str) -> Response {
     )
 }
 
+/// A screen, and the number that changes when the queue does.
+#[derive(Serialize)]
+struct Told {
+    #[serde(flatten)]
+    screen: Screen,
+    queue: u64,
+}
+
 /// The current screen at once, then each change. A slow phone skips to the latest.
 async fn events(State(shared): S) -> impl IntoResponse {
-    let screens = WatchStream::new(shared.app.hub.subscribe())
-        .map(|screen| Event::default().json_data(screen));
+    let hub = shared.app.hub.clone();
+    let screens = WatchStream::new(hub.subscribe()).map(move |screen| {
+        let queue = hub.queue_number();
+        Event::default().json_data(Told { screen, queue })
+    });
     Sse::new(screens).keep_alive(pings(Duration::from_secs(15)))
 }
 
@@ -446,7 +464,10 @@ struct Found {
 }
 
 /// Under the title: the line that matched, or the first one.
-fn found_hymn((hymn, line): (Hymn, Option<String>)) -> Found {
+fn found_hymn((mut hymn, line): (Hymn, Option<String>), which: Option<String>) -> Found {
+    if let Some(which) = which {
+        hymn.title = format!("{} · {which}", hymn.title);
+    }
     let sections = hymns::sections(&hymn.lyrics);
     let first = sections.first().and_then(|s| s.lines.first());
     Found {
@@ -511,11 +532,14 @@ async fn find(State(shared): S, query: Result<Query<Find>, QueryRejection>) -> A
     let found = blocking(shared, move |s| match within {
         Within::Bible => find_verses(&s.app.lib, &q),
         Within::Hymn => {
-            let songs = s
-                .app
-                .lib
-                .with(|db| hymns::find(db, &q, lyrics == 1, FOUND))?;
-            Ok(songs.into_iter().map(found_hymn).collect())
+            let (songs, mut which) = s.app.lib.with(|db| {
+                Ok((hymns::find(db, &q, lyrics == 1, FOUND)?, hymns::same_title(db)?))
+            })?;
+            let found = songs.into_iter().map(|song| {
+                let label = which.remove(&song.0.id);
+                found_hymn(song, label)
+            });
+            Ok(found.collect())
         }
         Within::Dictionary => {
             let found = find_words(s, &q)?;
@@ -580,27 +604,29 @@ struct Show {
 }
 
 async fn show(State(shared): S, body: Body<Show>) -> Answer<Json<Screen>> {
-    let Json(Show {
+    let Json(wanted) = body?;
+    let shared_after = shared.clone();
+    let item = blocking(shared, move |s| wanted_item(s, wanted)).await?;
+    changed(shared_after, Command::Show(item)).await
+}
+
+fn wanted_item(s: &Shared, wanted: Show) -> Answer<Item> {
+    let Show {
         hymn,
         passage,
         translations,
         definition,
-    }) = body?;
-    let shared_after = shared.clone();
-    let item = blocking(shared, move |s| {
-        if let Some(wanted) = definition {
-            let strongs = stored_definition(s, &wanted)?.strongs;
-            return Ok(Item::Definition { strongs });
-        }
-        let item = match (hymn, passage) {
-            (Some(id), None) => Item::Hymn { id },
-            (None, Some(passage)) => item(&s.app.lib, passage, translations)?,
-            _ => return Err(bad("The request could not be read.")),
-        };
-        Ok(item)
-    })
-    .await?;
-    changed(shared_after, Command::Show(item)).await
+    } = wanted;
+    if let Some(wanted) = definition {
+        let strongs = stored_definition(s, &wanted)?.strongs;
+        return Ok(Item::Definition { strongs });
+    }
+    let item = match (hymn, passage) {
+        (Some(id), None) => Item::Hymn { id },
+        (None, Some(passage)) => item(&s.app.lib, passage, translations)?,
+        _ => return Err(bad("The request could not be read.")),
+    };
+    Ok(item)
 }
 
 async fn apply(State(shared): S, command: Command) -> Answer<Json<Screen>> {
@@ -640,7 +666,14 @@ struct Link {
 
 async fn media(State(shared): S, body: Body<Link>) -> Answer<Json<Screen>> {
     let Json(Link { link, name }) = body?;
-    let Some(media) = crate::media::parse_link(&link) else {
+    let (media, name) = linked(&link, &name)?;
+    shared.stage.show(media, name)?;
+    Ok(Json(shared.app.hub.current()))
+}
+
+/// The link and the name of a Canva or YouTube item.
+fn linked(link: &str, name: &str) -> Answer<(crate::media::Media, String)> {
+    let Some(media) = crate::media::parse_link(link) else {
         return Err(bad("Paste a link to a Canva design or a YouTube video. It starts with https://"));
     };
     let mut name = name.trim().to_string();
@@ -650,8 +683,7 @@ async fn media(State(shared): S, body: Body<Link>) -> Answer<Json<Screen>> {
     if name.is_empty() {
         name = stage::usual_name(&media).into();
     }
-    shared.stage.show(media, name)?;
-    Ok(Json(shared.app.hub.current()))
+    Ok((media, name))
 }
 
 async fn media_again(State(shared): S) -> Answer<Json<Screen>> {
@@ -705,6 +737,134 @@ async fn slide(State(shared): S) -> Response {
             .into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+// ── Queue ──
+
+/// What Show takes, or a link and name as Add media takes them.
+#[derive(Deserialize)]
+struct Add {
+    link: Option<String>,
+    #[serde(default)]
+    name: String,
+    #[serde(flatten)]
+    show: Show,
+}
+
+#[derive(Deserialize)]
+struct Entry {
+    id: i64,
+}
+
+#[derive(Deserialize)]
+struct Move {
+    id: i64,
+    up: bool,
+}
+
+#[derive(Deserialize)]
+struct Remove {
+    ids: Vec<i64>,
+}
+
+async fn queue(State(shared): S) -> Answer<Json<serde_json::Value>> {
+    blocking(shared, |s| {
+        let live = s.app.hub.peek(|live, _| live.item.clone());
+        let (entries, at, which) = s
+            .app
+            .lib
+            .with(|db| Ok((plan::list(db)?, plan::at(db)?, hymns::same_title(db)?)))?;
+        let name = |e: &plan::Entry| match &e.item {
+            // a deleted song's number may be another song's by now
+            Some(Item::Hymn { id }) if e.gone.is_empty() && which.contains_key(id) => {
+                format!("{} · {}", e.name, which[id])
+            }
+            _ => e.name.clone(),
+        };
+        let items: Vec<_> = entries
+            .iter()
+            .map(|e| {
+                let about = plan::about(e.item.as_ref());
+                json!({"id": e.id, "name": name(e), "about": about, "note": e.gone})
+            })
+            .collect();
+        let last = entries.iter().position(|e| e.id == at);
+        let on = last
+            .map(|i| &entries[i])
+            .filter(|e| e.gone.is_empty() && e.item.as_ref() == Some(&live));
+        let next = entries.get(last.map_or(0, |i| i + 1));
+        let next = next.map(|e| json!({"id": e.id, "name": name(e)}));
+        let on = on.map(|e| e.id);
+        Ok(Json(json!({"items": items, "at": at, "on": on, "next": next})))
+    })
+    .await
+}
+
+async fn queue_add(State(shared): S, body: Body<Add>) -> Answer<Json<serde_json::Value>> {
+    let Json(Add { link, name, show }) = body?;
+    blocking(shared, move |s| {
+        let item = match link {
+            Some(link) => {
+                let (media, name) = linked(&link, &name)?;
+                Item::Media { media, name }
+            }
+            None => wanted_item(s, show)?,
+        };
+        let name = plan::name_of(&s.app.lib, &item)?;
+        s.app.lib.with(|db| plan::add(db, &item, &name))?;
+        s.app.hub.queue_changed();
+        Ok(Json(json!({})))
+    })
+    .await
+}
+
+/// Shows one item. The place moves to it even when it fails, so Next item goes on from there.
+async fn queue_show(State(shared): S, body: Body<Entry>) -> Answer<Json<Screen>> {
+    let Json(Entry { id }) = body?;
+    let entry = blocking(shared.clone(), move |s| {
+        let entry = s.app.lib.with(|db| {
+            let entry = plan::list(db)?.into_iter().find(|e| e.id == id);
+            if entry.is_some() {
+                plan::set_at(db, id)?;
+            }
+            Ok(entry)
+        })?;
+        s.app.hub.queue_changed();
+        entry.ok_or_else(|| bad("That is no longer in the queue."))
+    })
+    .await?;
+    if !entry.gone.is_empty() {
+        return Err(bad(&entry.gone));
+    }
+    match entry.item {
+        None => Err(bad("A newer version of the program added this, so it cannot be shown here.")),
+        Some(Item::Media { media, name }) => {
+            shared.stage.show(media, name)?;
+            Ok(Json(shared.app.hub.current()))
+        }
+        Some(item) => changed(shared, Command::Show(item)).await,
+    }
+}
+
+async fn queue_move(State(shared): S, body: Body<Move>) -> Answer<Json<serde_json::Value>> {
+    let Json(Move { id, up }) = body?;
+    blocking(shared, move |s| {
+        s.app.lib.with(|db| plan::step(db, id, up))?;
+        s.app.hub.queue_changed();
+        Ok(Json(json!({})))
+    })
+    .await
+}
+
+/// One item, or for Clear all the ones that phone saw.
+async fn queue_remove(State(shared): S, body: Body<Remove>) -> Answer<Json<serde_json::Value>> {
+    let Json(Remove { ids }) = body?;
+    blocking(shared, move |s| {
+        s.app.lib.with(|db| plan::remove(db, &ids))?;
+        s.app.hub.queue_changed();
+        Ok(Json(json!({})))
+    })
+    .await
 }
 
 // ── Projector ────────────────────────────────────────────────────────────────
@@ -846,6 +1006,8 @@ async fn save_hymn(State(shared): S, body: Body<Edited>) -> Answer<impl IntoResp
         };
         let id = s.app.lib.with(|db| hymns::save(db, &hymn))?;
         s.app.hub.refresh();
+        // a title may now be shared, or no longer
+        s.app.hub.queue_changed();
         Ok(Json(json!({"id": id})))
     })
     .await
@@ -859,8 +1021,12 @@ struct Gone {
 async fn delete_hymn(State(shared): S, body: Body<Gone>) -> Answer<impl IntoResponse> {
     let Json(Gone { id }) = body?;
     blocking(shared, move |s| {
-        s.app.lib.with(|db| hymns::delete(db, id))?;
+        s.app.lib.with(|db| {
+            hymns::delete(db, id)?;
+            plan::source_gone(db, &Item::Hymn { id }, "This song was deleted.")
+        })?;
         s.app.hub.refresh();
+        s.app.hub.queue_changed();
         Ok(Json(json!({})))
     })
     .await

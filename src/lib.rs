@@ -8,6 +8,7 @@ pub mod books;
 pub mod import;
 pub mod library;
 pub mod live;
+pub mod plan;
 pub mod platform;
 pub mod reference;
 pub mod search;

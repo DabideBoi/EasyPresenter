@@ -56,7 +56,7 @@ The address can change if the router gives the computer a new one. Reserving the
 - **Find a hymn:** choose **Hymns**, then type words from its title. To search the words of the hymns as well, press **Lyrics** beside the search box. Hymns are marked **HYMN**.
 - **Show it:** tap it, then **Show on projector**. **NEXT** and **BACK** move through the stanzas and the refrain. You move the words yourself; they do not follow the music.
 - **Music:** buttons appear below BACK and NEXT for hymns that have music. Choose the number of verses and piano or organ, then **Play**. The sound comes from the church computer. The line above the buttons says whether it is really playing. **BLANK**, **NEXT** and **BACK** leave it running; showing something else stops it.
-- **Your own songs:** **+ New song**, or **Edit song** under a preview. Leave a blank line between stanzas, start each with `1.` `2.` `3.`, and start the refrain with `Refrain:`. Chords go in square brackets: `[G]Amazing [C]grace`.
+- **Your own songs:** **+ New song** (with **Hymns** chosen), or **Edit song** under a preview. Leave a blank line between stanzas, start each with `1.` `2.` `3.`, and start the refrain with `Refrain:`. Chords go in square brackets: `[G]Amazing [C]grace`.
 - **Deleting:** an imported hymn that you delete comes back at the next import.
 - **Musicians:** they open the Follow along address with `musicians` added at the end.
 
@@ -77,6 +77,17 @@ These two need internet. Under **Add media** on the control page, press **Canva*
 - **Canva:** **NEXT** and **BACK** move the slides. For a private design press **Sign in to Canva** first, before the service, because the sign-in page appears on the church screens. Then type your login on the church computer. Phones following along see the slide.
 - **YouTube:** nothing plays until you press **Play**. **Pause** and **Go to** (for example `1:30`) work too. Adverts may appear. When the video ends, the projector turns black. Phones following along are told to watch the main screen.
 - **Show again:** if the projector window was closed, or the program was restarted, press it to put the item back.
+
+## Lining up a service
+
+Press **Add to queue** beside **Show**, under a verse preview, a hymn preview, a definition, or a Canva or YouTube link. The queue can be prepared before the service and is still there after a restart. It holds 200 items.
+
+- **See it:** press **Queue** at the top of the control page. Use **▲** and **▼** to change the order, **✕** to remove one item, and **Clear all** to empty it. **▲ Search** takes you back.
+- **During the service:** press **Next** at the top, which names the item it will show. It follows the item you last showed from the queue. **NEXT** and **BACK** at the bottom still move inside the item on screen. You can also tap any item in the queue.
+- A video still waits for **Play**, and hymn music never starts by itself.
+- If an item cannot be shown (a deleted song, no internet), the page says why. Press **Next** again to go on.
+
+Two hymns with the same title are shown with the name of their tune.
 
 ## To stop
 

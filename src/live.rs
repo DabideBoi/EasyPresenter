@@ -10,6 +10,7 @@ use crate::words;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
@@ -100,6 +101,12 @@ pub struct Song {
     pub stanzas: u32,
     pub has_music: bool,
     pub has_score: bool,
+    /// For the musicians; empty when the hymn has none.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub tune: String,
+    /// Tells it from another hymn of the same title, on the control page only.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub which: String,
     pub sections: Vec<Section>,
     /// The one on screen.
     pub section: usize,
@@ -180,7 +187,11 @@ pub fn render(lib: &Library, live: &Live) -> Result<Screen> {
         Item::Hymn { id } => {
             let hymn = lib.with(|db| hymns::get(db, *id))?;
             let hymn = hymn.ok_or("that hymn no longer exists")?;
-            render_hymn(&hymn, live.page, live.blank)
+            let mut screen = render_hymn(&hymn, live.page, live.blank)?;
+            if let Some(song) = &mut screen.song {
+                song.which = lib.with(|db| hymns::same_title(db))?.remove(id).unwrap_or_default();
+            }
+            Ok(screen)
         }
         Item::Definition { strongs } => render_definition(lib, strongs, live.page, live.blank),
         Item::Passage {
@@ -317,6 +328,8 @@ fn render_hymn(hymn: &Hymn, page: usize, blank: bool) -> Result<Screen> {
             stanzas,
             has_music: hymn.has_music,
             has_score: hymn.has_score,
+            tune: hymns::tune_name(&hymn.tune),
+            which: String::new(),
             sections,
             section,
         }),
@@ -503,6 +516,8 @@ pub struct Hub {
     lib: Arc<Library>,
     live: Mutex<Inner>,
     screen: watch::Sender<Screen>,
+    /// Changes with the queue and with what it marks, so control pages fetch it again.
+    queue: AtomicU64,
 }
 
 impl Hub {
@@ -537,6 +552,7 @@ impl Hub {
                 staged,
             }),
             screen: watch::Sender::new(screen),
+            queue: AtomicU64::new(serial),
         })
     }
 
@@ -566,6 +582,7 @@ impl Hub {
         let other_item = next.item != inner.live.item;
         if other_item {
             inner.music = None;
+            self.queue.fetch_add(1, Ordering::SeqCst);
         }
         if interrupts {
             inner.staged.interrupt(other_item);
@@ -608,6 +625,16 @@ impl Hub {
         self.screen.send_replace(screen);
     }
 
+    pub fn queue_number(&self) -> u64 {
+        self.queue.load(Ordering::SeqCst)
+    }
+
+    /// Tells every page that the queue has changed.
+    pub fn queue_changed(&self) {
+        self.queue.fetch_add(1, Ordering::SeqCst);
+        self.screen.send_modify(|_| ());
+    }
+
     /// Reads how Canva and YouTube stand.
     pub fn peek<T>(&self, read: impl FnOnce(&Live, &Staged) -> T) -> T {
         let inner = self.lock();
@@ -624,6 +651,7 @@ impl Hub {
         if inner.live != before {
             if inner.live.item != before.item {
                 inner.music = None;
+                self.queue.fetch_add(1, Ordering::SeqCst);
             }
             match render(&self.lib, &inner.live) {
                 Ok(drawn) => screen = drawn,

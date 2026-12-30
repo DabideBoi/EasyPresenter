@@ -142,6 +142,7 @@ function signedIn() {
   if (!$('preview').hidden && !ready) openPreview(picked);
   checkImport();
   checkWords();
+  loadQueue();
 }
 
 // ── Search ──
@@ -175,6 +176,8 @@ function drawFilter() {
   for (const button of $('filters').children) button.setAttribute('aria-pressed', String(button.dataset.in === filter));
   $('q').placeholder = filter === 'hymn' && lyrics ? 'Hymn title or lyrics' : CATEGORIES[filter][0];
   $('lyrics').hidden = filter !== 'hymn';
+  $('pickers').hidden = filter !== 'bible';
+  $('new').hidden = filter !== 'hymn';
   $('lyrics').setAttribute('aria-pressed', String(lyrics));
 }
 $('lyrics').onclick = () => {
@@ -289,11 +292,12 @@ async function openPreview(wanted) {
   $('preview').hidden = false;
   $('preview-title').textContent = NOT_SENT;
   $('show').disabled = true;
+  $('queue-add').disabled = true;
   $('edit').hidden = true;
   $('preview-note').textContent = 'Loading…';
   setChildren($('preview-screen'));
   resetWords(wanted.passage);
-  $('show').hidden = Boolean(wanted.definition);
+  $('show-row').hidden = Boolean(wanted.definition);
   if (wanted.definition) {
     // the definition view has its own Show
     $('preview-note').textContent = '';
@@ -319,7 +323,7 @@ async function openPreview(wanted) {
     if (shown.song) {
       // the whole song, to check it is the right one
       drawSong($('preview-screen'), shown.song);
-      $('preview-screen').prepend(make('p', shown.title, 'reference'));
+      $('preview-screen').prepend(make('p', titled(shown), 'reference'));
       note = shown.pages > 1 ? `${shown.pages} screens. After Show, NEXT moves on.` : '';
       $('edit').hidden = false;
     } else {
@@ -329,6 +333,7 @@ async function openPreview(wanted) {
     $('preview-note').textContent = note;
     ready = sends;
     $('show').disabled = showing;
+    $('queue-add').disabled = false;
   } catch (error) {
     if (mine === previews) $('preview-note').textContent = error.message;
   }
@@ -354,6 +359,9 @@ function showEditor(song) {
   const open = Boolean(song);
   $('editor').hidden = !open;
   for (const id of ['search', 'new', 'add-media', 'search-note', 'results']) $(id).hidden = open;
+  // "New song" is for Hymns only
+  drawFilter();
+  if (open) $('new').hidden = true;
   if (!open) return;
   closePreview();
   $('editor-title').textContent = song.id ? 'Edit song' : 'New song';
@@ -512,7 +520,15 @@ for (const kind of KINDS) {
   form.onsubmit = async (event) => {
     event.preventDefault();
     document.activeElement.blur();
+    $('media-added').textContent = '';
     if (await showItem(form.querySelector('.send'), mediaItem(form))) form.reset();
+  };
+  form.querySelector('.queue').onclick = async () => {
+    document.activeElement.blur();
+    $('media-added').textContent = '';
+    if (!await sendMedia(form.querySelector('.queue'), '/api/queue/add', mediaItem(form))) return;
+    form.reset();
+    $('media-added').textContent = 'Added to the queue';
   };
 }
 $('sign-in').onclick = () => {
@@ -563,6 +579,112 @@ function drawMedia() {
   for (const id of ['back', 'next']) $(id).disabled = item && (video || !media.up);
 }
 
+// ── Queue ──
+
+let queued = { items: [], next: null }; // the list last received
+let queueSeen; // the number that came with it
+let queueAsked = 0;
+
+// a hymn whose title another one has is told apart by its tune
+function titled(shown) {
+  return shown.song && shown.song.which ? `${shown.title} · ${shown.song.which}` : shown.title;
+}
+
+async function loadQueue() {
+  const mine = ++queueAsked;
+  try {
+    const found = await call('GET', '/api/queue');
+    if (mine !== queueAsked) return;
+    queued = found;
+    drawQueue();
+  } catch (error) {
+    // asked again with the next screen
+    queueSeen = undefined;
+  }
+}
+
+$('queue-add').onclick = async () => {
+  if (!ready) return;
+  const mine = previews;
+  if (!await command($('queue-add'), '/api/queue/add', ready)) return;
+  if (mine === previews) $('preview-title').textContent = 'Added to the queue, not on the projector yet';
+};
+
+async function queueCommand(button, path, body) {
+  await command(button, path, body);
+  await loadQueue();
+}
+
+function queueRow(item) {
+  const open = el('button', 'qshow',
+    make('b', item.name), make('span', item.about), make('span', item.note, 'qnote'), make('span', '', 'qmark'));
+  open.type = 'button';
+  open.onclick = () => queueCommand(open, '/api/queue/show', { id: item.id });
+  const small = (text, label, path, body) => {
+    const button = make('button', text, 'qsmall');
+    button.type = 'button';
+    button.setAttribute('aria-label', `${label}: ${item.name}`);
+    button.onclick = () => queueCommand(button, path, body);
+    return button;
+  };
+  const row = el('div', 'qrow', open,
+    small('▲\uFE0E', 'Move up', '/api/queue/move', { id: item.id, up: true }),
+    small('▼\uFE0E', 'Move down', '/api/queue/move', { id: item.id, up: false }),
+    small('✕', 'Remove', '/api/queue/remove', { ids: [item.id] }));
+  row.dataset.id = item.id;
+  return row;
+}
+
+function drawQueue() {
+  const { items } = queued;
+  setChildren($('queue-items'), ...items.map(queueRow));
+  $('queue-empty').hidden = items.length > 0;
+  $('queue-clear').hidden = !items.length;
+  $('queue-jump').textContent = `Queue (${items.length})`;
+  drawNext();
+  markQueue();
+}
+
+function drawNext() {
+  const { items, next } = queued;
+  $('queue-next').disabled = !next;
+  $('queue-next').textContent = next ? `Next: ${next.name} ▶\uFE0E`
+    : items.length ? 'End of the queue' : 'Next item';
+}
+
+// which one is on the projector, or on its way there
+function markQueue() {
+  const media = (onNow && onNow.media) || {};
+  for (const row of $('queue-items').children) {
+    const id = Number(row.dataset.id);
+    let mark = '';
+    if (id === queued.at && media.loading) mark = 'Getting ready…';
+    else if (id === queued.on && onNow) {
+      if (onNow.blank) mark = 'Hidden: the projector is blank';
+      else mark = onNow.kind === 'media' && !media.up ? 'Chosen, not on screen' : 'On screen';
+    }
+    row.querySelector('.qmark').textContent = mark;
+    row.classList.toggle('on', Boolean(mark));
+  }
+}
+
+$('queue-next').onclick = async () => {
+  const { next } = queued;
+  if (!next) return;
+  // the one named on the button, whatever another phone has done meanwhile
+  await queueCommand($('queue-next'), '/api/queue/show', { id: next.id });
+  // command() enabled the button, so the end of the queue is drawn again
+  drawNext();
+};
+$('queue-clear').onclick = () => {
+  const ids = queued.items.map((item) => item.id);
+  if (confirm(`Remove all ${ids.length} items from the queue?`)) {
+    queueCommand($('queue-clear'), '/api/queue/remove', { ids });
+  }
+};
+$('queue-jump').onclick = () => $('queue').scrollIntoView(true);
+$('queue-top').onclick = () => document.querySelector('.find').scrollIntoView(true);
+
 // ── Back, blank, next ──
 
 for (const id of ['back', 'blank', 'next']) {
@@ -585,8 +707,13 @@ onScreen((shown) => {
   onNow = shown;
   drawMusic();
   drawMedia();
+  if (shown.queue !== queueSeen && !$('app').hidden) {
+    queueSeen = shown.queue;
+    loadQueue();
+  }
+  markQueue();
   const where = shown.pages > 1 ? ` (${shown.page + 1} of ${shown.pages})` : '';
-  const title = shown.title ? shown.title + where : '';
+  const title = shown.title ? titled(shown) + where : '';
   document.body.classList.toggle('blanked', shown.blank);
   $('blank').textContent = shown.blank ? 'UNBLANK' : 'BLANK';
   $('blank').classList.toggle('on', shown.blank);
@@ -728,10 +855,17 @@ async function openDefinition(strongs, list) {
       sent.textContent = 'Sent to the projector';
       if (!list) $('preview-title').textContent = sent.textContent;
     };
+    const queue = make('button', 'Add to queue');
+    queue.type = 'button';
+    queue.id = 'definition-queue';
+    queue.onclick = async () => {
+      sent.textContent = '';
+      if (await command(queue, '/api/queue/add', { definition: found.strongs })) sent.textContent = 'Added to the queue';
+    };
     setChildren($('words'), ...back,
       original('p', 'lemma', found.lemma, found.strongs[0] === 'H'),
       make('p', `${found.translit} · ${found.gloss} · ${found.strongs}`, 'sounds'),
-      show, sent,
+      el('div', 'row', show, queue), sent,
       ...found.meaning.split('\n').map((line) => make('p', line, 'meaning')));
   } catch (error) {
     if (mine === wordsAsked) setChildren($('words'), ...back, make('p', error.message));

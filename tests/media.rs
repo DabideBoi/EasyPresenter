@@ -750,3 +750,65 @@ fn hymn_music_stops_when_media_is_shown() {
     s.put_up(VIDEO);
     assert_eq!(s.screen()["music"], Value::Null);
 }
+
+// ── Queue ──
+
+impl Server {
+    fn add(&self, what: Value) {
+        assert_eq!(self.post("/api/queue/add", what).0, 200);
+    }
+    fn queue(&self) -> Value {
+        let url = format!("{}/api/queue", self.base);
+        let mut r = self.agent.get(url).header("cookie", &self.cookie).call().unwrap();
+        serde_json::from_str(&r.body_mut().read_to_string().unwrap()).unwrap()
+    }
+    fn next_item(&self) -> u16 {
+        let id = self.queue()["next"]["id"].clone();
+        self.post("/api/queue/show", json!({"id": id})).0
+    }
+}
+
+fn passage_16() -> Value {
+    json!({"passage": {"book": 43, "chapter": 3, "start": 16, "end": 16}, "translations": ["KJV"]})
+}
+
+#[test]
+fn next_item_while_media_is_getting_ready_goes_to_the_one_after() {
+    let s = server();
+    s.add(json!({"link": VIDEO, "name": "Welcome"}));
+    s.add(json!({"link": DESIGN, "name": "Notices"}));
+    s.add(passage_16());
+    s.fake.hold("load");
+    assert_eq!(s.next_item(), 200);
+    until("loading", || s.media()["loading"] == "Welcome");
+    assert_eq!(s.queue()["next"]["name"], "Notices");
+    assert_eq!(s.next_item(), 200);
+    until("loading", || s.media()["loading"] == "Notices");
+    assert_eq!(s.next_item(), 200);
+    s.fake.release("load");
+    assert_eq!(s.screen()["kind"], "passage");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!((&s.screen()["kind"], s.fake.front()), (&json!("passage"), "projector"));
+}
+
+#[test]
+fn a_queued_item_that_cannot_load_leaves_the_screen_and_next_goes_on() {
+    let s = server();
+    s.verse();
+    s.add(json!({"link": VIDEO, "name": "Welcome"}));
+    s.add(passage_16());
+    s.fake.set(|k| k.fail_load = true);
+    assert_eq!(s.next_item(), 200);
+    until("said", || s.media()["note"].as_str().is_some_and(|n| n.starts_with("Could not show Welcome")));
+    assert_eq!(s.screen()["kind"], "passage");
+    // the verse on screen is not the queue's: nothing is marked
+    assert_eq!(s.queue()["on"], Value::Null);
+    assert_eq!(s.queue()["next"]["name"], "John 3:16 · KJV");
+    // once it works it is on screen, marked, and the video waits for Play
+    s.fake.set(|k| k.fail_load = false);
+    let first = s.queue()["items"][0]["id"].clone();
+    s.post("/api/queue/show", json!({"id": first}));
+    until("on screen", || s.media()["up"] == true);
+    assert_eq!(s.queue()["on"], first);
+    assert!(!s.fake.calls().contains(&"play".into()));
+}

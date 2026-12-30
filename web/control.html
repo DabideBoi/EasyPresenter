@@ -21,6 +21,11 @@
   </form>
 
   <div id="app" hidden>
+    <!-- at the top, well away from BACK and NEXT -->
+    <div id="queuebar">
+      <button type="button" id="queue-jump">Queue (0)</button>
+      <button type="button" id="queue-next" disabled>Next item</button>
+    </div>
     <main>
       <div class="find">
         <form id="search" role="search">
@@ -34,35 +39,11 @@
             <button type="button" data-in="dictionary">Dictionary</button>
             <button type="button" data-in="hymn">Hymns</button>
           </div>
-          <div class="row">
+          <div class="row" id="pickers">
             <label>Bible <select id="translation"></select></label>
             <label>Also show <select id="second"></select></label>
           </div>
         </form>
-        <button type="button" id="new">+ New song</button>
-        <section id="add-media" aria-labelledby="add-media-title">
-          <h2 id="add-media-title">Add media</h2>
-          <div class="row">
-            <button type="button" id="add-canva" aria-expanded="false">Canva</button>
-            <button type="button" id="add-youtube" aria-expanded="false">YouTube</button>
-          </div>
-          <form id="canva-form" aria-label="Canva" novalidate hidden>
-            <input class="link" type="url" aria-label="Canva link" placeholder="Paste the Canva link" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
-            <input class="name" type="text" aria-label="Name, may be empty" placeholder="Name (may be empty)" maxlength="200" autocomplete="off">
-            <div class="row">
-              <button class="send">Show</button>
-              <button type="button" id="sign-in">Sign in to Canva</button>
-            </div>
-          </form>
-          <form id="youtube-form" aria-label="YouTube" novalidate hidden>
-            <input class="link" type="url" aria-label="YouTube link" placeholder="Paste the YouTube link" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
-            <input class="name" type="text" aria-label="Name, may be empty" placeholder="Name (may be empty)" maxlength="200" autocomplete="off">
-            <div class="row">
-              <button class="send">Show</button>
-            </div>
-          </form>
-          <p id="media-error" class="error" role="alert"></p>
-        </section>
         <form id="editor" aria-label="Song editor" novalidate hidden>
           <h2 id="editor-title"></h2>
           <label>Title <input id="song-title" type="text" maxlength="200" autocomplete="off"></label>
@@ -78,7 +59,10 @@
         </form>
         <section id="preview" aria-label="Preview" hidden>
           <h2><span id="preview-title" role="status"></span></h2>
-          <button type="button" id="show">Show on projector</button>
+          <div class="row" id="show-row">
+            <button type="button" id="show">Show on projector</button>
+            <button type="button" id="queue-add">Add to queue</button>
+          </div>
           <p id="preview-note" role="status"></p>
           <button type="button" id="words-open" hidden></button>
           <div id="words" hidden></div>
@@ -87,6 +71,35 @@
         </section>
         <p id="search-note" role="status"></p>
         <div id="results"></div>
+        <button type="button" id="new">+ New song</button>
+        <section id="add-media" aria-labelledby="add-media-title">
+          <h2 id="add-media-title">Add media</h2>
+          <div class="row">
+            <button type="button" id="add-canva" aria-expanded="false">Canva</button>
+            <button type="button" id="add-youtube" aria-expanded="false">YouTube</button>
+          </div>
+          <form id="canva-form" aria-label="Canva" novalidate hidden>
+            <input class="link" type="url" aria-label="Canva link" placeholder="Paste the Canva link" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
+            <input class="name" type="text" aria-label="Name, may be empty" placeholder="Name (may be empty)" maxlength="200" autocomplete="off">
+            <div class="row">
+              <button class="send">Show</button>
+              <button type="button" class="queue">Add to queue</button>
+            </div>
+            <div class="row">
+              <button type="button" id="sign-in">Sign in to Canva</button>
+            </div>
+          </form>
+          <form id="youtube-form" aria-label="YouTube" novalidate hidden>
+            <input class="link" type="url" aria-label="YouTube link" placeholder="Paste the YouTube link" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
+            <input class="name" type="text" aria-label="Name, may be empty" placeholder="Name (may be empty)" maxlength="200" autocomplete="off">
+            <div class="row">
+              <button class="send">Show</button>
+              <button type="button" class="queue">Add to queue</button>
+            </div>
+          </form>
+          <p id="media-added" role="status"></p>
+          <p id="media-error" class="error" role="alert"></p>
+        </section>
       </div>
       <div class="side">
         <section id="onscreen" aria-label="On screen">
@@ -94,6 +107,15 @@
           <p id="live-note"></p>
           <div id="live"></div>
           <p id="media-state" role="status"></p>
+        </section>
+        <section id="queue" aria-labelledby="queue-title">
+          <div class="row">
+            <h2 id="queue-title">Queue</h2>
+            <button type="button" id="queue-top">▲&#xFE0E; Search</button>
+          </div>
+          <p id="queue-empty">Nothing queued yet. Use “Add to queue” beside Show.</p>
+          <div id="queue-items"></div>
+          <button type="button" id="queue-clear" hidden>Clear all</button>
         </section>
         <p id="import-note" role="status"></p>
         <p id="words-note" role="status"></p>
