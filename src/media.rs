@@ -142,19 +142,24 @@ type Position = (Option<(u32, u32)>, String);
 
 const PAUSE: &str = "window.ep && (ep.hold = true); document.querySelectorAll('video').forEach(v => v.pause())";
 
-/// Run in the watch page with the video's id. It alters nothing on the page: it listens to the
-/// video so that nothing starts before Play, the video never reaches its end (YouTube would start
-/// another one) and another video is paused at once. An advertisement is left alone, apart from
-/// the wait for Play. Returns the state, and why when it failed.
+/// Run in the watch page with the video's id. It switches YouTube's Autoplay off with the player's
+/// own switch, and otherwise only listens to the video so that nothing starts before Play, the
+/// video stops short of its end and another video is paused at once. An advertisement is left
+/// alone, apart from the wait for Play. Returns the state, and why when it failed.
 const WATCH: &str = r#"(id => {
     const moved = () => new URL(location.href).searchParams.get('v') !== id;
     const ad = () => !!document.querySelector('.html5-video-player.ad-showing');
     const pause = () => document.querySelectorAll('video').forEach(v => v.pause());
+    // left on, it counts down to another video at the end, even though `ended` is swallowed;
+    // a page without the switch (yet) is fine, this is tried again
+    const autoplayOff = () => document.querySelector('.ytp-autonav-toggle-button[aria-checked="true"]')?.click();
+    autoplayOff();
     if (!window.ep) {
         window.ep = { hold: true, ended: false };
         document.addEventListener('play', e => { if (ep.hold || moved()) e.target.pause(); }, true);
         document.addEventListener('timeupdate', e => {
             const v = e.target;
+            autoplayOff();
             if (moved()) return v.pause();
             if (ad()) return;
             ep.ended = v.duration - v.currentTime < 1;

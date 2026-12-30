@@ -60,6 +60,19 @@ if (id === 'botcheck000') {
   v.play();
   setTimeout(() => v.play(), 1500);
 }
+// YouTube's Autoplay switch, and its countdown to another video, which needs no `ended` event
+const autoplay = document.createElement('button');
+autoplay.innerHTML = `<div class="ytp-autonav-toggle-button" aria-checked="${id !== 'autooff0000'}">`;
+const toggle = autoplay.firstChild, on = () => toggle.getAttribute('aria-checked') === 'true';
+autoplay.onclick = () => { toggle.setAttribute('aria-checked', !on()); say('autoplay-clicked'); };
+if (id === 'lateswitch0') v.addEventListener('playing', () => setTimeout(() => player.append(autoplay), 500), { once: true });
+else if (id !== 'noswitch000') player.append(autoplay);
+let countdown;
+v.addEventListener('pause', () => {
+  if (v.duration - v.currentTime < 1) countdown ??= setTimeout(() => {
+    if (on() && autoplay.isConnected) { history.pushState(null, '', '?v=nextvideo00'); say('moved-on'); }
+  }, 5000);
+});
 v.addEventListener('seeked', () => say('at-second-' + Math.round(v.currentTime)));
 v.addEventListener('playing', () => v.paused || say('playing'));
 v.addEventListener('pause', () => say('paused'));
@@ -280,13 +293,36 @@ async fn every_video_plays_full_screen_on_its_watch_page() {
     wait_for(&log, "at-second-128").await;
     b.play().await.unwrap();
     wait_video(&b, Video::Ended).await;
-    sleep(Duration::from_secs(3)).await;
+    sleep(Duration::from_secs(6)).await; // longer than YouTube's countdown
     assert_eq!(count("moved-on"), 0);
     assert_eq!(b.video().await.unwrap(), Some(Video::Ended));
     b.seek(5.0).await.unwrap();
     wait_video(&b, Video::Paused).await;
     assert_eq!(b.slide().await.unwrap(), None);
     b.next().await.unwrap(); // nothing to do for a video
+}
+
+#[tokio::test]
+#[ignore = "needs Chromium"]
+async fn autoplay_is_switched_off_only_when_it_is_on() {
+    let (local, log) = serve().await;
+    let stand_in = format!("{local}/stand-in");
+    let profile = tempfile::tempdir().unwrap();
+    let _chromium = chromium(profile.path(), &format!("{local}/projector"));
+    let b = connect(profile.path()).await;
+    // the last one's switch appears after Play, and nobody asks for the state meanwhile
+    for (id, clicks) in [("aqz-KE-bpKQ", 1), ("autooff0000", 0), ("noswitch000", 0), ("lateswitch0", 1)] {
+        log.lock().unwrap().clear();
+        b.load(&video(id), &stand_in).await.unwrap();
+        b.show_media().await.unwrap();
+        b.play().await.unwrap();
+        wait_for(&log, "playing").await;
+        sleep(Duration::from_millis(1500)).await;
+        let clicked = log.lock().unwrap().iter().filter(|s| *s == "autoplay-clicked").count();
+        assert_eq!(clicked, clicks, "{id}");
+        assert_eq!(b.video().await.unwrap(), Some(Video::Playing), "{id}");
+        b.show_projector().await.unwrap();
+    }
 }
 
 #[tokio::test]
