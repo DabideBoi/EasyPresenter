@@ -92,13 +92,13 @@ One item is live at a time: blank, hymn (stanza n), passage (page n), Canva or Y
 +--------------------------------------+
 ```
 
-- One search box covers references ("John 3:16-18", "Jn 3 16"), phrases, hymn numbers and hymn titles.
+- One search box covers references ("John 3:16-18", "Jn 3 16"), phrases, dictionary words and hymn titles, one category at a time.
 - Tapping a result previews it. A second tap on **Show** puts it live. Nothing goes live from search alone.
 - A translation picker holds the seven translations. Up to two can be shown together. **(call)**
 - Tapping a verse opens its Greek or Hebrew words with definitions. A definition can also be put on screen.
 - Keyboard: arrows for back/next, B for blank.
 
-**Search filter.** Under the search box: Bible, Dictionary, Hymns. Every search is limited to the one that is chosen; there is no "All". It starts on Bible and remembers the last choice on that device. Dictionary searches the Greek and Hebrew definitions by English word, transliteration, original word or Strong's number.
+**Search filter.** Under the search box: Bible, Dictionary, Hymns. Every search is limited to the one that is chosen; there is no "All". It starts on Bible and remembers the last choice on that device. Hymns are found by title only, and the hymn number is not shown anywhere; it stays stored. Dictionary searches the Greek and Hebrew definitions by English word, transliteration, original word or Strong's number.
 
 **Add media.** Three kinds: local file, Canva, YouTube. A local file is picked on the phone or computer that has the control page open and is copied to the church computer, so it works offline afterwards. Pictures (JPG, PNG) and videos (MP4, WebM) first. **(call)**
 
