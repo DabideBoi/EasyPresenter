@@ -25,13 +25,13 @@ Get these ready first:
 
 ## One phone
 
-- [ ] 7. On phone 1, open the **Control page** address and type the PIN. Press **Sign in**. *You see a search box.*
-- [ ] 8. Set **Bible** to KJV and **Also show** to ADB1905.
+- [ ] 7. On phone 1, open the **Control page** address and type the PIN. Press **Sign in**. *You see the tabs **Library**, **Preview**, **Live** and **Service**.*
+- [ ] 8. In **Library** open **Bibles**. Set **Bible** to KJV and **Also show** to ADB1905.
 - [ ] 9. Type `God loves the world`. Tap **John 3:16**. *The phone shows a preview. The screens have not changed.*
-- [ ] 10. Press **Show on projector**. *All four screens show John 3:16 in English and Tagalog.*
+- [ ] 10. Press **Go Live**. *All four screens show John 3:16 in English and Tagalog.*
 - [ ] 11. Stand at the back of the room. *You can read it.*
-- [ ] 12. Press **✕**, type `John 3:16-21`, tap it, press **Show on projector**, then **NEXT ▶**. *The next verses appear.*
-- [ ] 13. Press **◀ BACK**. *The first verses return.*
+- [ ] 12. In **Library** press **✕**, type `John 3:16-21`, tap it, press **Go Live**, then **NEXT ▶**. *The next verses appear.* Under **Live**, tap the first line. *The first verses return.*
+- [ ] 13. Press **NEXT ▶**, then **◀ BACK**. *The first verses return.*
 - [ ] 14. Press **BLANK**. *All screens are black.* Press **UNBLANK**. *The verses return.*
 
 ## Follow along, and two phones
@@ -59,43 +59,43 @@ Get these ready first:
 
 ## Hymns and music
 
-- [ ] 29. Choose **Hymns**, type a word from a title, tap a hymn and press **Show on projector**. Press **NEXT ▶** and **◀ BACK**. *Stanzas and refrain follow in order. No music yet.*
+- [ ] 29. In **Library** open **Songs**, type a word from a title, tap a hymn and press **Go Live**. Press **NEXT ▶** and **◀ BACK**. *Stanzas and refrain follow in order. No music yet.*
 - [ ] 30. Press **♪ Play**. *The music comes from the church speakers.*
 - [ ] 31. Listen from the back while others sing. Set the computer's volume so it leads without being too loud. Try **Piano** and **Organ**. Write down the volume.
 - [ ] 32. While it plays press **BLANK**, **UNBLANK** and **NEXT ▶**. *The music goes on.* Show a Bible verse. *The music stops.*
 
 ## Canva
 
-- [ ] 33. Open **Add media**, **Canva**, press **Sign in to Canva** and **OK**. *The sign-in page is on the church screens.* Sign in at the church computer. Do this when nobody is watching.
-- [ ] 34. Paste the link of your private design and press **Show**. *Your first slide is on the screens.* Press **NEXT ▶** and **◀ BACK**. *The slides change.*
+- [ ] 33. In **Library** open **Canva**, press **Sign in to Canva** and **OK**. *The sign-in page is on the church screens.* Sign in at the church computer. Do this when nobody is watching.
+- [ ] 34. Paste the link of your private design and press **Go Live**. *Your first slide is on the screens.* Press **NEXT ▶** and **◀ BACK**. *The slides change.*
 - [ ] 35. Show a Bible verse. *The verse returns at once.*
 
 ## YouTube
 
-- [ ] 36. Under **YouTube**, paste a link and press **Show**. *The video is on the screens and does not move yet.* Press **▶ Play**. *Picture and sound.* Write down any advert you saw.
+- [ ] 36. In **Library** open **YouTube**, paste a link and press **Go Live**. *The video is on the screens and does not move yet.* Press **▶ Play**. *Picture and sound.* Write down any advert you saw.
 - [ ] 37. Press **❚❚ Pause**, then **▶ Play**. *It stops and goes on.*
 - [ ] 38. Show the long video and press **▶ Play**. Type `1:00:00` and press **Go to**. *It goes on from there, still filling the screen.* Leave it playing for 10 minutes.
 
 ## Your own picture and video
 
-- [ ] 39. Under **Add media**, **Local file**, choose your photo and press **Add**. Press **Show** beside it. *The photo fills the screen.*
+- [ ] 39. In **Library** open **Pictures & Videos**, choose your photo and press **Add**. Press **Go Live** under it. *The photo fills the screen.*
 - [ ] 40. Do the same with your MP4 video. *It waits.* Press **▶ Play**. *Picture and sound, to the end, then black.*
 
-## The queue, on a real phone
+## The service list, on a real phone
 
-- [ ] 41. Add a verse, a hymn, your photo, your video and a YouTube link with **Add to queue**. Press **Queue** at the top. *All five are listed and you can read them.*
+- [ ] 41. Add a verse, a hymn, your photo, your video and a YouTube link with **Add to Service**. Open the **Service** tab. *All five are listed and you can read them.*
 - [ ] 42. Move one with **▲** and remove one with **✕**, then add it again. *Your finger hits the button you meant.*
 - [ ] 43. Press **Next** at the top, again and again. *Each item appears in order. Nothing plays until you press Play.*
 
 ## Passages without internet
 
-- [ ] 44. At home, or with internet: set **Bible** to ESV, find a passage and press **Add to queue**. Wait until its row says **ready offline**.
+- [ ] 44. At home, or with internet: set **Bible** to ESV, find a passage and press **Add to Service**. Wait until its row says **ready offline**.
 - [ ] 45. Unplug the **internet** cable from the router. Tap that row. *The passage is on the screens.*
-- [ ] 46. Still unplugged, search a passage you have never shown in ESV and press **Show on projector**. *After a few seconds the phone says it isn't saved, and the screens do not change.* Press **Show it in KJV**. *The passage appears.* Plug the cable back in.
+- [ ] 46. Still unplugged, search a passage you have never shown in ESV and press **Go Live**. *After a few seconds the phone says it isn't saved, and the screens do not change.* Press **Show it in KJV**. *The passage appears.* Plug the cable back in.
 
 ## Hebrew
 
-- [ ] 47. Find `Genesis 1:1`, tap it, press **Hebrew words**, tap a word and press **Show on projector**.
+- [ ] 47. Find `Genesis 1:1`, tap it, press **Hebrew words**, tap a word and press **Go Live**.
 - [ ] 48. Stand at the back. *The Hebrew letters and the small vowel points under them are clear, with no empty boxes.*
 
 ## When the screen is covered or stuck
@@ -108,7 +108,7 @@ Get these ready first:
 
 ## A restart
 
-- [ ] 51. Turn the church computer off and on, and start the program. *The queue and your files are still there, nothing plays by itself, and the phone does not ask for the PIN.* Show your Canva design. *It does not ask you to sign in again.*
+- [ ] 51. Turn the church computer off and on, and start the program. *The service list and your files are still there, nothing plays by itself, and the phone does not ask for the PIN.* Show your Canva design. *It does not ask you to sign in again.*
 
 ## Keeping copies
 
