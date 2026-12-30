@@ -44,6 +44,8 @@ fn server_on(pause: Duration, fetch: fn(&str) -> easypresenter::Result<Vec<u8>>)
         data: dir.path().into(),
         fetch: Arc::new(fetch),
         pause,
+        player: None,
+        settle: Duration::ZERO,
     };
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let listener = runtime

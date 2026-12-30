@@ -11,6 +11,7 @@ use crate::music::{self, Instrument};
 use crate::platform::{self, Monitor, ProjectorHandle};
 use crate::reference::{Passage, parse};
 use crate::search::search;
+use crate::stage::{self, Player, Stage};
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, Uri, header, uri::Authority};
@@ -53,6 +54,10 @@ pub struct App {
     pub fetch: Fetch,
     /// Between requests to HymnSite.
     pub pause: Duration,
+    /// The browser that shows Canva and YouTube; none without a projector window.
+    pub player: Option<Arc<dyn Player>>,
+    /// How long a loaded video page is left alone before it is shown.
+    pub settle: Duration,
 }
 
 struct Shared {
@@ -60,6 +65,7 @@ struct Shared {
     auth: Auth,
     import: Mutex<Import>,
     stop_import: AtomicBool,
+    stage: Arc<Stage>,
 }
 
 /// The one hymn import there may be, and how it is going.
@@ -75,7 +81,9 @@ type S = State<Arc<Shared>>;
 
 pub fn router(app: App) -> Router {
     let auth = Auth::new(app.lib.clone());
+    let stage = Stage::new(app.hub.clone(), app.player.clone(), app.settle);
     let shared = Arc::new(Shared {
+        stage,
         app,
         auth,
         import: Mutex::default(),
@@ -85,8 +93,14 @@ pub fn router(app: App) -> Router {
         .route("/api/search", get(find))
         .route("/api/preview", get(preview))
         .route("/api/show", post(show))
-        .route("/api/next", post(|s: S| apply(s, Command::Next)))
-        .route("/api/back", post(|s: S| apply(s, Command::Back)))
+        .route("/api/next", post(|s: S| turn(s, Command::Next)))
+        .route("/api/back", post(|s: S| turn(s, Command::Back)))
+        .route("/api/media", post(media))
+        .route("/api/media/again", post(media_again))
+        .route("/api/media/signin", post(sign_in))
+        .route("/api/media/play", post(media_play))
+        .route("/api/media/pause", post(media_pause))
+        .route("/api/media/seek", post(media_seek))
         .route("/api/blank", post(|s: S| apply(s, Command::Blank)))
         .route("/api/info", get(info))
         .route("/api/projector", post(projector))
@@ -112,6 +126,7 @@ pub fn router(app: App) -> Router {
         .route("/api/setup", post(setup))
         .route("/api/login", post(login))
         .route("/api/report", post(report))
+        .route("/slide.jpg", get(slide))
         .route("/music/{file}", get(wav))
         .route("/score/{file}", get(score))
         .merge(signed_in)
@@ -523,19 +538,121 @@ async fn show(State(shared): S, body: Body<Show>) -> Answer<Json<Screen>> {
         passage,
         translations,
     }) = body?;
-    blocking(shared, move |s| {
+    let shared_after = shared.clone();
+    let item = blocking(shared, move |s| {
         let item = match (hymn, passage) {
             (Some(id), None) => Item::Hymn { id },
             (None, Some(passage)) => item(&s.app.lib, passage, translations)?,
             _ => return Err(bad("The request could not be read.")),
         };
-        Ok(Json(s.app.hub.apply(Command::Show(item))?))
+        Ok(item)
     })
-    .await
+    .await?;
+    changed(shared_after, Command::Show(item)).await
 }
 
 async fn apply(State(shared): S, command: Command) -> Answer<Json<Screen>> {
-    blocking(shared, move |s| Ok(Json(s.app.hub.apply(command)?))).await
+    changed(shared, command).await
+}
+
+/// Applies a command, then brings the browser's tabs in line with it.
+async fn changed(shared: Arc<Shared>, command: Command) -> Answer<Json<Screen>> {
+    let stage = shared.stage.clone();
+    let screen = blocking(shared, move |s| Ok(s.app.hub.apply(command)?)).await?;
+    // spawned: a phone that goes away must not leave the video in front
+    tokio::spawn(async move { stage.follow().await })
+        .await
+        .map_err(broken)?;
+    Ok(Json(screen))
+}
+
+/// NEXT and BACK: the slides' when Canva or YouTube is the live item.
+async fn turn(State(shared): S, command: Command) -> Answer<Response> {
+    let media = shared.app.hub.peek(|live, _| matches!(live.item, Item::Media { .. }));
+    if !media {
+        return Ok(changed(shared, command).await?.into_response());
+    }
+    let forward = matches!(command, Command::Next);
+    shared.stage.turn(forward).await?;
+    Ok(Json(shared.app.hub.current()).into_response())
+}
+
+// ── Canva and YouTube ────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+struct Link {
+    link: String,
+    #[serde(default)]
+    name: String,
+}
+
+async fn media(State(shared): S, body: Body<Link>) -> Answer<Json<Screen>> {
+    let Json(Link { link, name }) = body?;
+    let Some(media) = crate::media::parse_link(&link) else {
+        return Err(bad("Paste a link to a Canva design or a YouTube video. It starts with https://"));
+    };
+    let mut name = name.trim().to_string();
+    if name.chars().count() > NAME_CHARS {
+        return Err(bad("That name is too long."));
+    }
+    if name.is_empty() {
+        name = stage::usual_name(&media).into();
+    }
+    shared.stage.show(media, name)?;
+    Ok(Json(shared.app.hub.current()))
+}
+
+async fn media_again(State(shared): S) -> Answer<Json<Screen>> {
+    let item = shared.app.hub.peek(|live, _| live.item.clone());
+    let Item::Media { media, name } = item else {
+        return Err(bad("There is no Canva or YouTube item to show."));
+    };
+    shared.stage.show(media, name)?;
+    Ok(Json(shared.app.hub.current()))
+}
+
+async fn sign_in(State(shared): S) -> Answer<Json<Screen>> {
+    shared.stage.sign_in()?;
+    Ok(Json(shared.app.hub.current()))
+}
+
+/// Which item the button was drawn for, so it cannot act on another phone's newer one.
+#[derive(Deserialize)]
+struct Press {
+    serial: u64,
+    #[serde(default)]
+    seconds: f64,
+}
+
+async fn media_play(State(shared): S, body: Body<Press>) -> Answer<Json<Screen>> {
+    press(shared, body, stage::Press::Play).await
+}
+
+async fn media_pause(State(shared): S, body: Body<Press>) -> Answer<Json<Screen>> {
+    press(shared, body, stage::Press::Pause).await
+}
+
+async fn media_seek(State(shared): S, body: Body<Press>) -> Answer<Json<Screen>> {
+    let seconds = body.as_ref().map_or(0.0, |Json(press)| press.seconds);
+    press(shared, body, stage::Press::Seek(seconds)).await
+}
+
+async fn press(shared: Arc<Shared>, body: Body<Press>, what: stage::Press) -> Answer<Json<Screen>> {
+    let Json(Press { serial, .. }) = body?;
+    shared.stage.press(serial, what).await?;
+    Ok(Json(shared.app.hub.current()))
+}
+
+/// The Canva slide on screen and nothing else, for the follow-along page. No PIN, from memory.
+async fn slide(State(shared): S) -> Response {
+    match stage::slide_on_screen(&shared.app.hub) {
+        Some(jpeg) => (
+            [(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "no-store")],
+            jpeg.to_vec(),
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 // ── Projector ────────────────────────────────────────────────────────────────
@@ -976,8 +1093,11 @@ mod tests {
             data: dir.into(),
             fetch: Arc::new(|_| Err("no network".into())),
             pause: Duration::ZERO,
+            player: None,
+            settle: Duration::ZERO,
         };
         Arc::new(Shared {
+            stage: Stage::new(app.hub.clone(), None, Duration::ZERO),
             auth: Auth::new(lib),
             app,
             import: Mutex::default(),

@@ -305,7 +305,7 @@ function showEditor(song) {
   editing = song;
   const open = Boolean(song);
   $('editor').hidden = !open;
-  for (const id of ['search', 'new', 'search-note', 'results']) $(id).hidden = open;
+  for (const id of ['search', 'new', 'add-media', 'search-note', 'results']) $(id).hidden = open;
   if (!open) return;
   closePreview();
   $('editor-title').textContent = song.id ? 'Edit song' : 'New song';
@@ -437,6 +437,90 @@ $('play').onclick = () => command($('play'), '/api/music', {
 });
 $('stop').onclick = () => command($('stop'), '/api/music/stop');
 
+// ── Canva and YouTube ──
+
+async function sendMedia(button, path, body) {
+  $('media-error').textContent = '';
+  const sent = await command(button, path, body);
+  // the reason belongs beside the box it is about, not only in the bottom bar
+  if (!sent) $('media-error').textContent = $('error').textContent;
+  return sent;
+}
+
+// what a form describes, apart from what is done with it
+function mediaItem(form) {
+  return { link: form.querySelector('.link').value, name: form.querySelector('.name').value };
+}
+function showItem(button, item) {
+  return sendMedia(button, '/api/media', item);
+}
+
+const KINDS = ['canva', 'youtube'];
+for (const kind of KINDS) {
+  const form = $(`${kind}-form`);
+  $(`add-${kind}`).onclick = () => {
+    const open = form.hidden;
+    $('media-error').textContent = '';
+    for (const other of KINDS) {
+      $(`${other}-form`).hidden = !(open && other === kind);
+      $(`add-${other}`).setAttribute('aria-expanded', String(open && other === kind));
+    }
+    if (open) form.querySelector('.link').focus();
+  };
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    document.activeElement.blur();
+    if (await showItem(form.querySelector('.send'), mediaItem(form))) form.reset();
+  };
+}
+$('sign-in').onclick = () => {
+  if (confirm('The Canva sign-in page will appear on the church screens. Continue?')) {
+    sendMedia($('sign-in'), '/api/media/signin');
+  }
+};
+$('again').onclick = () => command($('again'), '/api/media/again');
+
+// command() enables its button when done, so the state is drawn again after it
+async function pressVideo(button, path, extra) {
+  await command(button, path, Object.assign({ serial: onNow.media.serial }, extra));
+  drawMedia();
+}
+$('video-play').onclick = () => pressVideo($('video-play'), '/api/media/play');
+$('video-pause').onclick = () => pressVideo($('video-pause'), '/api/media/pause');
+$('video').onsubmit = (event) => {
+  event.preventDefault();
+  const typed = $('video-time').value.trim();
+  if (!/^(\d+:){0,2}\d+$/.test(typed)) {
+    $('error').textContent = 'Type the time as minutes:seconds, for example 1:30.';
+    return;
+  }
+  $('video-time').blur();
+  const seconds = typed.split(':').reduce((total, part) => total * 60 + Number(part), 0);
+  pressVideo($('video-go'), '/api/media/seek', { seconds });
+};
+
+function drawMedia() {
+  const shown = onNow;
+  if (!shown) return;
+  const media = shown.media || {};
+  const item = shown.kind === 'media';
+  const video = item && media.youtube;
+  let text = '';
+  if (media.loading) text = `Getting ready: ${media.loading}…`;
+  else if (media.note) text = media.note;
+  else if (media.up && video) {
+    text = { Playing: 'The video is playing.', Paused: 'The video is ready. Press Play.' }[media.video] || 'The video is loading…';
+  } else if (media.up && media.slide) text = `Slide ${media.slide.current} of ${media.slide.total}`;
+  else if (item && !shown.blank) text = 'This is not on the projector.';
+  $('media-state').textContent = text;
+  $('media-state').className = media.note && !media.loading ? 'error' : '';
+  $('video').hidden = !video || Boolean(!media.up && !media.loading);
+  for (const id of ['video-play', 'video-pause', 'video-go']) $(id).disabled = !media.up;
+  $('again').hidden = !item || Boolean(media.up || media.loading || (shown.blank && !media.note));
+  // Back and Next move the slides, so they wait until the slides are in front
+  for (const id of ['back', 'next']) $(id).disabled = item && (video || !media.up);
+}
+
 // ── Back, blank, next ──
 
 for (const id of ['back', 'blank', 'next']) {
@@ -458,6 +542,7 @@ document.addEventListener('keydown', (event) => {
 onScreen((shown) => {
   onNow = shown;
   drawMusic();
+  drawMedia();
   const where = shown.pages > 1 ? ` (${shown.page + 1} of ${shown.pages})` : '';
   const title = shown.title ? shown.title + where : '';
   document.body.classList.toggle('blanked', shown.blank);
@@ -465,12 +550,15 @@ onScreen((shown) => {
   $('blank').classList.toggle('on', shown.blank);
   if (shown.blank) {
     $('now').textContent = title ? `PROJECTOR IS BLANK. Hidden: ${title}` : 'PROJECTOR IS BLANK';
-    $('live-note').textContent = title ? `The projector is blank. These ${shown.kind === 'hymn' ? 'words' : 'verses'} are hidden.` : 'The projector is blank.';
+    const hidden = { hymn: 'These words are', media: 'This item is' }[shown.kind] || 'These verses are';
+    $('live-note').textContent = title ? `The projector is blank. ${hidden} hidden.` : 'The projector is blank.';
   } else {
-    $('now').textContent = title ? `On screen: ${title}` : 'Nothing on the projector';
+    const off = shown.kind === 'media' && !shown.media.up;
+    $('now').textContent = title ? `${off ? 'Not on screen' : 'On screen'}: ${title}` : 'Nothing on the projector';
     const screens = shown.pages > 1 ? `Screen ${shown.page + 1} of ${shown.pages}` : '';
     const words = [shown.note, screens].filter(Boolean).join(' · ');
-    $('live-note').textContent = title ? words : 'Nothing on the projector yet.';
+    // Canva and YouTube have no words to draw here, only their name
+    $('live-note').textContent = shown.kind === 'media' ? title : title ? words : 'Nothing on the projector yet.';
   }
   drawScreen($('live'), shown);
 }, (connected) => {

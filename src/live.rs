@@ -3,6 +3,7 @@
 use crate::Result;
 use crate::hymns::{self, Hymn, Section};
 use crate::library::{Library, Verse};
+use crate::media::{Media, Slide, Video};
 use crate::music::Instrument;
 use crate::reference::Passage;
 use serde::{Deserialize, Serialize};
@@ -28,6 +29,11 @@ pub enum Item {
     },
     Hymn {
         id: i64,
+    },
+    /// A Canva design or a YouTube video, in its own browser tab.
+    Media {
+        media: Media,
+        name: String,
     },
 }
 
@@ -62,6 +68,8 @@ pub struct Screen {
     pub song: Option<Song>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub music: Option<Music>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media: Option<OnMedia>,
 }
 
 /// The whole of the hymn on screen, for the musicians.
@@ -132,6 +140,20 @@ pub fn render(lib: &Library, live: &Live) -> Result<Screen> {
             note: String::new(),
             song: None,
             music: None,
+            media: None,
+        }),
+        Item::Media { name, .. } => Ok(Screen {
+            kind: "media".into(),
+            title: name.clone(),
+            blank: live.blank,
+            page: 0,
+            pages: 1,
+            columns: Vec::new(),
+            lines: Vec::new(),
+            note: String::new(),
+            song: None,
+            music: None,
+            media: None,
         }),
         Item::Hymn { id } => {
             let hymn = lib.with(|db| hymns::get(db, *id))?;
@@ -207,6 +229,7 @@ fn render_passage(
         note: String::new(),
         song: None,
         music: None,
+        media: None,
     })
 }
 
@@ -281,7 +304,93 @@ fn render_hymn(hymn: &Hymn, page: usize, blank: bool) -> Result<Screen> {
             section,
         }),
         music: None,
+        media: None,
     })
+}
+
+// ── Canva and YouTube ──
+
+/// How the browser stands to the live item. Never saved: after a restart nothing is in front.
+#[derive(Default)]
+pub struct Staged {
+    /// New for every Show, Blank and request for media; work holding an older number is dropped.
+    pub serial: u64,
+    /// The name of the item being loaded.
+    pub loading: Option<String>,
+    /// The live item's tab is the one in front.
+    pub up: bool,
+    /// The browser's media tab still holds the live item.
+    pub tab: bool,
+    /// The projector page may not be in front.
+    pub away: bool,
+    /// Why something is not on screen.
+    pub note: String,
+    /// The last switch to the projector page failed. Kept until a switch works.
+    pub stuck: String,
+    /// The Canva item on screen has no internet.
+    pub offline: bool,
+    pub video: Option<Video>,
+    pub slide: Option<Slide>,
+    /// The slide on screen as a JPEG, and the number that changes with it.
+    pub picture: Option<(u64, Arc<Vec<u8>>)>,
+}
+
+/// What the pages are told about Canva and YouTube.
+#[derive(Serialize, Clone, Debug)]
+pub struct OnMedia {
+    pub serial: u64,
+    pub up: bool,
+    pub youtube: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loading: Option<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video: Option<Video>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slide: Option<Slide>,
+    /// 0 while there is none.
+    pub picture: u64,
+}
+
+impl Staged {
+    fn told(&self, live: &Live) -> Option<OnMedia> {
+        let offline = match self.offline && self.up && !live.blank {
+            true => "There is no internet connection.",
+            false => "",
+        };
+        let note = [self.note.as_str(), offline, self.stuck.as_str()];
+        let note = note.into_iter().filter(|n| !n.is_empty()).collect::<Vec<_>>().join(" ");
+        let youtube = match &live.item {
+            Item::Media { media, .. } => matches!(media, Media::YouTube { .. }),
+            _ if self.loading.is_none() && note.is_empty() => return None,
+            _ => false,
+        };
+        Some(OnMedia {
+            serial: self.serial,
+            up: self.up && !live.blank,
+            youtube,
+            loading: self.loading.clone(),
+            note,
+            video: self.video.clone(),
+            slide: self.slide,
+            picture: self.picture.as_ref().map_or(0, |p| p.0),
+        })
+    }
+
+    /// Something else was shown, or Blank pressed: whatever was on its way is not wanted.
+    fn interrupt(&mut self, other_item: bool) {
+        self.serial += 1;
+        self.up = false;
+        let stopped = self.loading.take();
+        if other_item {
+            self.tab = false;
+            self.note.clear();
+            (self.video, self.slide, self.picture) = (None, None, None);
+        } else if let Some(name) = stopped {
+            self.note = format!("Getting {name} ready was stopped.");
+        }
+    }
 }
 
 pub enum Command {
@@ -296,6 +405,7 @@ struct Inner {
     live: Live,
     music: Option<Music>,
     serial: u64,
+    staged: Staged,
 }
 
 pub struct Hub {
@@ -321,12 +431,19 @@ impl Hub {
         let serial = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
+        let mut staged = Staged { serial, ..Staged::default() };
+        if matches!(live.item, Item::Media { .. }) {
+            staged.note = "The program was restarted, so this is not on the projector.".into();
+        }
+        let mut screen = screen;
+        screen.media = staged.told(&live);
         Ok(Hub {
             lib,
             live: Mutex::new(Inner {
                 live,
                 music: None,
                 serial,
+                staged,
             }),
             screen: watch::Sender::new(screen),
         })
@@ -341,6 +458,7 @@ impl Hub {
         // held until the screen is sent, so two phones cannot interleave
         let mut inner = self.lock();
         let mut next = inner.live.clone();
+        let interrupts = matches!(command, Command::Show(_) | Command::Blank);
         match command {
             Command::Show(item) => {
                 next = Live {
@@ -354,11 +472,16 @@ impl Hub {
         }
         let mut screen = render(&self.lib, &next)?;
         next.page = screen.page;
-        if next.item != inner.live.item {
+        let other_item = next.item != inner.live.item;
+        if other_item {
             inner.music = None;
+        }
+        if interrupts {
+            inner.staged.interrupt(other_item);
         }
         inner.live = next;
         screen.music = inner.music.clone();
+        screen.media = inner.staged.told(&inner.live);
         // never waits for listeners: each one reads only the latest screen
         self.screen.send_replace(screen.clone());
         // after the send, so a locked database does not hold up this change
@@ -390,7 +513,41 @@ impl Hub {
         };
         inner.live.page = screen.page;
         screen.music = inner.music.clone();
+        screen.media = inner.staged.told(&inner.live);
         self.screen.send_replace(screen);
+    }
+
+    /// Reads how Canva and YouTube stand.
+    pub fn peek<T>(&self, read: impl FnOnce(&Live, &Staged) -> T) -> T {
+        let inner = self.lock();
+        read(&inner.live, &inner.staged)
+    }
+
+    /// Changes how Canva and YouTube stand, and with a new media item what is live.
+    pub fn stage<T>(&self, change: impl FnOnce(&mut Live, &mut Staged) -> T) -> T {
+        let mut inner = self.lock();
+        let inner = &mut *inner;
+        let before = inner.live.clone();
+        let result = change(&mut inner.live, &mut inner.staged);
+        let mut screen = self.current();
+        if inner.live != before {
+            if inner.live.item != before.item {
+                inner.music = None;
+            }
+            match render(&self.lib, &inner.live) {
+                Ok(drawn) => screen = drawn,
+                Err(e) => eprintln!("could not draw the screen: {e}"),
+            }
+        }
+        screen.music = inner.music.clone();
+        screen.media = inner.staged.told(&inner.live);
+        self.screen.send_replace(screen);
+        if inner.live != before
+            && let Err(e) = self.save(&inner.live)
+        {
+            eprintln!("could not save the screen: {e}");
+        }
+        result
     }
 
     fn send_music(&self, inner: &Inner) {

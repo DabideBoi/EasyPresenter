@@ -12,5 +12,6 @@ pub mod platform;
 pub mod reference;
 pub mod search;
 pub mod server;
+pub mod stage;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;

@@ -34,6 +34,29 @@
           </div>
         </form>
         <button type="button" id="new">+ New song</button>
+        <section id="add-media" aria-labelledby="add-media-title">
+          <h2 id="add-media-title">Add media</h2>
+          <div class="row">
+            <button type="button" id="add-canva" aria-expanded="false">Canva</button>
+            <button type="button" id="add-youtube" aria-expanded="false">YouTube</button>
+          </div>
+          <form id="canva-form" aria-label="Canva" novalidate hidden>
+            <input class="link" type="url" aria-label="Canva link" placeholder="Paste the Canva link" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
+            <input class="name" type="text" aria-label="Name, may be empty" placeholder="Name (may be empty)" maxlength="200" autocomplete="off">
+            <div class="row">
+              <button class="send">Show</button>
+              <button type="button" id="sign-in">Sign in to Canva</button>
+            </div>
+          </form>
+          <form id="youtube-form" aria-label="YouTube" novalidate hidden>
+            <input class="link" type="url" aria-label="YouTube link" placeholder="Paste the YouTube link" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
+            <input class="name" type="text" aria-label="Name, may be empty" placeholder="Name (may be empty)" maxlength="200" autocomplete="off">
+            <div class="row">
+              <button class="send">Show</button>
+            </div>
+          </form>
+          <p id="media-error" class="error" role="alert"></p>
+        </section>
         <form id="editor" aria-label="Song editor" novalidate hidden>
           <h2 id="editor-title"></h2>
           <label>Hymn number (may be empty) <input id="song-number" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="5" autocomplete="off"></label>
@@ -63,6 +86,7 @@
           <h2>On screen</h2>
           <p id="live-note"></p>
           <div id="live"></div>
+          <p id="media-state" role="status"></p>
         </section>
         <p id="import-note" role="status"></p>
         <details id="settings">
@@ -97,6 +121,15 @@
         <button type="button" id="blank">BLANK</button>
         <button type="button" id="next">NEXT ▶&#xFE0E;</button>
       </div>
+      <button type="button" id="again" hidden>Show again</button>
+      <form id="video" novalidate hidden>
+        <div class="row">
+          <button type="button" id="video-play">▶&#xFE0E; Play</button>
+          <button type="button" id="video-pause">❚❚ Pause</button>
+          <input id="video-time" type="text" aria-label="Go to time, minutes:seconds" placeholder="1:30" autocomplete="off">
+          <button id="video-go">Go to</button>
+        </div>
+      </form>
       <div id="music" hidden>
         <p id="music-state" role="status"></p>
         <div class="row">
