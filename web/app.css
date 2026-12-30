@@ -1,0 +1,36 @@
+*, *::before, *::after { box-sizing: border-box; }
+body { margin: 0; font-family: system-ui, sans-serif; }
+p { margin: 0; }
+
+/* verses, as drawn by drawScreen */
+.columns { display: flex; flex-direction: column; gap: 1em; }
+.column { overflow-wrap: break-word; }
+.verse + .verse { margin-top: 0.4em; }
+.n { font-size: 0.6em; font-weight: 700; margin-right: 0.15em; }
+.initials { font-size: 0.7em; font-weight: 700; opacity: 0.75; }
+.reference { font-weight: 700; }
+
+/* projector: everything stays 5% inside the edges, which some screens crop */
+.projector { background: #000; color: #fff; overflow: hidden; cursor: none; height: 100vh; }
+.projector #screen { position: fixed; inset: 5vh 5vw; display: flex; flex-direction: column; line-height: 1.25; }
+.projector .area { flex: 1; min-height: 0; display: flex; flex-direction: column; justify-content: center; }
+.projector .columns { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 4vw; }
+/* measured as overflow, so fit() shrinks the text instead of breaking a word */
+.projector .column { overflow-wrap: normal; }
+.projector .initials { display: none; }
+.projector .n { color: #ffd54a; }
+.projector .reference { flex: none; padding-top: 2vh; font-size: max(24px, 4.5vmin); text-align: center; color: #ffd54a; }
+
+/* follow-along */
+:root { color-scheme: dark; --back: #000; --text: #fff; --button: #262626; --edge: #999; }
+:root[data-theme="light"] { color-scheme: light; --back: #fff; --text: #000; --button: #eee; --edge: #555; }
+.follow { background: var(--back); color: var(--text); }
+.follow header { position: sticky; top: 0; background: var(--back); border-bottom: 1px solid var(--edge); padding: 8px; }
+.follow .buttons { display: flex; gap: 8px; }
+.follow button { flex: 1; min-height: 56px; font: 700 22px system-ui, sans-serif; color: var(--text); background: var(--button); border: 2px solid var(--edge); border-radius: 10px; touch-action: manipulation; }
+.follow button:disabled { opacity: 0.4; }
+.follow #status { text-align: center; font-size: 22px; font-weight: 700; }
+.follow #status:not(:empty) { padding-top: 8px; }
+.follow #screen { padding: 16px; line-height: 1.4; }
+.follow .reference { margin-top: 1em; font-size: 0.7em; }
+.follow .wait { text-align: center; padding-top: 2em; }
