@@ -1,146 +1,155 @@
 # EasyPresenter
 
-Shows Bible verses and hymns on the church projector. You control it from a phone, and people can follow along on their own phones.
+EasyPresenter shows Bible verses and hymns on a church projector. You control it from a phone, and people can follow along on their own phones.
 
 It can:
 
 - find a verse by its reference (John 3:16) or by words from it
-- show it on the projector, in English (KJV) and Tagalog (Ang Biblia 1905)
-- be controlled from a phone
-- let others follow along on their phones
-- show hymns, and play their accompaniment on the church computer
-- show Canva designs and YouTube videos (these two need internet)
-- show your own pictures and videos
-- show musicians the whole song with its chords
+- show it in English (KJV) and Tagalog (Ang Biblia 1905), and in AMP, ESV, NASB, LSB or MBBTAG
 - show the Greek or Hebrew words behind a verse, and their meanings
+- show hymns, play their accompaniment, and give musicians the whole song with its chords
+- show your own pictures and videos, Canva designs and YouTube videos
+- line up a whole service in a queue
 
-## Before you start
+It runs on one computer connected to the projector (the "church computer"). The first start needs internet, once, to download the Bible. After that verses work without internet. Phones only need to be on the same Wi-Fi as the computer.
 
-**You need Chromium.** It draws the projector screen.
+## Install on Ubuntu
 
-- **Ubuntu:** the program uses Ubuntu's snap Chromium. If it is missing, open a terminal and type `sudo snap install chromium`.
-- **Windows:** the program uses Chromium if it is installed, otherwise Microsoft Edge, which Windows already has.
+1. **Chromium** draws the projector screen. Use Ubuntu's snap Chromium: if it is missing, open a terminal and type `sudo snap install chromium`.
+2. Put the `easypresenter` file in a folder of its own.
+3. Open a terminal in that folder and type `./easypresenter`. If it says "Permission denied", type `chmod +x easypresenter` once.
 
-**The first start needs internet**, once, to download the Bible. After that it works without internet. Phones still need to be on the same Wi-Fi as this computer.
+For Windows, see [Windows](#windows).
 
-## Start it
+## The first start
 
-1. Start the program.
-   - **Ubuntu:** open a terminal in the program's folder and type `./easypresenter`.
-   - **Windows:** double-click `easypresenter.exe`.
-2. **Windows only:** if the firewall asks, tick **Private networks** and choose **Allow access**. Without this, phones cannot connect.
-3. Wait until the window shows the addresses. Keep this window open.
+The program downloads the Bible, then its window shows two addresses: **Control page** and **Follow along**. Keep this window open.
 
-## The first time
+If the computer sees only one screen (also when several screens are fed by one splitter), the projector covers the program's window a few seconds after every start. You then work from your phone.
 
-This computer has one screen as far as it knows, so a few seconds after every start the projector covers the program's window. You therefore work from your phone.
-
-1. A browser opens on this computer. If it does not, type the address after "First choose the PIN" into a browser on this computer.
-2. The browser may cover the program's window. Press **Alt+Tab** until you see it, copy down the **Control page** and **Follow along** addresses, then press **Alt+Tab** back to the browser before you choose the PIN.
-3. Choose a PIN of 4 to 8 digits. This works only on the church computer itself, not from a phone.
+1. A browser opens on the church computer. If it does not, type the address after "First choose the PIN" into a browser there.
+2. The browser may cover the program's window. Press **Alt+Tab** until you see it, copy down the two addresses, then press **Alt+Tab** back to the browser.
+3. Choose a PIN of 6 to 8 digits (a shorter PIN chosen earlier keeps working). This works only on the church computer, not from a phone. After many wrong tries from any phones, new sign-ins have to wait up to 10 minutes, except on the church computer.
 4. The projector window opens. On your phone, open the Control page address and type the PIN.
 5. Save that page to the phone's home screen or bookmarks.
-6. If the projector is on the wrong screen, pick the right one on the control page. The program remembers it.
+6. If the projector is on the wrong screen, pick the right one under **Settings** on the control page. The program remembers it.
 
 The address can change if the router gives the computer a new one. Reserving the computer's address in the router prevents this.
 
-## Every week
+Meanwhile the program downloads the Greek and Hebrew words (about 110 MB) by itself. The control page shows how far it is. If it does not finish, it tries again at the next start. Then import the hymns, if you want them (see [Hymns](#hymns)).
+
+## A normal service
 
 1. Start the program. The projector window opens by itself.
-2. On your phone, open the saved page. If it does not open, press **Alt+Tab** on the computer before the service to see the program's window and the address.
-3. Give others the **Follow along** address, also shown in that window. They can read but cannot change anything.
+2. On your phone, open the saved page. If it does not open, press **Alt+Tab** on the computer until you see the program's window and the address.
+3. Give others the **Follow along** address, also shown under **Settings** with a QR code.
+4. Find a verse or hymn, tap it, and press **Show on projector**. A tap alone only shows a preview on your phone.
+5. **NEXT** and **BACK** move on and back. **BLANK** makes the screen black; **UNBLANK** brings it back.
+6. To stop, press **Ctrl+C** in the program's window. The projector closes with it. Do not just close the program's window: on Windows the projector can then stay open (click it and press **Alt+F4**).
+
+If the projector window is covered or stuck, press **Close projector**, then **Open projector**, under **Settings**. Closing it shows the desktop on every screen.
+
+## Finding verses
+
+The search box looks in one place at a time: the buttons under it choose **Bible**, **Dictionary** or **Hymns**. In **Bible**, type a reference (John 3:16-21) or words. Choose the translation under **Bible**, and a second one under **Also show**. A long passage is split into several screens.
+
+## Following along, and musicians
+
+Anyone on the church Wi-Fi can open the **Follow along** address. No PIN is needed, and they cannot change anything. They can make the text larger or smaller and switch between light and dark. For a video they are told to watch the main screen.
+
+Musicians open the same address with `musicians` added at the end, and see the whole hymn with its chords.
 
 ## Hymns
 
-**Import them once.** On the control page open **Settings**, then **Import hymns**. It brings in the Baptist Hymnal hymns from HymnSite, and the sounds for the music (32 MB). This needs internet, this once, and takes an hour or more, because HymnSite is asked for one file at a time. You may close the page meanwhile. You can stop it and continue later.
+**Import them once.** Under **Settings** press **Import hymns**. It brings in the Baptist Hymnal hymns from HymnSite, and the sounds for the music (32 MB). This needs internet and takes an hour or more, because HymnSite is asked for one file at a time. You may close the page meanwhile. You can stop it and continue later. Do not start it during a service: **BLANK** may answer late while the library is being copied.
 
-- **Find a hymn:** choose **Hymns**, then type words from its title. To search the words of the hymns as well, press **Lyrics** beside the search box. Hymns are marked **HYMN**.
+- **Find a hymn:** choose **Hymns** and type words from its title. To search the words of the hymns too, press **Lyrics**. Two hymns with the same title are told apart by the name of their tune.
 - **Show it:** tap it, then **Show on projector**. **NEXT** and **BACK** move through the stanzas and the refrain. You move the words yourself; they do not follow the music.
-- **Music:** buttons appear below BACK and NEXT for hymns that have music. Choose the number of verses and piano or organ, then **Play**. The sound comes from the church computer. The line above the buttons says whether it is really playing. **BLANK**, **NEXT** and **BACK** leave it running; showing something else stops it.
+- **Music:** hymns that have music get buttons below BACK and NEXT. Choose the number of verses and piano or organ, then **Play**. Nothing plays before that. The sound comes from the church computer, and the line above the buttons says whether it is really playing. **BLANK**, **NEXT** and **BACK** leave it running; showing something else stops it. Try how loud it is before a service.
 - **Your own songs:** **+ New song** (with **Hymns** chosen), or **Edit song** under a preview. Leave a blank line between stanzas, start each with `1.` `2.` `3.`, and start the refrain with `Refrain:`. Chords go in square brackets: `[G]Amazing [C]grace`.
+- **Changed on two phones:** if the song was changed on another phone meanwhile, saving is refused and your words stay in the editor.
 - **Deleting:** an imported hymn that you delete comes back at the next import.
-- **Musicians:** they open the Follow along address with `musicians` added at the end.
-
-Nobody has yet judged how loud the music sounds on church speakers. Try it before a service.
 
 ## Other translations
 
-The **Bible** and **Also show** lists also have AMP, ESV, NASB, LSB and MBBTAG. A passage in one of these is fetched from Bible Gateway the first time you preview or show it, which needs internet, and is then saved on the church computer. The program asks for at most one page every 15 seconds, and says how long you are waiting. Without internet, an unsaved passage is not shown: you are asked whether to use KJV or ADB1905 instead. Searching by words still looks in KJV and ADB1905.
+AMP, ESV, NASB, LSB and MBBTAG are copyrighted and **are not included**. A passage is fetched by you, from Bible Gateway, the first time you preview or show it; this needs internet. It is then saved on the church computer. The program asks for at most one page every 15 seconds, and says how long you are waiting. Without internet, a passage that was not saved is not shown: the screen keeps what it had, and you are asked whether to use KJV or ADB1905 instead. Searching by words looks in KJV and ADB1905.
 
-**At most 250 verses of each are saved, and never a whole book.** These translations are copyrighted, and their publishers allow only limited quotation without written permission. When the 250 are full, the verses used longest ago make room for new ones. A few verses, such as John 5:4, are left out by some modern editions: the rest of the passage is shown, and the control page says which verse the translation leaves out. If a publisher permits your church to keep a full copy, import it under **Settings**, **Saved translations**, and write down who gave the permission. The file is a JSON list like `[{"book": 43, "chapter": 3, "verse": 16, "text": "..."}]`, with books numbered 1 to 66.
+**At most 250 verses of each translation are saved, and never a whole book**, because the publishers allow only limited quotation without written permission. When the 250 are full, the verses used longest ago make room. Some modern editions leave out a few verses, such as John 5:4: the rest of the passage is shown, and the control page says which verse is left out.
+
+If a publisher permits your church to keep a full copy, import it under **Settings**, **Saved translations**, and write down who gave the permission. The file is a JSON list like `[{"book": 43, "chapter": 3, "verse": 16, "text": "..."}]`, with books numbered 1 to 66. Do not import a copy during a service: **BLANK** may answer late while the library is being copied.
 
 ## Greek and Hebrew
 
-After the first start the program downloads the Greek and Hebrew words (about 110 MB) by itself, while you use it. The control page shows how far it is. If it does not finish, it tries again at the next start.
+Tap a verse, then **Greek words** or **Hebrew words**. Tap a word to read its meaning, and **Show on projector** to put it on screen. **NEXT** and **BACK** move through a long meaning. To look a word up, choose **Dictionary** and type an English word (love), the Greek or Hebrew word in English letters (agape) or a Strong's number (G26).
 
-The search box looks in one place at a time. The buttons under it choose which: **Bible**, **Dictionary** or **Hymns**. It starts on **Bible** and remembers your last choice. In **Dictionary** type an English word (love), the Greek or Hebrew word in English letters (agape) or a Strong's number (G26).
+## The queue
 
-Tap a verse, then **Greek words** or **Hebrew words**. Tap a word to read its meaning, and **Show on projector** to put it on screen. **NEXT** and **BACK** move through a long meaning. Who made the words and dictionaries is listed under **Settings**, **About and credits**.
+Press **Add to queue** beside **Show**, under a verse, hymn or definition, a Canva or YouTube link, or a file. The queue can be prepared before the service and is still there after a restart. It holds 200 items.
 
-## Canva and YouTube
-
-These two need internet. Under **Add media** on the control page, press **Canva** or **YouTube**, paste the link, give it a name if you like, and press **Show**. The projector changes only when the page is ready, which takes a few seconds; if it cannot be loaded, the projector keeps what it was showing and the page says why.
-
-- **Canva:** **NEXT** and **BACK** move the slides. For a private design press **Sign in to Canva** first, before the service, because the sign-in page appears on the church screens. Then type your login on the church computer. Phones following along see the slide.
-- **YouTube:** nothing plays until you press **Play**. **Pause** and **Go to** (for example `1:30`) work too. Adverts may appear. When the video ends, the projector turns black. Phones following along are told to watch the main screen.
-- **Show again:** if the projector window was closed, or the program was restarted, press it to put the item back.
-
-## Lining up a service
-
-Press **Add to queue** beside **Show**, under a verse preview, a hymn preview, a definition, a Canva or YouTube link, or a file. The queue can be prepared before the service and is still there after a restart. It holds 200 items.
-
-- **See it:** press **Queue** at the top of the control page. Use **▲** and **▼** to change the order, **✕** to remove one item, and **Clear all** to empty it. **▲ Search** takes you back.
-- **During the service:** press **Next** at the top, which names the item it will show. It follows the item you last showed from the queue. **NEXT** and **BACK** at the bottom still move inside the item on screen. You can also tap any item in the queue.
+- Press **Queue** at the top of the control page to see it. **▲** and **▼** change the order, **✕** removes one item, **Clear all** empties it, and **▲ Search** takes you back.
+- During the service, the **Next** button at the top names what it will show: the item after the one you last showed from the queue. **NEXT** and **BACK** at the bottom still move inside what is on screen. You can also tap any item.
 - A video still waits for **Play**, and hymn music never starts by itself.
 - If an item cannot be shown (a deleted song, no internet), the page says why. Press **Next** again to go on.
 
-Two hymns with the same title are shown with the name of their tune.
-
-**Before church, with internet:** add the passages in AMP, ESV, NASB, LSB or MBBTAG to the queue at home. The program saves them in queue order, one request at a time, and each row changes from **needs internet** to **ready offline**. Leave it running until they all have. The limit still holds: at most 250 verses of each translation are saved, however long the queue is, so a passage that does not fit stays **needs internet**.
+**At home, with internet:** add the passages in AMP, ESV, NASB, LSB or MBBTAG to the queue. The program saves them in queue order, and each row changes from **needs internet** to **ready offline**. Leave it running until they all have. The limit of 250 still holds, so a passage that does not fit stays **needs internet**.
 
 ## Your own pictures and videos
 
-Under **Add media**, press **Local file**, choose a picture or video on the phone or computer you are holding, give it a name if you like, and press **Add**. It is copied to the church computer, so showing it later needs no internet. Keep the page open until the copy is finished. **Cancel** stops it.
+Under **Add media**, press **Local file**, choose a picture or video on the phone or computer you are holding, give it a name if you like, and press **Add**. It is copied to the church computer, so showing it needs no internet. Keep the page open until the copy is finished; **Cancel** stops it.
 
-- **What is accepted:** JPG and PNG pictures, MP4 and WebM videos, up to 4 GB each, as long as 1 GB stays free on the disk. iPhone HEIC pictures and MOV videos are not: send pictures as JPG (on the iPhone: Settings, Camera, Formats, Most Compatible), and save or convert videos as MP4 first.
-- **Show:** files already copied are listed there. A picture fills the screen. A video waits until you press **Play**; **Pause** and **Go to** work too, and the projector turns black when it ends. **BLANK** pauses it where it is. The line under "On screen" says whether it is really playing, and if the projector's browser cannot play it.
-- **Delete** removes the copy from the church computer. The file that is on the projector cannot be deleted.
-- Phones following along see a picture; for a video they are told to watch the main screen.
-- **Add to queue** puts a file in the queue, where it shows like any other item. Deleting a file leaves its queue entry, marked as deleted, for you to remove or replace.
+- **What is accepted:** JPG and PNG pictures, MP4 and WebM videos, up to 4 GB each, as long as 1 GB stays free on the disk. iPhone HEIC pictures and MOV videos are not accepted: send pictures as JPG (on the iPhone: Settings, Camera, Formats, Most Compatible), and convert videos to MP4 first.
+- **Show:** the files already copied are listed there, and can be renamed. A video waits until you press **Play**; **Pause** and **Go to** work too, and the screen turns black when it ends. **BLANK** pauses it where it is. The line under "On screen" says whether it is really playing, and if the projector cannot play it.
+- **Delete** removes the copy from the church computer. The file on the projector cannot be deleted. A deleted file stays in the queue, marked as deleted.
 
-**The daily backups do not contain your pictures and videos.** They are in the `files` folder next to the backups; keep your own copies.
+## Canva and YouTube
 
-## To stop
+These two need internet. Under **Add media**, press **Canva** or **YouTube**, paste the link, give it a name if you like, and press **Show**. The screen changes only when the page is ready; if it cannot be loaded, the screen keeps what it was showing and the control page says why.
 
-1. Close the projector from the control page's settings.
-2. Press **Ctrl+C** in the program's window.
-
-Do not close the program's window instead: on Windows the projector can then stay open. If that happens, click the projector and press **Alt+F4**.
+- **Canva:** **NEXT** and **BACK** move the slides. For a private design press **Sign in to Canva** first, before the service, because the sign-in page appears on the church screens. Then type your login on the church computer. Phones following along see the slide.
+- **YouTube:** nothing plays until you press **Play**. **Pause** and **Go to** (for example `1:30`) work too. Adverts may appear. When the video ends, the screen turns black.
+- **Show again:** if the projector window was closed, or the program was restarted, press it to put the item back.
 
 ## If something is wrong
 
 - **"The first start needs internet":** connect to the internet and start again.
-- **"Port 7777 is already in use":** the program is probably running already. Look for the window that is already open (**Alt+Tab**).
-- **"Cannot use the library":** check that the disk is not full. Daily copies are in the `backups` folder.
+- **"Port 7777 is already in use":** the program is probably running already. Look for its window (**Alt+Tab**).
+- **"Cannot use the library":** check that the disk is not full. See below for the daily copies.
 - **No projector window:** install Chromium (see above), then start the program again.
-- **Phones cannot connect:** check they are on the same Wi-Fi. On Windows, check that the firewall allows the program on private networks.
+- **Phones cannot connect:** check they are on the same Wi-Fi, not on mobile data. On Windows, check that the firewall allows the program on private networks.
 - **The address shows 127.0.0.1:** the computer was not on a network. Connect it, then start the program again.
 
-Your settings and Bibles are kept in `~/.local/share/easypresenter` (Ubuntu) or `%LOCALAPPDATA%\EasyPresenter` (Windows). The `backups` folder inside holds up to seven daily copies, and one from before the last hymn import (`library-before-import.db`).
+## Backup and moving to another computer
 
-## About the Windows version
+Everything is kept in `~/.local/share/easypresenter` (Ubuntu) or `%LOCALAPPDATA%\EasyPresenter` (Windows).
 
-It has not been proven on a real Windows computer yet. It was only tried with Wine, which imitates Windows. Try it well before relying on it in a service.
+- The `backups` folder inside holds up to seven daily copies of the library (your settings, Bibles and hymns), made when the program starts, and one from before the last hymn import (`library-before-import.db`). Each is about 33 MB, like the library itself.
+- The backups leave out the saved verses of AMP, ESV, NASB, LSB and MBBTAG, unless a permitted copy was imported; they are fetched again when used.
+- **The backups do not contain your pictures and videos.** Those are in the `files` folder; keep your own copies.
+- **To go back to a backup:** stop the program, move `library.db` and any `library.db-wal` and `library.db-shm` out of the folder, copy the backup there and rename it `library.db`.
+- **To move to another computer:** stop the program, then copy the whole folder to the same place on the new computer. Choose the projector screen again, and sign in to Canva again.
 
-## Credits
+## Windows
 
+The Windows version has not been proven on a real Windows computer. It was only tried with Wine, which imitates Windows. Try it well before relying on it in a service.
+
+1. The program uses Chromium if it is installed, otherwise Microsoft Edge, which Windows already has.
+2. Double-click `easypresenter.exe`.
+3. If the firewall asks, tick **Private networks** and choose **Allow access**. Without this, phones cannot connect.
+
+## Building it
+
+`scripts/build.sh` (needs Docker) writes `dist/easypresenter` and `dist/easypresenter.exe`. Options of the program: `easypresenter [--data DIR] [--port N] [--no-projector]`.
+
+`cargo test` runs the tests. `cargo test --test service -- --ignored` runs a whole service without internet; it needs the Bible files in `testdata/`, Chromium, ffmpeg and the `timgm6mb-soundfont` package.
+
+## Credits and licences of the texts
+
+- Bible text: King James Version and Ang Biblia (1905), public domain, in files from [scrollmapper/bible_databases](https://github.com/scrollmapper/bible_databases).
+- AMP, ESV, NASB, LSB and MBBTAG: copyrighted by their publishers, not included.
 - Hymns: [HymnSite](https://www.hymnsite.com), which says its texts and MIDI files are from public-domain sources.
-- Music sounds: [GeneralUser GS](https://github.com/mrbumpy409/GeneralUser-GS) by S. Christian Collins.
+- Music sounds: [GeneralUser GS](https://github.com/mrbumpy409/GeneralUser-GS) by S. Christian Collins, GeneralUser GS License v2.0.
 - Search topics: [OpenBible.info](https://www.openbible.info), used under [CC BY](https://creativecommons.org/licenses/by/4.0/).
 - Greek and Hebrew: [STEPBible.org](https://STEPBible.github.io/STEPBible-Data), Tyndale House Cambridge, used under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
-- Hebrew meanings: Strong's dictionary, data by [Open Scriptures](https://github.com/openscriptures/strongs), CC BY-SA.
-- Bible text files: [scrollmapper/bible_databases](https://github.com/scrollmapper/bible_databases).
+- Hebrew meanings: Strong's dictionary, data by [Open Scriptures](https://github.com/openscriptures/strongs), [CC BY-SA](https://creativecommons.org/licenses/by-sa/4.0/).
 
-## For programmers
-
-`scripts/build.sh` (needs Docker) writes `dist/easypresenter` and `dist/easypresenter.exe`. Options: `easypresenter [--data DIR] [--port N] [--no-projector]`.
+The same list is on the control page under **Settings**, **About and credits**.
