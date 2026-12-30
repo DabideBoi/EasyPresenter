@@ -163,11 +163,13 @@ Launch with `--kiosk --class=ep-proj --autoplay-policy=no-user-gesture-required 
 
 | System | Browser | Choosing the projector screen |
 |---|---|---|
-| Ubuntu (GNOME) | Google Chrome from Google's `.deb`, else Chromium. Ubuntu's own Chromium is a snap, which restricts where the profile folder can be, so prefer Chrome. **(call)** | `--ozone-platform=x11 --window-position=X,Y` |
-| Windows | Chrome, else Edge, which comes with Windows. **(call)** | `--window-position=X,Y` |
+| Ubuntu (GNOME) | The installed snap Chromium. Its profile folder must be under `~/snap/chromium/common`. | `--ozone-platform=x11 --window-position=X,Y` |
+| Windows | Chromium if installed, else Edge, which comes with Windows. **(call)** | `--window-position=X,Y` |
 | Hyprland (development) | Chromium | window rules matching `ep-proj` |
 
-The operator picks the projector screen once on the control page, and the choice is saved.
+Google Chrome is never used, by the church's choice, for privacy.
+
+The church computer feeds an HDMI splitter that copies one picture to four screens, so the computer sees one display and the app shows one projector window. The app must also work when that display is the only one: the projector window opens only after a PIN has been chosen, and the control page can close and reopen it from a phone. Otherwise the operator picks the projector screen once on the control page, and the choice is saved.
 
 If Chromium closes, the program restarts it and restores the live item.
 

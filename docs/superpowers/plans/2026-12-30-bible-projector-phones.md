@@ -4,7 +4,7 @@
 
 **Goal:** A working program that finds Bible verses offline by reference or phrase, shows them on the projector, and is controlled and followed from phones (stages 1 and 2 of the design).
 
-**Architecture:** One Rust program runs a local web server over one SQLite file. A single live state is changed by HTTP commands and broadcast to every page by Server-Sent Events. The program launches Chrome in kiosk mode on the projector screen; all operating-system differences live in `platform.rs`.
+**Architecture:** One Rust program runs a local web server over one SQLite file. A single live state is changed by HTTP commands and broadcast to every page by Server-Sent Events. The program launches Chromium in kiosk mode on the projector screen; all operating-system differences live in `platform.rs`.
 
 **Tech Stack:** Rust 1.94 (edition 2024), axum 0.8, tokio 1, rusqlite 0.44 (`bundled`), serde/serde_json 1, tokio-stream 0.1, ureq 3, zip 9 (deflate only), rand 0.10, qrcode 0.15 (SVG only), keepawake 0.6, tempfile 3 (tests). Plain HTML, CSS and JS.
 
@@ -24,6 +24,8 @@ Canva/YouTube, hymns, service plans with saved translations, and Greek/Hebrew ea
 - KJV and ADB1905 each hold exactly 31,102 verses.
 - Do not contact biblegateway.com, hymnal.net or hymnary.org in this plan.
 - Never add a Claude credit or `Co-Authored-By` line to a commit.
+- Never look for, launch or recommend Google Chrome. Ubuntu uses the snap Chromium.
+- The projector may be the computer's only display (an HDMI splitter feeds four screens from it).
 - No dependency beyond the Tech Stack list without asking.
 - Mark a deliberate limit with `// shortcut: <limit>, <when to upgrade>`.
 
@@ -266,13 +268,13 @@ Later stages add hymn, Canva and YouTube variants to `Item`. Pages split between
 | `GET /`, `/projector`, `/control`, `/web/{file}` | no | Pages, built in with `include_str!`; `/control` shows the PIN form when signed out |
 | `GET /api/events` | no | SSE: `Screen` JSON at once, then on each change; keep-alive every 15 s |
 | `GET /api/me` | no | `{setup_needed, signed_in}` |
-| `POST /api/setup {pin}` | no | Set the first PIN, 4-8 digits; only from this computer and only when none is set |
+| `POST /api/setup {pin}` | no | Set the first PIN, 4-8 digits; only from this computer and only when none is set; then open the projector |
 | `POST /api/login {pin}` | no | Set cookie `ep` (HttpOnly, SameSite=Strict, 1 year) |
 | `GET /api/search?q=` | yes | Up to 20 of `{passage, title, preview}`; a valid reference comes first, then `search` |
 | `GET /api/preview?book&chapter&start&end&translations=KJV,ADB1905` | yes | `Screen` without going live |
 | `POST /api/show {passage, translations}`, `/api/next`, `/api/back`, `/api/blank` | yes | Apply the command, return `Screen` |
-| `GET /api/info` | yes | `{follow_url, translations, monitors, monitor}` |
-| `POST /api/projector {monitor}` | yes | Move the projector window, save the choice |
+| `GET /api/info` | yes | `{follow_url, translations, monitors, monitor, projector_open}` |
+| `POST /api/projector {open: bool, monitor: Option<String>}` | yes | Open, move or close the projector window; save the monitor choice |
 | `GET /qr.svg` | yes | QR code of `follow_url` |
 
 `translations` must hold 1 or 2 names of stored translations, else 400. Errors are `{"error": "plain sentence"}`.
@@ -306,13 +308,13 @@ Sessions are random 128-bit tokens saved in a setting, so a restart does not sig
   - `enum Desktop { Hyprland, Linux, Windows }`, `desktop() -> Desktop`
   - `find_browser() -> Option<PathBuf>`, `data_dir() -> PathBuf`, `profile_dir(browser: &Path, data: &Path) -> PathBuf`
   - `launch_args(desktop: Desktop, monitor: Option<&Monitor>, profile: &Path, url: &str) -> Vec<String>`
-  - `ProjectorHandle` (Clone): `start(url: String, monitor: Option<Monitor>) -> Result<ProjectorHandle>`, `move_to(&self, Monitor)`, `stop(&self)`
+  - `ProjectorHandle` (Clone): `new(url: String, data: PathBuf) -> ProjectorHandle` (starts nothing), `open(&self, monitor: Option<Monitor>) -> Result<()>` (reopens on that monitor when already open), `close(&self)`, `is_open(&self) -> bool`
   - `keep_awake() -> Option<keepawake::KeepAwake>`
 
 Values:
-- Browsers. Linux `PATH`: `google-chrome-stable`, `google-chrome`, `chromium`, `chromium-browser`. Windows: `Google\Chrome\Application\chrome.exe` under `%ProgramFiles%`, `%ProgramFiles(x86)%` and `%LOCALAPPDATA%`, then `Microsoft\Edge\Application\msedge.exe` under both Program Files folders.
+- Browsers. Linux `PATH`: `chromium`, `chromium-browser`, then `/snap/bin/chromium`. Windows: `Chromium\Application\chrome.exe` under `%LOCALAPPDATA%`, `%ProgramFiles%` and `%ProgramFiles(x86)%`, then `Microsoft\Edge\Application\msedge.exe` under both Program Files folders.
 - Data: `$XDG_DATA_HOME/easypresenter`, else `~/.local/share/easypresenter`; Windows `%LOCALAPPDATA%\EasyPresenter`.
-- Profile: `<data>/browser`. When the browser's real path is under `/snap/`, use `~/snap/chromium/common/easypresenter`.
+- Profile: `<data>/browser`. When the browser's path, or the path it links to, is under `/snap/`, or it is a script that mentions `/snap/bin/chromium` (Ubuntu's `chromium-browser`), use `~/snap/chromium/common/easypresenter`.
 - Monitors: `hyprctl monitors -j`; `xrandr --listmonitors`; on Windows, PowerShell `System.Windows.Forms.Screen` printed as `name|x|y|width|height|True`.
 - Flags always: `--user-data-dir=…`, `--kiosk`, `--class=ep-proj`, `--no-first-run`, `--no-default-browser-check`, `--autoplay-policy=no-user-gesture-required`, `--remote-debugging-port=0`, then the URL last. Linux adds `--ozone-platform=x11`. Linux and Windows add `--window-position=X,Y`.
 - Hyprland: before launch, run `hyprctl keyword windowrule` for `monitor NAME, class:^(ep-proj)$` and `fullscreen, class:^(ep-proj)$`. These last until Hyprland reloads.
@@ -325,7 +327,7 @@ Values:
   - `args_per_desktop`: Hyprland has neither `--ozone-platform` nor `--window-position`; Linux has both; Windows has only the position; the URL is always last.
   - `snap_profile`: a browser under `/snap/` gets the snap folder.
 - [ ] **Step 2: Run** `cargo test platform`. Expected: FAIL.
-- [ ] **Step 3: Implement.** If the browser exits by itself, start it again after 2 seconds; after 5 exits within a minute, stop and print why. `stop` ends only the process this program started.
+- [ ] **Step 3: Implement.** If the browser exits by itself, start it again after 2 seconds; after 5 exits within a minute, stop and print why. `close` ends only the process this program started.
 - [ ] **Step 4: Run** `cargo test`. Expected: PASS. Do not open visible windows in tests.
 - [ ] **Step 5: Commit** `feat: open the projector window on the chosen screen`
 
@@ -366,7 +368,7 @@ Load the `modern-web-guidance:modern-web-guidance` skill first. Follow the sketc
 - BACK, BLANK and NEXT stay visible at the bottom, at least 64px high. BLANK shows clearly when the screen is blank. Buttons react at once and ignore a second tap until the reply arrives.
 - Keyboard: left/right arrows and B, except while typing in a field.
 - "On screen" always mirrors the projector.
-- Settings panel: projector screen picker, follow-along address and QR code.
+- Settings panel: open/close the projector window (say that closing it shows the desktop on every screen), projector screen picker (hidden when there is one monitor), follow-along address and QR code.
 - A failed command shows its error sentence near the buttons until the next success.
 
 - [ ] **Step 1: Build the page.**
@@ -384,7 +386,7 @@ Load the `modern-web-guidance:modern-web-guidance` skill first. Follow the sketc
 - Consumes: everything above
 - Produces: `easypresenter [--data DIR] [--port N] [--no-projector]`, port 7777 by default
 
-Start-up order: open the library, back it up (at most once a day), `ensure_library`, `Hub::load`, listen on `0.0.0.0`, start the projector, keep awake, print the control and follow-along addresses. Ctrl+C stops the browser. A busy port prints a plain sentence and exits with code 1. No browser found: say which one to install and keep the server running. Find the local address by connecting a UDP socket to `192.0.2.1:9` (sends nothing); on failure use `127.0.0.1`.
+Start-up order: open the library, back it up (at most once a day), `ensure_library`, `Hub::load`, listen on `0.0.0.0`, open the projector if a PIN exists, otherwise open `http://127.0.0.1:<port>/control` in the default browser so the PIN can be chosen first, keep awake, print the control and follow-along addresses. Ctrl+C stops the browser. A busy port prints a plain sentence and exits with code 1. No browser found: say which one to install and keep the server running. Find the local address by connecting a UDP socket to `192.0.2.1:9` (sends nothing); on failure use `127.0.0.1`.
 
 The build image is `rust:1.94-bullseye`, whose older system library lets the program run on current Ubuntu versions, plus `gcc-mingw-w64-x86-64` and the `x86_64-pc-windows-gnu` target. `scripts/build.sh` writes `dist/easypresenter` and `dist/easypresenter.exe`, with files owned by the current user.
 
@@ -392,7 +394,7 @@ The build image is `rust:1.94-bullseye`, whose older system library lets the pro
 - [ ] **Step 2: Implement** `main.rs`. Run `cargo test`. Expected: PASS.
 - [ ] **Step 3: Write the build files.** Run `scripts/build.sh`. Expected: both files exist, and `file` reports ELF x86-64 and PE32+.
 - [ ] **Step 4: Check the results.** In an `ubuntu:22.04` container, `dist/easypresenter --no-projector` starts and `/` answers. `wine dist/easypresenter.exe --no-projector` with its own `WINEPREFIX` does the same. Wine passing is not proof for real Windows; say so in the README.
-- [ ] **Step 5: Write `README.md`**: install Chrome, first start needs internet once, choosing the PIN and projector screen, Windows firewall prompt, credits (OpenBible.info CC BY, scrollmapper).
+- [ ] **Step 5: Write `README.md`**: uses the installed Chromium, first start needs internet once, choosing the PIN and projector screen, Windows firewall prompt, credits (OpenBible.info CC BY, scrollmapper).
 - [ ] **Step 6: Commit** `feat: start everything and build for Ubuntu and Windows`
 
 ### Task 10: Whole-service check
@@ -402,5 +404,5 @@ The build image is `rust:1.94-bullseye`, whose older system library lets the pro
 
 - [ ] **Step 1: Write `tests/service.rs`** (`#[ignore]`, uses `testdata/`): with a library already imported, start the program in a container with `--network none` or, without Docker, with a proxy address that refuses connections. Search `God loves the world`, show John 3:16 in KJV and ADB1905, next, blank, restart, and confirm the same screen returns.
 - [ ] **Step 2: Run** `cargo test`, then `cargo test --release -- --ignored`, then `cargo clippy --all-targets -- -D warnings`. Expected: PASS.
-- [ ] **Step 3: Write `docs/church-checklist.md`** for a non-technical volunteer. On the church's Ubuntu computer: the window opens on the projector screen, no desktop is visible, the screen stays on for 15 minutes, a phone on church Wi-Fi opens the QR code, two phones control at once, the network cable or Wi-Fi internet is removed and verses still work. Repeat on a Windows computer before relying on it.
+- [ ] **Step 3: Write `docs/church-checklist.md`** for a non-technical volunteer. On the church's Ubuntu computer: the PIN page appears before the full-screen view, the picture appears on all four screens behind the HDMI splitter, no desktop is visible, the projector view can be closed and reopened from a phone, the screen stays on for 15 minutes, a phone on church Wi-Fi opens the QR code, two phones control at once, the network cable or Wi-Fi internet is removed and verses still work. Repeat on a Windows computer before relying on it.
 - [ ] **Step 4: Commit** `test: cover an offline service end to end`
