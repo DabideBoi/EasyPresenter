@@ -1,5 +1,5 @@
 //! Browser control against stand-in pages in headless Chromium. No network.
-use std::{path::Path, process::{Child, Command, Stdio}, sync::{Arc, Mutex}, time::Duration};
+use std::{path::Path, process::{Child, Command, Stdio}, sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering::SeqCst}}, time::Duration};
 
 use axum::{Router, extract::{Path as Seg, State}, response::Html, routing::get};
 use easypresenter::{media::{Browser, Media, Video}, platform::PORT_FILE};
@@ -89,6 +89,27 @@ if (id === 'slowfull000') {
   const enter = player.requestFullscreen;
   player.requestFullscreen = async () => { await new Promise(done => setTimeout(done, 1500)); return enter.call(player); };
 }
+// after a seek to 5 s, not full screen for a while, then said to be, in front or not
+if (id === 'fullagain00') v.addEventListener('seeked', () => {
+  if (Math.round(v.currentTime) !== 5) return;
+  const back = Date.now() + 1500;
+  Object.defineProperty(document, 'fullscreenElement', { get: () => Date.now() > back ? player : null });
+});
+// no full screen, and the video cannot be paused either
+if (id === 'nopause0000') player.requestFullscreen = () => { v.pause = () => { throw new Error(); }; return Promise.reject(); };
+// full screen is lost behind the projector, and every request for it is told
+if (id === 'leftfull000') {
+  const enter = player.requestFullscreen;
+  player.requestFullscreen = () => { say('asked-full'); return enter.call(player); };
+  document.addEventListener('visibilitychange', () => document.hidden && document.exitFullscreen());
+}
+// errors for a moment after it is shown, as while YouTube reloads its page
+if (id === 'reloading00') document.addEventListener('visibilitychange', () => {
+  const enter = player.requestFullscreen;
+  let state = 1, full = 2;
+  Object.defineProperty(navigator, 'onLine', { get: () => { if (state-- > 0) throw new Error(); return true; } });
+  player.requestFullscreen = () => { if (full-- > 0) throw new Error(); return enter.call(player); };
+}, { once: true });
 addEventListener('keydown', e => {
   if (e.key !== 'f') return;
   setTimeout(() => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen(),
@@ -358,6 +379,123 @@ async fn full_screen_lost_while_playing_comes_back() {
     wait_for(&log, "full-screen").await;
     assert_eq!(b.video().await.unwrap(), Some(Video::Playing));
     assert_eq!(count(&log, "paused"), 0, "{:?}", log.lock().unwrap());
+}
+
+#[tokio::test]
+#[ignore = "needs Chromium"]
+async fn asking_for_the_state_leaves_the_projector_in_front() {
+    let (b, log, _profile, _chromium) = shown("leftfull000").await;
+    b.show_projector().await.unwrap();
+    wait_for(&log, "projector-visible").await;
+    sleep(Duration::from_secs(2)).await; // the requests from showing it are all made
+    log.lock().unwrap().clear();
+    assert_eq!(b.video().await.unwrap(), Some(Video::Paused));
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(count(&log, "asked-full"), 0);
+    assert_eq!(count(&log, "projector-hidden"), 0);
+}
+
+#[tokio::test]
+#[ignore = "needs Chromium"]
+async fn the_projector_asked_for_during_play_keeps_the_video_held() {
+    let (b, log, _profile, _chromium) = shown("fullagain00").await;
+    b.seek(5.0).await.unwrap();
+    wait_for(&log, "at-second-5").await;
+    let playing = tokio::spawn({
+        let b = b.clone();
+        async move { b.play().await }
+    });
+    sleep(Duration::from_millis(400)).await; // play is waiting for full screen
+    b.show_projector().await.unwrap();
+    let played = playing.await.unwrap();
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(count(&log, "playing"), 0, "{played:?} {:?}", log.lock().unwrap());
+    assert!(played.is_err());
+}
+
+#[tokio::test]
+#[ignore = "needs Chromium"]
+async fn a_video_that_cannot_be_paused_still_leaves_the_projector() {
+    let (local, log) = serve().await;
+    let profile = tempfile::tempdir().unwrap();
+    let _chromium = chromium(profile.path(), &format!("{local}/projector"));
+    let b = connect(profile.path()).await;
+    b.load(&video("nopause0000"), &format!("{local}/stand-in")).await.unwrap();
+    log.lock().unwrap().clear();
+    let error = b.show_media().await.unwrap_err().to_string();
+    assert_eq!(error, "The video could not be shown full screen.");
+    wait_for(&log, "projector-visible").await;
+}
+
+#[tokio::test]
+#[ignore = "needs Chromium"]
+async fn errors_while_the_page_reloads_are_tried_again() {
+    let (b, log, _profile, _chromium) = shown("reloading00").await;
+    wait_for(&log, "full-screen").await;
+    b.play().await.unwrap();
+    wait_video(&b, Video::Playing).await;
+}
+
+/// A browser whose first list of tabs never comes after it restarts must be cleared next time.
+#[tokio::test]
+async fn leftovers_are_closed_after_a_time_limit() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let profile = tempfile::tempdir().unwrap();
+    std::fs::write(profile.path().join(PORT_FILE), port.to_string()).unwrap();
+    // which browser this is, how many lists of tabs to leave unanswered, and what was closed
+    let (run, silent, closed) = (Arc::new(AtomicUsize::new(1)), Arc::new(AtomicUsize::new(0)), Log::default());
+    tokio::spawn({
+        let (run, silent, closed) = (run.clone(), silent.clone(), closed.clone());
+        async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (run, silent, closed) = (run.clone(), silent.clone(), closed.clone());
+                tokio::spawn(async move {
+                    let mut start = [0; 17];
+                    while stream.peek(&mut start).await.unwrap() < start.len() {}
+                    if &start == b"GET /json/version" {
+                        let _ = stream.read(&mut [0; 4096]).await.unwrap();
+                        let run = run.load(SeqCst);
+                        let body = format!(r#"{{"webSocketDebuggerUrl":"ws://127.0.0.1:{port}/{run}"}}"#);
+                        let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                        stream.write_all(reply.as_bytes()).await.unwrap();
+                        return;
+                    }
+                    let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    while let Some(Ok(Message::Text(text))) = socket.next().await {
+                        let message: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        let result = match message["method"].as_str().unwrap() {
+                            "Target.getTargets" if silent.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok() => continue,
+                            "Target.getTargets" => serde_json::json!({ "targetInfos": [
+                                { "type": "page", "targetId": "projector", "url": "http://127.0.0.1/projector" },
+                                { "type": "page", "targetId": "left", "url": "https://www.youtube.com/watch?v=aqz-KE-bpKQ" },
+                            ] }),
+                            _ => {
+                                closed.lock().unwrap().extend(message["params"]["targetId"].as_str().map(String::from));
+                                serde_json::json!({})
+                            }
+                        };
+                        let reply = serde_json::json!({ "id": message["id"], "result": result });
+                        socket.send(Message::text(reply.to_string())).await.unwrap();
+                    }
+                });
+            }
+        }
+    });
+
+    let b = Browser::connect(profile.path()).await.unwrap();
+    closed.lock().unwrap().clear();
+    run.store(2, SeqCst);
+    silent.store(1, SeqCst);
+    let error = b.show_media().await.unwrap_err().to_string();
+    assert_eq!(error, "the projector browser did not answer in time");
+    let _ = b.show_media().await; // nothing is loaded; connecting is what matters
+    assert_eq!(*closed.lock().unwrap(), ["left"]);
 }
 
 #[tokio::test]

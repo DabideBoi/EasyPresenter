@@ -257,9 +257,11 @@ impl Conn {
 
     /// Only the tab in front can be full screen, and the real page can take over a second to do it.
     async fn full_screen(&mut self, session: &str) -> Result<()> {
-        let end = Instant::now() + Duration::from_secs(4);
+        // short enough to leave time to switch to the projector page within a command
+        let end = Instant::now() + Duration::from_secs(3);
         while Instant::now() < end {
-            if self.run(session, FULL_SCREEN).await? == true {
+            // an error is the page reloading itself: ask again
+            if matches!(timeout_at(end, self.run(session, FULL_SCREEN)).await, Ok(Ok(Value::Bool(true)))) {
                 return Ok(());
             }
             sleep(Duration::from_millis(200)).await;
@@ -397,6 +399,17 @@ async fn within<T>(limit: Duration, work: impl Future<Output = Result<T>>) -> Re
     timeout(limit, work).await.unwrap_or_else(|_| Err("the projector browser did not answer in time".into()))
 }
 
+/// Forgets the browser's address when dropped, unless disarmed.
+struct Retry<'a>(Option<&'a Browser>);
+
+impl Drop for Retry<'_> {
+    fn drop(&mut self) {
+        if let Some(browser) = self.0 {
+            browser.state().address.clear();
+        }
+    }
+}
+
 impl State {
     fn replace(&mut self, tab: Tab) {
         self.old.extend(self.media.replace(tab).map(|t| t.target));
@@ -437,7 +450,10 @@ impl Browser {
             new
         };
         if new {
+            // failed or cut off by the time limit: the next command must try again
+            let mut retry = Retry(Some(self));
             conn.close_leftovers().await?;
+            retry.0 = None;
         }
         Ok(conn)
     }
@@ -528,7 +544,8 @@ impl Browser {
             let (mut conn, tab, session) = self.media().await?;
             conn.activate(&tab.target).await?;
             if let Some(id) = &tab.video {
-                conn.watch(&session, id).await?;
+                // the page may be reloading itself; `full_screen` is what must succeed
+                let _ = timeout(Duration::from_millis(500), conn.watch(&session, id)).await;
                 self.full_screen(&mut conn, &session).await?;
             }
             self.close_old(&mut conn).await;
@@ -571,7 +588,8 @@ impl Browser {
     async fn full_screen(&self, conn: &mut Conn, session: &str) -> Result<()> {
         let filled = conn.full_screen(session).await;
         if filled.is_err() {
-            conn.run(session, PAUSE).await?;
+            // a page that cannot be paused must still leave the projector
+            let _ = timeout(Duration::from_millis(500), conn.run(session, PAUSE)).await;
             self.to_projector(conn).await?;
         }
         filled
@@ -648,6 +666,7 @@ impl Browser {
     }
 
     pub async fn play(&self) -> Result<()> {
+        let stop = self.0.stop_loading.subscribe();
         within(COMMAND, async {
             let (mut conn, session, state) = self.video_tab().await?;
             if let Video::Failed(why) = state {
@@ -657,6 +676,10 @@ impl Browser {
                 return Err("Show the video before playing it.".into());
             }
             self.full_screen(&mut conn, &session).await?;
+            // the projector or another item may have been asked for while waiting
+            if stop.has_changed()? {
+                return Err("The video was not started.".into());
+            }
             conn.run(&session, "ep.hold = false; void document.querySelector('video')?.play()").await?;
             Ok(())
         })
